@@ -1,0 +1,56 @@
+export type MpEnvironment = 'test' | 'production';
+
+// Trusted application context, never an HTTP request body. Future routes derive local/user from JWT.
+export interface OAuthContext {
+  localId: number;
+  userId: number;
+  applicationId: string;
+  environment: MpEnvironment;
+}
+
+// Future OAuth orchestrator must verify the MP response, PKCE/state and initiating actor first.
+// expectedRevision=0 only creates a new authorization. Existing grants require exact CAS.
+export interface VerifiedGrant {
+  sellerId: string;
+  accessToken: string;
+  refreshToken: string;
+  scopes: string[];
+  expiresInSeconds: number;
+  expectedRevision: number;
+}
+
+export interface OAuthBinding {
+  id: number;
+  accountId: number;
+  applicationId: string;
+  environment: MpEnvironment;
+  sellerId: string;
+  credentialRevision: number;
+  connectedAt: string;
+  disconnectedAt: string | null;
+  expiresAt: string;
+}
+
+export class MpOAuthError extends Error {
+  constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND'
+    | 'SELLER_CHANGE_UNAVAILABLE' | 'LEGACY_REQUIRES_REVIEW' | 'REVISION_CONFLICT'
+    | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE') {
+    super(`MP_OAUTH_${code}`);
+    this.name = 'MpOAuthError';
+  }
+}
+
+export function validateContext(context: OAuthContext): void {
+  if (!context || !validId(context.localId) || !validId(context.userId)
+    || !validMpId(context.applicationId) || !['test', 'production'].includes(context.environment)) {
+    throw new MpOAuthError('INVALID_INPUT');
+  }
+}
+
+export function validId(id: unknown): id is number {
+  return typeof id === 'number' && Number.isInteger(id) && id > 0 && id <= 2147483647;
+}
+
+export function validMpId(id: unknown): id is string {
+  return typeof id === 'string' && /^[1-9][0-9]{0,31}$/.test(id);
+}
