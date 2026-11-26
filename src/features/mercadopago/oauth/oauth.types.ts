@@ -8,7 +8,7 @@ export interface OAuthContext {
   environment: MpEnvironment;
 }
 
-// Future OAuth orchestrator must verify the MP response, PKCE/state and initiating actor first.
+// Internal persistence DTO; only the server OAuth provider/service may construct it after MP identity verification.
 // expectedRevision=0 only creates a new authorization. Existing grants require exact CAS.
 export interface VerifiedGrant {
   sellerId: string;
@@ -17,6 +17,29 @@ export interface VerifiedGrant {
   scopes: string[];
   expiresInSeconds: number;
   expectedRevision: number;
+}
+
+// Validated in the callback after token exchange and an authenticated /users/me seller check.
+export type ExchangedOAuthGrant = Omit<VerifiedGrant, 'expectedRevision'>;
+
+export interface OAuthCallbackClaim {
+  attemptId: number;
+  context: OAuthContext;
+  codeVerifier: string;
+  redirectUri: string;
+}
+
+export interface OAuthPendingConfirmation {
+  attemptId: number;
+  sellerId: string;
+  confirmationExpiresAt: string;
+}
+
+export interface OAuthStatus {
+  binding: OAuthBinding | null;
+  pendingConfirmation: OAuthPendingConfirmation | null;
+  authorizationInProgress: boolean;
+  legacyTokenConfigured: boolean;
 }
 
 export interface OAuthBinding {
@@ -34,7 +57,8 @@ export interface OAuthBinding {
 export class MpOAuthError extends Error {
   constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND'
     | 'SELLER_CHANGE_UNAVAILABLE' | 'LEGACY_REQUIRES_REVIEW' | 'REVISION_CONFLICT'
-    | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE') {
+    | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE'
+    | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED') {
     super(`MP_OAUTH_${code}`);
     this.name = 'MpOAuthError';
   }

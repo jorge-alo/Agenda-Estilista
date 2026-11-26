@@ -50,6 +50,7 @@ async function fixture(run: (value: Fixture) => Promise<void>): Promise<void> {
       await query('DELETE FROM locales WHERE id = ?', [id]);
     }
     await query('DELETE FROM mp_oauth_accounts WHERE application_id IN (?, ?)', [applicationId, `${applicationId}1`]);
+    await query('DELETE FROM mp_oauth_exchange_gates WHERE application_id IN (?, ?)', [applicationId, `${applicationId}1`]);
   }
 }
 after(async () => { await pool.end(); });

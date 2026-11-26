@@ -23,6 +23,7 @@ import publicLocalRouter from "./features/publicLocal/publicLocal.routes";
 import { sanitizedErrorMiddleware } from "./middlewares/sanitizedError.middleware";
 import { petSessionPublicRouter } from "./features/pet/session/session.routes";
 import publicBookingRouter from "./features/pet/publicBooking/publicBooking.routes";
+import { mpOAuthRouter } from "./features/mercadopago/oauth/oauth.routes";
 import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./features/pet/recordatorios/recordatorios.scheduler";
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
 
@@ -84,6 +85,7 @@ app.use("/api/pet/admin", petRouter);
 app.use("/api/pet/public", solicitudesPublicRouter);
 app.use("/api/pet/public", petSessionPublicRouter);
 app.use("/api/pet/public", publicBookingRouter);
+app.use("/api/mercadopago/oauth", mpOAuthRouter);
 
 // Keep Express' default 404 behavior; sanitize only errors passed through next(err).
 app.use(sanitizedErrorMiddleware);
