@@ -1,4 +1,4 @@
-import { validMpId, type ExchangedOAuthGrant, type MpEnvironment } from './oauth.types';
+import { validMpId, type ExchangedOAuthGrant, type MpEnvironment, type OAuthTokenResult } from './oauth.types';
 
 export const MP_OAUTH_REDIRECT_URI = 'https://agenda-estilista-production.up.railway.app/api/mercadopago/oauth/callback';
 const TOKEN_ENDPOINT = 'https://api.mercadopago.com/oauth/token';
@@ -20,7 +20,9 @@ export interface ExchangeCodeInput {
 }
 
 export interface MpOAuthProvider {
-  exchangeAuthorizationCode(input: ExchangeCodeInput): Promise<ExchangedOAuthGrant>;
+  exchangeAuthorizationCode(input: ExchangeCodeInput, retain?: (result: OAuthTokenResult) => Promise<void>): Promise<ExchangedOAuthGrant>;
+  refreshCredentials?(input: { clientId: string; clientSecret: string; environment: MpEnvironment;
+    sellerId: string; refreshToken: string }, retain: (result: OAuthTokenResult) => Promise<void>): Promise<ExchangedOAuthGrant>;
 }
 
 function abortable<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
@@ -59,6 +61,7 @@ async function readJson(response: Response, signal: AbortSignal): Promise<Record
   finally {
     // Cancel without awaiting an uncooperative remote stream; release any pending read as well.
     if (reader) { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
+    else if (response.body) void response.body.cancel().catch(() => undefined);
   }
 }
 
@@ -77,9 +80,11 @@ async function requestJson(fetchImpl: typeof fetch, url: string, init: RequestIn
 }
 
 function parseScopes(value: unknown): string[] {
-  if (typeof value !== 'string' || value.length > 2048) throw new MpOAuthProviderError();
+  // Missing/malformed permissions must fail validation AFTER retaining a structurally complete
+  // rotating pair. An empty list is never accepted by validate(), but remains recoverable in 3C.
+  if (typeof value !== 'string' || value.length > 2048) return [];
   const scopes = [...new Set(value.split(/\s+/).filter(Boolean))].sort();
-  if (!['offline_access', 'read', 'write'].every(required => scopes.includes(required))) throw new MpOAuthProviderError();
+  if (scopes.length > 32 || !scopes.every(scope => /^[a-z][a-z0-9_:.-]{0,63}$/.test(scope))) return [];
   return scopes;
 }
 
@@ -96,8 +101,28 @@ function isOpaqueProviderToken(value: unknown): value is string {
 
 export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs = 5000): MpOAuthProvider {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 5000) throw new MpOAuthProviderError();
+  function parseToken(token: Record<string, unknown>): OAuthTokenResult {
+    if (token.token_type !== 'bearer' || !isOpaqueProviderToken(token.access_token)
+      || !isOpaqueProviderToken(token.refresh_token) || !Number.isInteger(token.expires_in)
+      || (token.expires_in as number) < 1 || (token.expires_in as number) > 31622400 || typeof token.live_mode !== 'boolean') {
+      throw new MpOAuthProviderError();
+    }
+    return { sellerId: parseSellerId(token.user_id), scopes: parseScopes(token.scope), accessToken: token.access_token,
+      refreshToken: token.refresh_token, expiresInSeconds: token.expires_in as number,
+      environment: token.live_mode ? 'production' : 'test' };
+  }
+  async function validate(result: OAuthTokenResult, environment: MpEnvironment, sellerId?: string): Promise<ExchangedOAuthGrant> {
+    if (result.environment !== environment || (sellerId !== undefined && result.sellerId !== sellerId)
+      || !['offline_access','read','write'].every(scope => result.scopes.includes(scope))) throw new MpOAuthProviderError();
+    const identity = await requestJson(fetchImpl, SELLER_ENDPOINT, {
+      method: 'GET', headers: { Accept: 'application/json', Authorization: `Bearer ${result.accessToken}` },
+    }, timeoutMs);
+    if (parseSellerId(identity.id) !== result.sellerId) throw new MpOAuthProviderError();
+    return { sellerId: result.sellerId, accessToken: result.accessToken, refreshToken: result.refreshToken,
+      scopes: result.scopes, expiresInSeconds: result.expiresInSeconds };
+  }
   return {
-    async exchangeAuthorizationCode(input): Promise<ExchangedOAuthGrant> {
+    async exchangeAuthorizationCode(input, retain): Promise<ExchangedOAuthGrant> {
       if (!input.clientId || !input.clientSecret || !input.code || !input.state || !input.codeVerifier
         || input.redirectUri !== MP_OAUTH_REDIRECT_URI) throw new MpOAuthProviderError();
       const token = await requestJson(fetchImpl, TOKEN_ENDPOINT, {
@@ -114,24 +139,23 @@ export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs
           test_token: input.environment === 'test' ? 'true' : 'false',
         }),
       }, timeoutMs);
-      if (token.token_type !== 'bearer' || !isOpaqueProviderToken(token.access_token)
-        || !isOpaqueProviderToken(token.refresh_token) || !Number.isInteger(token.expires_in)
-        || (token.expires_in as number) < 1 || (token.expires_in as number) > 31622400
-        || typeof token.live_mode !== 'boolean' || token.live_mode !== (input.environment === 'production')) {
-        throw new MpOAuthProviderError();
-      }
-      const sellerId = parseSellerId(token.user_id);
-      const scopes = parseScopes(token.scope);
       if (!validMpId(input.clientId)) throw new MpOAuthProviderError();
-
-      const identity = await requestJson(fetchImpl, SELLER_ENDPOINT, {
-        method: 'GET',
-        headers: { Accept: 'application/json', Authorization: `Bearer ${token.access_token}` },
+      const result = parseToken(token);
+      if (retain) await retain(result);
+      return validate(result, input.environment);
+    },
+    async refreshCredentials(input, retain): Promise<ExchangedOAuthGrant> {
+      if (!validMpId(input.clientId) || !validMpId(input.sellerId) || !input.clientSecret
+        || !isOpaqueProviderToken(input.refreshToken)) throw new MpOAuthProviderError();
+      const token = await requestJson(fetchImpl, TOKEN_ENDPOINT, {
+        method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: input.clientId, client_secret: input.clientSecret,
+          grant_type: 'refresh_token', refresh_token: input.refreshToken,
+          test_token: input.environment === 'test' ? 'true' : 'false' }),
       }, timeoutMs);
-      if (parseSellerId(identity.id) !== sellerId) throw new MpOAuthProviderError();
-
-      return { sellerId, accessToken: token.access_token, refreshToken: token.refresh_token,
-        scopes, expiresInSeconds: token.expires_in as number };
+      const result = parseToken(token);
+      await retain(result); // Retain BEFORE identity/scopes/environment checks: the rotating pair may already exist.
+      return validate(result, input.environment, input.sellerId);
     },
   };
 }

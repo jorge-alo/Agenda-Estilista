@@ -29,6 +29,7 @@ export function createMpOAuthRouter(controller = createRuntimeMpOAuthController(
   router.get('/status', controller.status);
   router.post('/start', startLimiter, controller.start);
   router.post('/confirm', controller.confirm);
+  router.post('/refresh', startLimiter, controller.refresh);
   router.delete('/binding', controller.disconnect);
   return router;
 }

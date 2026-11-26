@@ -16,6 +16,12 @@ ejecutar automáticamente todos los SQL de esta carpeta.
 - `20261125_005_mp_oauth_exchange_fencing.sql`: correcciones de REVIEW etapa 2; agrega barrera
   durable por aplicación/ambiente, generación y deadlines absolutos. Requiere 002–004 completas y
   ningún intento vivo. No reescribe 002/003/004. Aplicada solo en Docker local.
+- `20261125_006_mp_oauth_operations.sql`: etapa 3B, diario/auditoría de canjes y refresh bajo demanda.
+  Requiere 005 y workers OAuth detenidos, sin intentos vivos. Preserva generaciones e importa gates
+  inciertos como operaciones `uncertain`, sin desbloquearlos. Aplicada solo Docker. No incluye 3C.
+- `20261125_007_mp_oauth_affectation.sql`: REVIEW 3B; afectación fail-closed y asociación histórica.
+  Requiere 006 con workers detenidos y sin operaciones vivas. No reescribe 006 ni cambia AAD/fences.
+  Históricos sin evidencia quedan `legacy_unresolved`, no se inventan vínculos. Solo Docker.
 - El primer borrador `001`, aplicado parcialmente solo en Docker, está archivado fuera de
   `migrations/` en `server/migration-archive/20261125_001_mp_oauth_persistence.sql`; es evidencia,
   no ejecutable. Creó `mp_oauth_accounts` vacío y falló al crear la FK del binding.
@@ -30,6 +36,12 @@ ejecutar automáticamente todos los SQL de esta carpeta.
 - Runner REVIEW 005: `node --require ts-node/register/transpile-only src/scripts/apply-mp-oauth-review-local.ts --apply`
   desde `server/`; revisa precondiciones, aplica solo 005 y preserva DDL/conteos de tablas existentes.
   Nunca repetir una aplicación completa/parcial ni limpiar una barrera incierta para permitir reintentos.
+- Runner 3B 006: `node --require ts-node/register/transpile-only src/scripts/apply-mp-oauth-3b-local.ts --apply`
+  requiere esquema 005, objetos 006 ausentes, ningún intento vivo y gates idle/uncertain. Valida
+  restricciones/triggers y preservación de tablas centrales, conteos y fences previos. No reejecutar.
+- Runner REVIEW 007: `node --require ts-node/register/transpile-only src/scripts/apply-mp-oauth-affectation-local.ts --apply`
+  exige 006 completa y columnas 007 ausentes; compara datos originales y hashes de envelopes/AAD.
+  No desbloquea ni elimina incertidumbres. No repetir ante instalación completa/parcial.
 
 Aplicadas solo en `agenda_mysql / agenda_db`. No aplicar en Railway sin aprobación separada.
 Detalle, precondiciones, evidencia y rollback no destructivo: `../../docs/database.md` §29.

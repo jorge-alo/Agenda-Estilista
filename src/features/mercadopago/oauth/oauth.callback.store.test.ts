@@ -47,6 +47,7 @@ async function fixture(run: (value: Fixture) => Promise<void>): Promise<void> {
     }
     await query('DELETE FROM mp_oauth_accounts WHERE application_id = ?', [appId]);
     await query('DELETE FROM mp_oauth_exchange_gates WHERE application_id = ?', [appId]);
+    await query('DELETE FROM mp_oauth_operations WHERE application_id = ?', [appId]);
   }
 }
 

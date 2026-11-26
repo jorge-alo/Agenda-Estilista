@@ -30,6 +30,7 @@ function safeError(error: MpOAuthError): { status: number; message: string } {
     case 'PERSISTENCE_UNAVAILABLE': return { status: 500, message: 'No se pudo completar la vinculación de Mercado Pago.' };
     case 'AUTHORIZATION_BUSY': return { status: 409, message: 'Hay una autorización de Mercado Pago en curso. Esperá a que finalice.' };
     case 'EXCHANGE_REVIEW_REQUIRED': return { status: 503, message: 'Un canje de Mercado Pago requiere revisión antes de iniciar otra autorización.' };
+    case 'RECONNECT_REQUIRED': return { status: 409, message: 'La cuenta requiere una nueva autorización de Mercado Pago.' };
   }
 }
 
@@ -77,6 +78,7 @@ export function createMpOAuthController(service: OAuthService) {
           binding: result.binding ? publicBinding(result.binding) : null,
           pendingConfirmation: result.pendingConfirmation,
           authorizationInProgress: result.authorizationInProgress,
+          credentialStatus: result.credentialStatus,
           legacyTokenConfigured: result.legacyTokenConfigured,
         });
       } catch (error: unknown) {
@@ -118,6 +120,19 @@ export function createMpOAuthController(service: OAuthService) {
       } catch (error: unknown) {
         return sendFailure(res, error);
       }
+    },
+
+    refresh: async (req: JwtContextRequest, res: Response) => {
+      const base = contextFromRequest(req);
+      if (!base) return res.status(403).json({ error: 'No autorizado' });
+      if (req.body !== undefined && (req.body === null || typeof req.body !== 'object'
+        || Array.isArray(req.body) || Object.keys(req.body).length !== 0)) {
+        return res.status(400).json({ error: 'Solicitud inválida' });
+      }
+      try {
+        const result = await service.refresh(serviceContext(base, service.context));
+        return res.set('Cache-Control', 'no-store').status(200).json(result);
+      } catch (error: unknown) { return sendFailure(res, error); }
     },
 
     callback: async (req: Request, res: Response) => {
@@ -169,5 +184,5 @@ export function createRuntimeMpOAuthController() {
     catch (error: unknown) { return sendFailure(res, error); }
   };
   return { start: forward('start'), status: forward('status'), confirm: forward('confirm'),
-    disconnect: forward('disconnect'), callback: forward('callback') };
+    disconnect: forward('disconnect'), refresh: forward('refresh'), callback: forward('callback') };
 }

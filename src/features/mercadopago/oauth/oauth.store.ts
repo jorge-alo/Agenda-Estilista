@@ -1,13 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { CredentialCipher } from './credentialCipher';
+import { createOAuthJournal, type OAuthOperation } from './oauth.journal';
 import { MpOAuthError, validateContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
-  type OAuthCallbackClaim, type OAuthContext, type OAuthStatus, type VerifiedGrant } from './oauth.types';
+  type OAuthCallbackClaim, type OAuthContext, type OAuthStatus, type VerifiedGrant, type CredentialState,
+  type CredentialStatus, type OAuthTokenResult } from './oauth.types';
 
 interface BindingRow extends RowDataPacket {
   id: number; account_id: number; application_id: string; environment: OAuthContext['environment'];
   seller_id: string; credential_revision: number; connected_at: string; disconnected_at: string | null;
   expires_at: string;
+  credential_state: CredentialState; valid: number; fresh: number;
+  affected: number; impact_review: number;
 }
 interface AccountRow extends RowDataPacket {
   id: number; credential_revision: number; credentials_ciphertext: string; scopes?: string;
@@ -21,14 +25,22 @@ interface AttemptRow extends RowDataPacket {
   pending_token_expires_at: string | null; token_expires_at: string; usable: number;
 }
 interface GateRow extends RowDataPacket {
-  generation: number; phase: 'idle' | 'exchanging' | 'awaiting_confirmation' | 'uncertain';
+  generation: number; phase: 'idle' | 'prepared' | 'exchanging' | 'awaiting_confirmation' | 'uncertain';
   owner_local_id: number | null; owner_attempt_id: number | null; unexpired: number;
+  operation_id: string | null;
 }
 
+// Shared operation metadata, never a gate lock. Unknown subject means no seller is provably unrelated.
+const impactForAccount = `o.application_id=a.application_id AND o.environment=a.environment
+  AND (o.impact_scope='unknown' OR (o.impact_scope='seller' AND o.affected_seller_id=a.seller_id))`;
 const bindingSelect = `SELECT b.id, b.account_id, b.application_id, b.environment, a.seller_id,
   a.credential_revision, DATE_FORMAT(b.connected_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS connected_at,
   DATE_FORMAT(b.disconnected_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS disconnected_at,
-  DATE_FORMAT(a.expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at
+  DATE_FORMAT(a.expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at,a.credential_state,
+  (a.expires_at>UTC_TIMESTAMP(3)) AS valid,(a.expires_at>TIMESTAMPADD(SECOND,300,UTC_TIMESTAMP(3))) AS fresh,
+  EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount}) AS affected,
+  EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount}
+    AND o.state IN ('uncertain','closed_unconfirmed')) AS impact_review
   FROM mp_oauth_bindings b JOIN mp_oauth_accounts a
     ON a.id = b.account_id AND a.application_id = b.application_id AND a.environment = b.environment
   WHERE b.local_id = ? AND b.application_id = ? AND b.environment = ?`;
@@ -87,6 +99,7 @@ function validateExchangedGrant(grant: ExchangedOAuthGrant): string {
 // Dormant internal store: no HTTP/OAuth exchanges, DB singleton, dotenv, schedulers or payment readers.
 // All public methods verify a current admin membership; shared grants are never listed globally.
 export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher) {
+  const journal = createOAuthJournal(cipher);
   async function run<T>(ctx: OAuthContext, write: boolean,
     action: (connection: PoolConnection, legacyConfigured: boolean) => Promise<T>): Promise<T> {
     validateContext(ctx);
@@ -133,28 +146,41 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
       `INSERT INTO mp_oauth_exchange_gates (application_id,environment,updated_at) VALUES (?,?,UTC_TIMESTAMP(3))
        ON DUPLICATE KEY UPDATE generation=generation`, [ctx.applicationId, ctx.environment]);
     const [rows] = await connection.query<GateRow[]>(
-      `SELECT generation,phase,owner_local_id,owner_attempt_id,(deadline_at>UTC_TIMESTAMP(3)) AS unexpired
+      `SELECT generation,phase,owner_local_id,owner_attempt_id,operation_id,(deadline_at>UTC_TIMESTAMP(3)) AS unexpired
        FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=? FOR UPDATE`,
       [ctx.applicationId, ctx.environment]);
     const gate = rows[0];
     // Only a completed, staged exchange may expire safely. No remote call is still outstanding.
     if (gate.phase === 'awaiting_confirmation' && !gate.unexpired) {
       await releaseGate(connection, ctx, gate);
-      return { ...gate, phase: 'idle', owner_local_id: null, owner_attempt_id: null };
+      return { ...gate, phase: 'idle', owner_local_id: null, owner_attempt_id: null, operation_id: null };
+    }
+    if (['prepared','exchanging'].includes(gate.phase) && !gate.unexpired) {
+      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'dispatch_window_elapsed');
+      await connection.query(
+        "UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?",
+        [ctx.applicationId, ctx.environment, gate.generation]);
+      return { ...gate, phase: 'uncertain' };
     }
     return gate;
   }
 
   async function releaseGate(connection: PoolConnection, ctx: OAuthContext, gate: GateRow): Promise<void> {
+    if (gate.phase === 'uncertain') throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+    if (gate.operation_id) {
+      const operation = await journal.load(connection, ctx, gate.operation_id);
+      if (operation.state === 'uncertain') throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+      await journal.finish(connection, operation, 'closed_unconfirmed', 'known_operation_closed');
+    }
     await connection.query(
       `UPDATE mp_oauth_exchange_gates SET phase='idle',owner_local_id=NULL,owner_attempt_id=NULL,
-       deadline_at=NULL,updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?`,
+       operation_id=NULL,deadline_at=NULL,updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?`,
       [ctx.applicationId, ctx.environment, gate.generation]);
   }
 
   function gateError(gate: GateRow): 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | null {
     if (gate.phase === 'idle') return null;
-    if (gate.phase === 'uncertain' || (gate.phase === 'exchanging' && !gate.unexpired)) return 'EXCHANGE_REVIEW_REQUIRED';
+    if (gate.phase === 'uncertain' || (['prepared','exchanging'].includes(gate.phase) && !gate.unexpired)) return 'EXCHANGE_REVIEW_REQUIRED';
     return 'AUTHORIZATION_BUSY';
   }
 
@@ -167,6 +193,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     if (!ownsGate(gate, ctx, row)) return;
     if (gate.phase === 'awaiting_confirmation') await releaseGate(connection, ctx, gate);
     else if (gate.phase === 'exchanging') {
+      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'authorization_interrupted');
       await connection.query(
         `UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3)
          WHERE application_id=? AND environment=? AND generation=? AND owner_local_id=? AND owner_attempt_id=?`,
@@ -224,7 +251,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     if (current) {
       accountId = current.id;
       const [update] = await connection.query<ResultSetHeader>(
-        `UPDATE mp_oauth_accounts SET credentials_ciphertext = ?, scopes = ?, credential_revision = ?,
+        `UPDATE mp_oauth_accounts SET credentials_ciphertext = ?, scopes = ?, credential_revision = ?,credential_state='ready',
          credential_updated_at = UTC_TIMESTAMP(3), expires_at = COALESCE(?,TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3)))
          WHERE id = ? AND application_id = ? AND environment = ? AND seller_id = ? AND credential_revision = ?`,
         [encrypted, scopes, revision, clock?.tokenExpiresAt ?? null, grant.expiresInSeconds, accountId, ctx.applicationId, ctx.environment,
@@ -259,7 +286,270 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     return binding;
   }
 
+  function checkOperationOwner(ctx: OAuthContext, gate: GateRow, op: OAuthOperation): void {
+    if (op.local_id !== ctx.localId || op.actor_user_id !== ctx.userId) throw new MpOAuthError('NOT_FOUND');
+    if (gate.operation_id !== op.id || gate.generation !== op.fence || gate.owner_local_id !== ctx.localId) {
+      throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+    }
+  }
+
+  // Private continuation of an already-authorized operation. No route accepts an operation ID.
+  // Retaining a remote outcome must survive admin disable/unlink, without creating any binding.
+  async function operationRun<T>(ctx: OAuthContext, operationId: string,
+    action: (connection: PoolConnection, gate: GateRow, operation: OAuthOperation) => Promise<T>): Promise<T> {
+    validateContext(ctx);
+    if (!/^[0-9a-f-]{36}$/.test(operationId)) throw new MpOAuthError('INVALID_INPUT');
+    let connection: PoolConnection | undefined;
+    try {
+      connection = await db.getConnection();
+      await connection.beginTransaction();
+      await connection.query('SELECT id FROM locales WHERE id=? FOR UPDATE', [ctx.localId]);
+      const gate = await lockGate(connection, ctx);
+      const operation = await journal.load(connection, ctx, operationId);
+      if (operation.local_id !== ctx.localId || operation.actor_user_id !== ctx.userId) throw new MpOAuthError('NOT_FOUND');
+      const result = await action(connection, gate, operation);
+      await connection.commit();
+      return result;
+    } catch (error: unknown) {
+      try { await connection?.rollback(); } catch { /* Sanitized failure only. */ }
+      throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
+    } finally { connection?.release(); }
+  }
+
+  async function quarantine(connection: PoolConnection, ctx: OAuthContext, gate: GateRow, op: OAuthOperation, reason: string) {
+    checkOperationOwner(ctx, gate, op);
+    await journal.uncertain(connection, op, reason);
+    await connection.query(
+      `UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3)
+       WHERE application_id=? AND environment=? AND generation=? AND operation_id=?`,
+      [ctx.applicationId, ctx.environment, op.fence, op.id]);
+  }
+
+  async function retainOperation(ctx: OAuthContext, operationId: string, result: OAuthTokenResult): Promise<void> {
+    const accepted = await operationRun(ctx, operationId, async (connection, gate, op) => {
+      checkOperationOwner(ctx, gate, op);
+      if (!['dispatched','uncertain'].includes(op.state) || op.result_ciphertext) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+      await journal.retain(connection, op, result);
+      if (gate.phase !== 'exchanging' || !gate.unexpired || op.state === 'uncertain') {
+        await quarantine(connection, ctx, gate, op, 'late_result_retained');
+        return false;
+      }
+      return true;
+    });
+    if (!accepted) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+  }
+
+  function statusOf(row: BindingRow): CredentialStatus {
+    if (Number(row.affected)) return Number(row.impact_review) ? 'review_required' : 'refreshing';
+    return row.credential_state !== 'ready' ? row.credential_state : Number(row.fresh) ? 'ready' : Number(row.valid) ? 'expires_soon' : 'expired';
+  }
+
+  async function requireUnaffected(connection: PoolConnection, ctx: OAuthContext, sellerId: string) {
+    // Current locking read after acquiring the gate, not the preliminary RR snapshot.
+    const [impact] = await connection.query<RowDataPacket[]>(
+      `SELECT state FROM mp_oauth_operations WHERE application_id=? AND environment=?
+       AND (impact_scope='unknown' OR (impact_scope='seller' AND affected_seller_id=?)) FOR SHARE`,
+      [ctx.applicationId, ctx.environment, sellerId]);
+    if (impact.length) throw new MpOAuthError(impact.some(row => ['uncertain','closed_unconfirmed'].includes(row.state))
+      ? 'EXCHANGE_REVIEW_REQUIRED' : 'AUTHORIZATION_BUSY');
+  }
+
+  async function verifyOperationGrant(connection: PoolConnection, ctx: OAuthContext, gate: GateRow,
+    op: OAuthOperation, grant: ExchangedOAuthGrant) {
+    checkOperationOwner(ctx, gate, op);
+    if (!['result_retained','uncertain'].includes(op.state)) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+    const retained = journal.readResult(op);
+    validateExchangedGrant(grant);
+    if (retained.environment !== ctx.environment || (op.kind === 'refresh' && retained.sellerId !== op.seller_id)
+      || retained.sellerId !== grant.sellerId || retained.accessToken !== grant.accessToken || retained.refreshToken !== grant.refreshToken
+      || [...retained.scopes].sort().join(' ') !== [...grant.scopes].sort().join(' ')
+      || retained.expiresInSeconds !== grant.expiresInSeconds
+      || !['read','write','offline_access'].every(scope => grant.scopes.includes(scope))) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+    // Narrowing affected scope records evidence only; it does NOT release an uncertain fence.
+    await journal.verified(connection, op, grant.sellerId);
+  }
+
+  async function authorizationOperationId(ctx: OAuthContext, attemptId: number): Promise<string> {
+    let connection: PoolConnection | undefined;
+    try {
+      connection = await db.getConnection();
+      const [rows] = await connection.query<RowDataPacket[]>(
+        `SELECT id FROM mp_oauth_operations WHERE oauth_attempt_id=? AND local_id=? AND actor_user_id=?
+         AND application_id=? AND environment=? AND kind='authorization_code'`,
+        [attemptId, ctx.localId, ctx.userId, ctx.applicationId, ctx.environment]);
+      if (rows.length !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+      return rows[0].id as string;
+    } catch (error: unknown) {
+      throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
+    } finally { connection?.release(); }
+  }
+
   return {
+    // Fast path: no gate read/lock and no mutation. Unrelated sellers remain usable even if
+    // a different exchange is active/uncertain or the gate row is locked by another process.
+    readUsableAccess(ctx: OAuthContext, marginSeconds = 300) {
+      return run(ctx, false, async connection => {
+        if (![0,300].includes(marginSeconds)) throw new MpOAuthError('INVALID_INPUT');
+        const [secrets] = await connection.query<RowDataPacket[]>(
+          `SELECT a.credentials_ciphertext,a.seller_id,a.credential_revision,
+             DATE_FORMAT(a.expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at
+           FROM mp_oauth_accounts a JOIN mp_oauth_bindings b
+             ON b.account_id=a.id AND b.application_id=a.application_id AND b.environment=a.environment
+           WHERE b.local_id=? AND b.application_id=? AND b.environment=? AND b.disconnected_at IS NULL AND a.credential_state='ready'
+             AND NOT EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount})
+             AND a.expires_at>TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)) FOR SHARE`,
+          [...scope(ctx), marginSeconds]);
+        if (!secrets.length) return null;
+        try {
+          const pair: unknown = JSON.parse(cipher.decrypt(secrets[0].credentials_ciphertext, accountAAD(ctx, secrets[0].seller_id)));
+          if (!pair || typeof pair !== 'object' || !('accessToken' in pair) || typeof pair.accessToken !== 'string') throw new Error();
+          return { accessToken: pair.accessToken, expiresAt: secrets[0].expires_at as string, credentialRevision: secrets[0].credential_revision as number };
+        } catch { throw new MpOAuthError('CREDENTIAL_UNAVAILABLE'); }
+      });
+    },
+
+    prepareRefresh(ctx: OAuthContext): Promise<{ status: 'ready' } | { status: 'prepared'; operationId: string }> {
+      return run(ctx, true, async (connection, legacyConfigured) => {
+        if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
+        const [snapshot] = await connection.query<BindingRow[]>(`${bindingSelect} AND b.disconnected_at IS NULL`, scope(ctx));
+        if (!snapshot.length) throw new MpOAuthError('NOT_FOUND');
+        if (Number(snapshot[0].affected)) throw new MpOAuthError(Number(snapshot[0].impact_review) ? 'EXCHANGE_REVIEW_REQUIRED' : 'AUTHORIZATION_BUSY');
+        if (statusOf(snapshot[0]) === 'ready') return { status: 'ready' as const }; // No gate, even when another seller is quarantined.
+        const gate = await lockGate(connection, ctx);
+        const blocked = gateError(gate);
+        if (blocked) throw new MpOAuthError(blocked);
+        await requireUnaffected(connection, ctx, snapshot[0].seller_id);
+        const [rows] = await connection.query<BindingRow[]>(`${bindingSelect} AND b.disconnected_at IS NULL FOR UPDATE`, scope(ctx));
+        if (!rows.length) throw new MpOAuthError('NOT_FOUND');
+        const row = rows[0];
+        if (statusOf(row) === 'ready') return { status: 'ready' as const };
+        if (row.credential_state === 'review_required') throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+        if (row.credential_state === 'reconnect_required') throw new MpOAuthError('RECONNECT_REQUIRED');
+        if (row.credential_state !== 'ready') throw new MpOAuthError('AUTHORIZATION_BUSY');
+        if (gate.generation >= 4294967295) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+        const fence = gate.generation + 1;
+        const op = await journal.prepare(connection, ctx, 'refresh', fence, {
+          accountId: row.account_id, bindingId: row.id, sellerId: row.seller_id, baseRevision: row.credential_revision,
+        });
+        await connection.query(
+          `UPDATE mp_oauth_exchange_gates SET generation=?,phase='prepared',owner_local_id=?,owner_attempt_id=NULL,
+           operation_id=?,deadline_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3)
+           WHERE application_id=? AND environment=?`, [fence, ctx.localId, op.id, ctx.applicationId, ctx.environment]);
+        await connection.query(
+          `UPDATE mp_oauth_accounts SET credential_state='refreshing' WHERE id=? AND application_id=? AND environment=? AND credential_revision=?`,
+          [row.account_id, ctx.applicationId, ctx.environment, row.credential_revision]);
+        return { status: 'prepared' as const, operationId: op.id };
+      });
+    },
+
+    async dispatchRefresh(ctx: OAuthContext, operationId: string) {
+      const result = await run(ctx, true, async connection => {
+        const gate = await lockGate(connection, ctx);
+        const op = await journal.load(connection, ctx, operationId);
+        checkOperationOwner(ctx, gate, op);
+        if (op.kind !== 'refresh' || op.state !== 'prepared' || gate.phase !== 'prepared' || !gate.unexpired) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+        const [accounts] = await connection.query<(AccountRow & { scopes: string; seller_id: string })[]>(
+          `SELECT a.id,a.credential_revision,a.credentials_ciphertext,a.scopes,a.seller_id FROM mp_oauth_accounts a
+           JOIN mp_oauth_bindings b ON b.account_id=a.id AND b.application_id=a.application_id AND b.environment=a.environment
+           WHERE a.id=? AND b.id=? AND b.local_id=? AND b.application_id=? AND b.environment=? FOR UPDATE`,
+          [op.account_id, op.binding_id, ...scope(ctx)]);
+        if (!accounts.length || accounts[0].credential_revision !== op.base_revision) throw new MpOAuthError('REVISION_CONFLICT');
+        const row = accounts[0];
+        let refreshToken: string | undefined;
+        let failure: 'CREDENTIAL_UNAVAILABLE' | 'RECONNECT_REQUIRED' | undefined;
+        try {
+          const pair: unknown = JSON.parse(cipher.decrypt(row.credentials_ciphertext, accountAAD(ctx, row.seller_id)));
+          if (!pair || typeof pair !== 'object' || !('refreshToken' in pair) || typeof pair.refreshToken !== 'string' || !pair.refreshToken.length) throw new Error();
+          refreshToken = pair.refreshToken;
+        } catch { failure = 'CREDENTIAL_UNAVAILABLE'; }
+        if (!['read','write','offline_access'].every(scope => row.scopes.split(' ').includes(scope))) failure = 'RECONNECT_REQUIRED';
+        if (failure) {
+          await journal.finish(connection, op, 'failed_before_dispatch', failure);
+          await connection.query("UPDATE mp_oauth_accounts SET credential_state=? WHERE id=? AND application_id=? AND environment=?",
+            [failure === 'RECONNECT_REQUIRED' ? 'reconnect_required' : 'review_required', row.id, ctx.applicationId, ctx.environment]);
+          await releaseGate(connection, ctx, gate);
+          return { failure };
+        }
+        await journal.dispatched(connection, op);
+        await connection.query(
+          `UPDATE mp_oauth_exchange_gates SET phase='exchanging',deadline_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3)
+           WHERE application_id=? AND environment=? AND generation=? AND operation_id=?`,
+          [ctx.applicationId, ctx.environment, op.fence, op.id]);
+        return { refreshToken: refreshToken!, sellerId: row.seller_id };
+      });
+      if (result.failure !== undefined) throw new MpOAuthError(result.failure);
+      return result;
+    },
+
+    retainRefreshResult(ctx: OAuthContext, operationId: string, result: OAuthTokenResult) {
+      return retainOperation(ctx, operationId, result);
+    },
+
+    async verifyRefreshResult(ctx: OAuthContext, operationId: string, grant: ExchangedOAuthGrant): Promise<void> {
+      await operationRun(ctx, operationId, async (connection, gate, op) => {
+        checkOperationOwner(ctx, gate, op);
+        if (op.kind !== 'refresh' || op.state !== 'result_retained' || gate.phase !== 'exchanging' || !gate.unexpired) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+        await verifyOperationGrant(connection, ctx, gate, op, grant);
+      });
+    },
+
+    commitRefresh(ctx: OAuthContext, operationId: string): Promise<void> {
+      return operationRun(ctx, operationId, async (connection, gate, op) => {
+        if (op.kind !== 'refresh') throw new MpOAuthError('INVALID_INPUT');
+        if (op.state === 'committed') return; // Lost commit acknowledgement: local replay is a no-op.
+        checkOperationOwner(ctx, gate, op);
+        if (op.state !== 'result_retained' || !op.verified_at || gate.phase !== 'exchanging' || !gate.unexpired) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+        const retained = journal.readResult(op);
+        if (retained.sellerId !== op.seller_id || retained.environment !== ctx.environment) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+        const [accounts] = await connection.query<AccountRow[]>(
+          `SELECT a.id,a.credential_revision FROM mp_oauth_accounts a JOIN mp_oauth_bindings b ON b.account_id=a.id
+           WHERE a.id=? AND b.id=? AND b.local_id=? AND b.application_id=? AND b.environment=? FOR UPDATE`,
+          [op.account_id, op.binding_id, ...scope(ctx)]);
+        if (!accounts.length || accounts[0].credential_revision !== op.base_revision) throw new MpOAuthError('REVISION_CONFLICT');
+        const encrypted = cipher.encrypt(JSON.stringify({ accessToken: retained.accessToken, refreshToken: retained.refreshToken }), accountAAD(ctx, retained.sellerId));
+        const [updated] = await connection.query<ResultSetHeader>(
+          `UPDATE mp_oauth_accounts SET credentials_ciphertext=?,scopes=?,credential_revision=credential_revision+1,
+           credential_state='ready',credential_updated_at=UTC_TIMESTAMP(3),expires_at=?
+           WHERE id=? AND application_id=? AND environment=? AND credential_revision=? AND ?>UTC_TIMESTAMP(3)
+             AND EXISTS (SELECT 1 FROM mp_oauth_operations WHERE id=? AND deadline_at>UTC_TIMESTAMP(3))`,
+          [encrypted, retained.scopes.join(' '), retained.tokenExpiresAt, op.account_id, ctx.applicationId, ctx.environment,
+            op.base_revision, retained.tokenExpiresAt, op.id]);
+        if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        await journal.finish(connection, op, 'committed', 'pair_rotated', (op.base_revision ?? 0) + 1);
+        const [time] = await connection.query<RowDataPacket[]>(
+          'SELECT (? > UTC_TIMESTAMP(3) AND deadline_at>UTC_TIMESTAMP(3)) AS usable FROM mp_oauth_operations WHERE id=?', [retained.tokenExpiresAt, op.id]);
+        if (!Number(time[0]?.usable)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        await releaseGate(connection, ctx, gate);
+      });
+    },
+
+    async failRefresh(ctx: OAuthContext, operationId: string): Promise<void> {
+      try {
+        await operationRun(ctx, operationId, async (connection, gate, op) => {
+          if (['committed','failed_before_dispatch','closed_unconfirmed'].includes(op.state)) return;
+          await quarantine(connection, ctx, gate, op, 'refresh_outcome_requires_review');
+        });
+      } catch { /* Durable closed gate remains; 3C owns recovery, never a blind retry. */ }
+    },
+
+    async retainAuthorizationResult(ctx: OAuthContext, attemptId: number, result: OAuthTokenResult): Promise<void> {
+      await retainOperation(ctx, await authorizationOperationId(ctx, attemptId), result);
+    },
+
+    async verifyAuthorizationResult(ctx: OAuthContext, attemptId: number, grant: ExchangedOAuthGrant): Promise<void> {
+      const id = await authorizationOperationId(ctx, attemptId);
+      await operationRun(ctx, id, async (connection, gate, original) => {
+        checkOperationOwner(ctx, gate, original);
+        let op = original;
+        if (op.state === 'dispatched') {
+          await journal.retain(connection, op, { ...grant, environment: ctx.environment });
+          op = await journal.load(connection, ctx, id);
+        }
+        // Persist proven subject BEFORE staging can fail on membership/vendor/DB validation.
+        await verifyOperationGrant(connection, ctx, gate, op, grant);
+      });
+    },
+
     getOAuthStatus(ctx: OAuthContext, attemptId?: number): Promise<OAuthStatus> {
       return run(ctx, true, async (connection, legacyConfigured) => {
         await expireLocalAttempts(connection, ctx);
@@ -287,6 +577,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           pendingConfirmation: attempt ? { attemptId: attempt.id, sellerId: attempt.pending_seller_id,
             confirmationExpiresAt: attempt.confirmation_expires_at } : null,
           authorizationInProgress: Number(inProgress[0]?.total ?? 0) > 0,
+          credentialStatus: !bindings.length ? 'not_linked' : statusOf(bindings[0]),
           legacyTokenConfigured: legacyConfigured };
       });
     },
@@ -391,6 +682,8 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     rewrapCredentials(ctx: OAuthContext, bindingId: number, expectedRevision: number): Promise<void> {
       return run(ctx, true, async connection => {
         validateRevision(expectedRevision);
+        const blocked = gateError(await lockGate(connection, ctx));
+        if (blocked) throw new MpOAuthError(blocked);
         const binding = await bindingById(connection, ctx, bindingId);
         const [rows] = await connection.query<AccountRow[]>(
           `SELECT a.id, a.credentials_ciphertext, a.credential_revision FROM mp_oauth_accounts a
@@ -483,10 +776,12 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
         try { codeVerifier = cipher.decrypt(row.verifier_ciphertext, attemptAAD(ctx, hash)); }
         catch { throw new MpOAuthError('CREDENTIAL_UNAVAILABLE'); }
         const fence = gate.generation + 1;
+        const operation = await journal.prepare(connection, ctx, 'authorization_code', fence, { attemptId: row.id });
+        await journal.dispatched(connection, operation);
         await connection.query(
           `UPDATE mp_oauth_exchange_gates SET generation=?,phase='exchanging',owner_local_id=?,owner_attempt_id=?,
-           deadline_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3)
-           WHERE application_id=? AND environment=?`, [fence, ctx.localId, row.id, applicationId, environment]);
+           operation_id=?,deadline_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3)
+           WHERE application_id=? AND environment=?`, [fence, ctx.localId, row.id, operation.id, applicationId, environment]);
         const [updated] = await connection.query<ResultSetHeader>(
           `UPDATE mp_oauth_attempts SET callback_status='exchanging',consumed_at=UTC_TIMESTAMP(3),
            exchange_fence=?,exchange_deadline_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3))
@@ -549,6 +844,11 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           || gate.phase !== 'exchanging' || !gate.unexpired || !ownsGate(gate, ctx, rows[0])) {
           throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
         }
+        if (!gate.operation_id) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        let operation = await journal.load(connection, ctx, gate.operation_id);
+        if (operation.state === 'dispatched') await journal.retain(connection, operation, { ...grant, environment: ctx.environment });
+        operation = await journal.load(connection, ctx, gate.operation_id);
+        await verifyOperationGrant(connection, ctx, gate, operation, grant);
         const [history] = await connection.query<BindingRow[]>(`${bindingSelect} ORDER BY b.id DESC LIMIT 1`, scope(ctx));
         if (history.length && history[0].seller_id !== grant.sellerId) throw new MpOAuthError('SELLER_CHANGE_UNAVAILABLE');
         const [accounts] = await connection.query<AccountRow[]>(
@@ -665,6 +965,10 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
               AND exchange_fence=? AND confirmation_expires_at>UTC_TIMESTAMP(3) AND pending_token_expires_at>UTC_TIMESTAMP(3)`,
           [attemptId, ctx.localId, ctx.userId, gate.generation]);
         if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        if (gate.operation_id) {
+          await journal.finish(connection, await journal.load(connection, ctx, gate.operation_id), 'committed', 'admin_confirmed', binding.credentialRevision,
+            { accountId: binding.accountId, bindingId: binding.id, sellerId: binding.sellerId, baseRevision: grant.expectedRevision });
+        }
         await releaseGate(connection, ctx, gate);
         return { status: 'confirmed' as const, binding };
       });

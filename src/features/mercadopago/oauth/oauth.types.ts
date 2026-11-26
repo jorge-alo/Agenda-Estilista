@@ -21,6 +21,9 @@ export interface VerifiedGrant {
 
 // Validated in the callback after token exchange and an authenticated /users/me seller check.
 export type ExchangedOAuthGrant = Omit<VerifiedGrant, 'expectedRevision'>;
+export interface OAuthTokenResult extends ExchangedOAuthGrant { environment: MpEnvironment }
+export type CredentialState = 'ready' | 'refreshing' | 'reconnect_required' | 'review_required';
+export type CredentialStatus = CredentialState | 'expires_soon' | 'expired' | 'not_linked';
 
 export interface OAuthCallbackClaim {
   attemptId: number;
@@ -40,6 +43,7 @@ export interface OAuthStatus {
   pendingConfirmation: OAuthPendingConfirmation | null;
   authorizationInProgress: boolean;
   legacyTokenConfigured: boolean;
+  credentialStatus: CredentialStatus;
 }
 
 export interface OAuthBinding {
@@ -58,7 +62,7 @@ export class MpOAuthError extends Error {
   constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND'
     | 'SELLER_CHANGE_UNAVAILABLE' | 'LEGACY_REQUIRES_REVIEW' | 'REVISION_CONFLICT'
     | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE'
-    | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED') {
+    | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | 'RECONNECT_REQUIRED') {
     super(`MP_OAUTH_${code}`);
     this.name = 'MpOAuthError';
   }

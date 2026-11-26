@@ -28,6 +28,15 @@ export interface MpOAuthStore {
   getOAuthStatus(ctx: OAuthContext, attemptId?: number): ReturnType<ReturnType<typeof createMpOAuthStore>['getOAuthStatus']>;
   confirmCallback(ctx: OAuthContext, attemptId: number): ReturnType<ReturnType<typeof createMpOAuthStore>['confirmCallback']>;
   disconnectCurrentBinding(ctx: OAuthContext): ReturnType<ReturnType<typeof createMpOAuthStore>['disconnectCurrentBinding']>;
+  retainAuthorizationResult?: ReturnType<typeof createMpOAuthStore>['retainAuthorizationResult'];
+  verifyAuthorizationResult?: ReturnType<typeof createMpOAuthStore>['verifyAuthorizationResult'];
+  prepareRefresh: ReturnType<typeof createMpOAuthStore>['prepareRefresh'];
+  dispatchRefresh: ReturnType<typeof createMpOAuthStore>['dispatchRefresh'];
+  retainRefreshResult: ReturnType<typeof createMpOAuthStore>['retainRefreshResult'];
+  verifyRefreshResult: ReturnType<typeof createMpOAuthStore>['verifyRefreshResult'];
+  commitRefresh: ReturnType<typeof createMpOAuthStore>['commitRefresh'];
+  failRefresh: ReturnType<typeof createMpOAuthStore>['failRefresh'];
+  readUsableAccess: ReturnType<typeof createMpOAuthStore>['readUsableAccess'];
 }
 
 export function resolveMpOAuthRuntimeConfig(env: Readonly<Record<string, string | undefined>>): MpOAuthRuntimeConfig {
@@ -53,6 +62,24 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
   provider: MpOAuthProvider = createMpOAuthProvider()) {
   const redirectUri = MP_OAUTH_REDIRECT_URI;
 
+  async function refresh(ctx: OAuthContext): Promise<{ status: 'ready' | 'renewed' }> {
+    if (!provider.refreshCredentials) throw new MpOAuthConfigurationError();
+    const prepared = await store.prepareRefresh(ctx);
+    if (prepared.status === 'ready') return { status: 'ready' };
+    try {
+      const dispatch = await store.dispatchRefresh(ctx, prepared.operationId);
+      const result = await provider.refreshCredentials({ clientId: config.clientId, clientSecret: config.clientSecret,
+        environment: config.environment, sellerId: dispatch.sellerId, refreshToken: dispatch.refreshToken },
+      retained => store.retainRefreshResult(ctx, prepared.operationId, retained));
+      await store.verifyRefreshResult(ctx, prepared.operationId, result);
+      await store.commitRefresh(ctx, prepared.operationId);
+      return { status: 'renewed' };
+    } catch (error: unknown) {
+      await store.failRefresh(ctx, prepared.operationId);
+      throw error instanceof MpOAuthError ? error : new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
+    }
+  }
+
   function returnUrl(result: 'confirmation' | 'denied' | 'blocked' | 'error', attemptId?: number): string {
     const url = new URL('/admin', config.frontendUrl);
     url.searchParams.set('tab', 'configuracion');
@@ -62,6 +89,16 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
   }
 
   return {
+    refresh,
+    // Internal consumer only. No gateway/financial caller is wired in 3B.
+    async getUsableAccess(ctx: OAuthContext) {
+      const existing = await store.readUsableAccess(ctx, 300);
+      if (existing) return existing;
+      await refresh(ctx);
+      const renewed = await store.readUsableAccess(ctx, 0);
+      if (!renewed) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+      return renewed;
+    },
     context: { applicationId: config.clientId, environment: config.environment },
     async start(ctx: OAuthContext): Promise<{ authorizationUrl: string }> {
       const attempt = await store.createAttempt(ctx, redirectUri);
@@ -99,7 +136,9 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
         claim = await store.claimCallback(config.clientId, config.environment, state);
         const grant = await provider.exchangeAuthorizationCode({ clientId: config.clientId,
           clientSecret: config.clientSecret, code: input.code, state,
-          codeVerifier: claim.codeVerifier, redirectUri: claim.redirectUri, environment: config.environment });
+          codeVerifier: claim.codeVerifier, redirectUri: claim.redirectUri, environment: config.environment },
+        store.retainAuthorizationResult ? retained => store.retainAuthorizationResult!(claim!.context, claim!.attemptId, retained) : undefined);
+        await store.verifyAuthorizationResult?.(claim.context, claim.attemptId, grant);
         await store.stageCallbackGrant(claim.context, claim.attemptId, grant);
         return { redirectUrl: returnUrl('confirmation', claim.attemptId) };
       } catch (error: unknown) {
