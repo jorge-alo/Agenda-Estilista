@@ -157,7 +157,8 @@ test('3B: concurrent refresh, reconnect and rewrap cannot issue incompatible exc
     try {
       await entry;
       await assert.rejects(service(b, fake.provider).refresh(b), code('AUTHORIZATION_BUSY'));
-      await assert.rejects(store.createAttempt(b, uri), code('AUTHORIZATION_BUSY'));
+      const attempt = await store.createAttempt(b, uri);
+      await assert.rejects(store.claimCallback(b.applicationId, b.environment, attempt.state), code('AUTHORIZATION_BUSY'));
       await assert.rejects(store.rewrapCredentials(b, second.id, 2), code('AUTHORIZATION_BUSY'));
       assert.equal(fake.calls.length, 1);
     } finally { finish(); await running; }
@@ -237,7 +238,8 @@ test('3B: prepared crash and dispatched/no-response state keep durable fence wit
     const [after] = await sql('SELECT state,result_ciphertext FROM mp_oauth_operations WHERE id=?', [prepared.operationId]);
     assert.equal(after.state, 'uncertain');
     assert.equal(after.result_ciphertext, null);
-    await assert.rejects(store.createAttempt(b, uri), code('EXCHANGE_REVIEW_REQUIRED'));
+    assert.ok(await store.createAttempt(b, uri)); // Starting reauthorization must remain possible.
+    await assert.rejects(store.prepareRefresh(a), code('EXCHANGE_REVIEW_REQUIRED'));
   });
 });
 
@@ -271,8 +273,8 @@ test('3B: failed persistence rolls back pair, retains result and allows only rep
       return new Proxy(actual, { get(target, key) {
         if (key === 'query') return (text: unknown, ...args: unknown[]) => {
           const values = args[0];
-          if (typeof text === 'string' && text.includes('UPDATE mp_oauth_operations SET state=?')
-            && Array.isArray(values) && values[0] === 'committed') throw new Error('fixture SQL failure');
+          if (typeof text === 'string' && text.includes("UPDATE mp_oauth_operations SET state='committed'")
+            && Array.isArray(values)) throw new Error('fixture SQL failure');
           return Reflect.apply(target.query, target, [text, ...args]);
         };
         const value: unknown = Reflect.get(target, key);
@@ -339,6 +341,8 @@ test('3B: auth-code and refresh share the journal/gate; response survives later 
     const [op] = await sql("SELECT state,result_ciphertext FROM mp_oauth_operations WHERE application_id=? AND kind='authorization_code'", [a.applicationId]);
     assert.equal(op.state, 'uncertain');
     assert.ok(op.result_ciphertext && !String(op.result_ciphertext).includes(raw.refreshToken));
-    await assert.rejects(store.prepareRefresh(a), code('EXCHANGE_REVIEW_REQUIRED'));
+    const refresh = await store.prepareRefresh(a);
+    assert.equal(refresh.status, 'prepared'); // B is known and unrelated; no durable global gate.
+    if (refresh.status === 'prepared') await store.failRefresh(a, refresh.operationId);
   });
 });

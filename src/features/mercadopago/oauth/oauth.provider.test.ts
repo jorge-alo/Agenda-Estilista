@@ -38,7 +38,7 @@ test('MP OAuth provider: authorization_code includes PKCE/state/registered redir
   assert.ok(!JSON.stringify(grant).includes(clientSecret));
 });
 
-test('MP OAuth provider: production mode sends test_token=false and demands live response', async () => {
+test('MP OAuth provider: production mode sends test_token=false and accepts matching live response', async () => {
   const calls: RequestInit[] = [];
   const fetchDouble: typeof fetch = async (_input, init) => {
     calls.push(init ?? {});
@@ -58,6 +58,8 @@ test('MP OAuth provider: rejects seller mismatch, missing scopes, wrong environm
     [{ ...token, scope: 'read write' }, { id: 9812345 }],
     [token, { id: 9812346 }],
     [{ ...token, live_mode: true }, { id: 9812345 }],
+    [{ ...token, live_mode: null }, { id: 9812345 }],
+    [{ ...token, live_mode: 'false' }, { id: 9812345 }],
     [{ ...token, token_type: 'mac' }, { id: 9812345 }],
     [{ ...token, expires_in: 0 }, { id: 9812345 }],
     [{ ...token, user_id: Number.MAX_SAFE_INTEGER + 1 }, { id: 9812345 }],
@@ -67,6 +69,27 @@ test('MP OAuth provider: rejects seller mismatch, missing scopes, wrong environm
     const fetchDouble: typeof fetch = async () => json(count++ === 0 ? response : identity);
     await assert.rejects(createMpOAuthProvider(fetchDouble).exchangeAuthorizationCode({ clientId, clientSecret, code, state,
       codeVerifier: verifier, redirectUri: MP_OAUTH_REDIRECT_URI, environment: 'test' }), MpOAuthProviderError);
+  }
+});
+
+test('MP OAuth provider: absent live_mode uses configured environment, never infers test from absence', async () => {
+  for (const environment of ['test','production'] as const) {
+    let tokenPosts = 0, identityGets = 0;
+    const provider = createMpOAuthProvider(async (url, init) => {
+      if (String(url).endsWith('/oauth/token')) {
+        tokenPosts++;
+        assert.equal(JSON.parse(String(init?.body)).test_token, environment === 'test' ? 'true' : 'false');
+        return json({ access_token: accessToken, refresh_token: refreshToken, token_type: 'bearer', expires_in: 3600,
+          scope: 'read write offline_access', user_id: 9812345 });
+      }
+      identityGets++; return json({ id: 9812345 });
+    });
+    await provider.exchangeAuthorizationCode({ clientId, clientSecret, code, state, codeVerifier: verifier,
+      redirectUri: MP_OAUTH_REDIRECT_URI, environment }, async result => { assert.equal(result.environment, environment); });
+    await provider.refreshCredentials!({ clientId, clientSecret, environment, sellerId: '9812345', refreshToken },
+      async result => { assert.equal(result.environment, environment); });
+    assert.equal(tokenPosts, 2);
+    assert.equal(identityGets, 2);
   }
 });
 

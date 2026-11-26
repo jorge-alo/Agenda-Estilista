@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { CredentialCipher, credentialCipherFromEnvironment } from './credentialCipher';
-import { MP_OAUTH_REDIRECT_URI, createMpOAuthProvider, type MpOAuthProvider } from './oauth.provider';
+import { MP_OAUTH_REDIRECT_URI, createMpOAuthProvider, MpOAuthProviderError, type MpOAuthProvider } from './oauth.provider';
 import { createMpOAuthStore } from './oauth.store';
 import { MpOAuthError, validId, validMpId, type MpEnvironment, type OAuthContext } from './oauth.types';
 
@@ -29,6 +29,7 @@ export interface MpOAuthStore {
   confirmCallback(ctx: OAuthContext, attemptId: number): ReturnType<ReturnType<typeof createMpOAuthStore>['confirmCallback']>;
   disconnectCurrentBinding(ctx: OAuthContext): ReturnType<ReturnType<typeof createMpOAuthStore>['disconnectCurrentBinding']>;
   retainAuthorizationResult?: ReturnType<typeof createMpOAuthStore>['retainAuthorizationResult'];
+  receiveAuthorizationSubject?: ReturnType<typeof createMpOAuthStore>['receiveAuthorizationSubject'];
   verifyAuthorizationResult?: ReturnType<typeof createMpOAuthStore>['verifyAuthorizationResult'];
   prepareRefresh: ReturnType<typeof createMpOAuthStore>['prepareRefresh'];
   dispatchRefresh: ReturnType<typeof createMpOAuthStore>['dispatchRefresh'];
@@ -36,6 +37,7 @@ export interface MpOAuthStore {
   verifyRefreshResult: ReturnType<typeof createMpOAuthStore>['verifyRefreshResult'];
   commitRefresh: ReturnType<typeof createMpOAuthStore>['commitRefresh'];
   failRefresh: ReturnType<typeof createMpOAuthStore>['failRefresh'];
+  rejectRefresh: ReturnType<typeof createMpOAuthStore>['rejectRefresh'];
   readUsableAccess: ReturnType<typeof createMpOAuthStore>['readUsableAccess'];
 }
 
@@ -75,6 +77,10 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
       await store.commitRefresh(ctx, prepared.operationId);
       return { status: 'renewed' };
     } catch (error: unknown) {
+      if (error instanceof MpOAuthProviderError && error.rejected) {
+        await store.rejectRefresh(ctx, prepared.operationId);
+        throw new MpOAuthError('RECONNECT_REQUIRED');
+      }
       await store.failRefresh(ctx, prepared.operationId);
       throw error instanceof MpOAuthError ? error : new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
     }
@@ -137,7 +143,8 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
         const grant = await provider.exchangeAuthorizationCode({ clientId: config.clientId,
           clientSecret: config.clientSecret, code: input.code, state,
           codeVerifier: claim.codeVerifier, redirectUri: claim.redirectUri, environment: config.environment },
-        store.retainAuthorizationResult ? retained => store.retainAuthorizationResult!(claim!.context, claim!.attemptId, retained) : undefined);
+        store.retainAuthorizationResult ? retained => store.retainAuthorizationResult!(claim!.context, claim!.attemptId, retained) : undefined,
+        store.receiveAuthorizationSubject ? sellerId => store.receiveAuthorizationSubject!(claim!.context, claim!.attemptId, sellerId) : undefined);
         await store.verifyAuthorizationResult?.(claim.context, claim.attemptId, grant);
         await store.stageCallbackGrant(claim.context, claim.attemptId, grant);
         return { redirectUrl: returnUrl('confirmation', claim.attemptId) };

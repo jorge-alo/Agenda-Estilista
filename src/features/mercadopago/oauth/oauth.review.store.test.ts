@@ -52,7 +52,7 @@ async function claim(ctx: OAuthContext) {
 }
 after(async () => { await pool.end(); });
 
-test('review H2: seller-unknown callbacks are serialized BEFORE HTTP, across locals, through confirmation', async () => {
+test('ordering: token exchanges are serialized across locals, but confirmation does not hold the mutex', async () => {
   await fixture(async (a, b) => {
     const attemptA = await store.createAttempt(a, redirectUri);
     const attemptB = await store.createAttempt(b, redirectUri);
@@ -74,11 +74,11 @@ test('review H2: seller-unknown callbacks are serialized BEFORE HTTP, across loc
     const initial = grant();
     finish(initial);
     await pendingA;
-    await assert.rejects(store.createAttempt(b, redirectUri), code('AUTHORIZATION_BUSY'));
+    const queuedB = await store.createAttempt(b, redirectUri);
     const confirmedA = await store.confirmCallback(a, attemptA.attemptId);
     assert.equal(confirmedA.status, 'confirmed');
     if (confirmedA.status !== 'confirmed') return;
-    const next = await claim(b);
+    const next = { attempt: queuedB, claimed: await store.claimCallback(b.applicationId, b.environment, queuedB.state) };
     const newer = grant(initial.sellerId);
     await store.stageCallbackGrant(b, next.attempt.attemptId, newer);
     const confirmedB = await store.confirmCallback(b, next.attempt.attemptId);
@@ -93,22 +93,20 @@ test('review H2: seller-unknown callbacks are serialized BEFORE HTTP, across loc
   });
 });
 
-test('review H2: ambiguous exchange never expires into a new owner; delayed remote result is fenced', async () => {
+test('ordering: ambiguous unknown releases the mutex, but delayed local staging remains fenced', async () => {
   await fixture(async (a, b) => {
     const initial = grant();
     const connected = await store.saveVerifiedGrant(a, { ...initial, expectedRevision: 0 });
     const { attempt, claimed } = await claim(a);
     await store.failCallback(claimed.context, claimed.attemptId);
-    await query('UPDATE mp_oauth_exchange_gates SET deadline_at=TIMESTAMPADD(SECOND,-60,UTC_TIMESTAMP(3)) WHERE application_id=? AND environment=?',
-      [a.applicationId, a.environment]);
-    await assert.rejects(store.createAttempt(b, redirectUri), code('EXCHANGE_REVIEW_REQUIRED'));
+    assert.ok(await store.createAttempt(b, redirectUri));
     await assert.rejects(store.stageCallbackGrant(a, attempt.attemptId, grant()), code('ATTEMPT_UNAVAILABLE'));
-    await assert.rejects(store.saveVerifiedGrant(b, { ...grant(), expectedRevision: 1 }), code('EXCHANGE_REVIEW_REQUIRED'));
+    assert.ok(await store.readUsableAccess(a));
     const saved = await store.readCredentialsForBinding(a, connected.id);
     assert.ok(saved.accessToken === initial.accessToken && saved.refreshToken === initial.refreshToken);
     const [gate] = await query('SELECT generation,phase FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=?', [a.applicationId, a.environment]);
     assert.equal(gate.generation, 1);
-    assert.equal(gate.phase, 'uncertain');
+    assert.equal(gate.phase, 'idle');
   });
 });
 
@@ -119,7 +117,7 @@ test('review H3: original state expiry cannot admit a second attempt while excha
       consumed_at=TIMESTAMPADD(SECOND,-2,UTC_TIMESTAMP(3)),expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3))
       WHERE id=? AND local_id=?`, [attempt.attemptId, a.localId]);
     assert.equal((await store.getOAuthStatus(a)).authorizationInProgress, true);
-    await assert.rejects(store.createAttempt(a, redirectUri), code('AUTHORIZATION_BUSY'));
+    await assert.rejects(store.createAttempt(a, redirectUri), code('ATTEMPT_UNAVAILABLE'));
     await store.stageCallbackGrant(a, attempt.attemptId, grant());
     assert.equal((await store.confirmCallback(a, attempt.attemptId)).status, 'confirmed');
   });
@@ -134,7 +132,7 @@ test('review H3: elapsed exchange window is quarantined, never restarted or stag
     await query('UPDATE mp_oauth_exchange_gates SET deadline_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3)) WHERE application_id=? AND environment=?', [a.applicationId, a.environment]);
     assert.equal((await store.getOAuthStatus(a)).authorizationInProgress, false);
     await assert.rejects(store.stageCallbackGrant(a, attempt.attemptId, grant()), code('ATTEMPT_UNAVAILABLE'));
-    await assert.rejects(store.createAttempt(b, redirectUri), code('EXCHANGE_REVIEW_REQUIRED'));
+    assert.ok(await store.createAttempt(b, redirectUri));
   });
 });
 

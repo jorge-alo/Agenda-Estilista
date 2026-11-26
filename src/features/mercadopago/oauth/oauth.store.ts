@@ -30,9 +30,9 @@ interface GateRow extends RowDataPacket {
   operation_id: string | null;
 }
 
-// Shared operation metadata, never a gate lock. Unknown subject means no seller is provably unrelated.
+// Unknown authorization outcomes are advisory. Only a known subject fences its shared account.
 const impactForAccount = `o.application_id=a.application_id AND o.environment=a.environment
-  AND (o.impact_scope='unknown' OR (o.impact_scope='seller' AND o.affected_seller_id=a.seller_id))`;
+  AND o.impact_scope='seller' AND o.affected_seller_id=a.seller_id`;
 const bindingSelect = `SELECT b.id, b.account_id, b.application_id, b.environment, a.seller_id,
   a.credential_revision, DATE_FORMAT(b.connected_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS connected_at,
   DATE_FORMAT(b.disconnected_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS disconnected_at,
@@ -140,7 +140,8 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
   }
 
   // Lock order: local -> actor -> application/environment gate -> attempt -> account.
-  // Never hold SQL locks during HTTP. An uncertain exchange is NOT an expiring lease.
+  // Never hold SQL locks during HTTP. This is a short ordering mutex for ALL token POSTs.
+  // Its expiry cannot cancel HTTP or fence Mercado Pago, including a paused process before send.
   async function lockGate(connection: PoolConnection, ctx: OAuthContext): Promise<GateRow> {
     await connection.query(
       `INSERT INTO mp_oauth_exchange_gates (application_id,environment,updated_at) VALUES (?,?,UTC_TIMESTAMP(3))
@@ -150,32 +151,23 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
        FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=? FOR UPDATE`,
       [ctx.applicationId, ctx.environment]);
     const gate = rows[0];
-    // Only a completed, staged exchange may expire safely. No remote call is still outstanding.
-    if (gate.phase === 'awaiting_confirmation' && !gate.unexpired) {
+    if (gate.phase !== 'idle' && (gate.phase === 'uncertain' || !gate.unexpired)) {
+      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'mutex_window_elapsed');
       await releaseGate(connection, ctx, gate);
-      return { ...gate, phase: 'idle', owner_local_id: null, owner_attempt_id: null, operation_id: null };
-    }
-    if (['prepared','exchanging'].includes(gate.phase) && !gate.unexpired) {
-      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'dispatch_window_elapsed');
-      await connection.query(
-        "UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?",
-        [ctx.applicationId, ctx.environment, gate.generation]);
-      return { ...gate, phase: 'uncertain' };
+      return { ...gate, phase: 'idle', owner_local_id: null, owner_attempt_id: null, operation_id: null, unexpired: 0 };
     }
     return gate;
   }
 
   async function releaseGate(connection: PoolConnection, ctx: OAuthContext, gate: GateRow): Promise<void> {
-    if (gate.phase === 'uncertain') throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
-    if (gate.operation_id) {
-      const operation = await journal.load(connection, ctx, gate.operation_id);
-      if (operation.state === 'uncertain') throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
-      await journal.finish(connection, operation, 'closed_unconfirmed', 'known_operation_closed');
-    }
+    // Releasing a mutex is NOT closing its operation (a grant may still await confirmation).
+    // A stale continuation must never release another generation/operation's mutex.
+    if (!gate.operation_id) return;
     await connection.query(
       `UPDATE mp_oauth_exchange_gates SET phase='idle',owner_local_id=NULL,owner_attempt_id=NULL,
-       operation_id=NULL,deadline_at=NULL,updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?`,
-      [ctx.applicationId, ctx.environment, gate.generation]);
+        operation_id=NULL,deadline_at=NULL,updated_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=? AND generation=?
+        AND operation_id=? AND owner_local_id=? AND owner_attempt_id <=> ?`,
+      [ctx.applicationId, ctx.environment, gate.generation, gate.operation_id, gate.owner_local_id, gate.owner_attempt_id]);
   }
 
   function gateError(gate: GateRow): 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | null {
@@ -190,15 +182,20 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
   }
 
   async function closeAttemptGate(connection: PoolConnection, ctx: OAuthContext, row: AttemptRow, gate: GateRow) {
-    if (!ownsGate(gate, ctx, row)) return;
-    if (gate.phase === 'awaiting_confirmation') await releaseGate(connection, ctx, gate);
-    else if (gate.phase === 'exchanging') {
-      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'authorization_interrupted');
-      await connection.query(
-        `UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3)
-         WHERE application_id=? AND environment=? AND generation=? AND owner_local_id=? AND owner_attempt_id=?`,
-        [ctx.applicationId, ctx.environment, gate.generation, ctx.localId, row.id]);
+    const op = await attemptOperation(connection, ctx, row.id);
+    if (op) {
+      if (row.callback_status === 'awaiting_confirmation') await journal.finish(connection, op, 'closed_unconfirmed', 'confirmation_closed');
+      else await journal.uncertain(connection, op, 'authorization_interrupted');
     }
+    if (ownsGate(gate, ctx, row)) await releaseGate(connection, ctx, gate);
+  }
+
+  async function attemptOperation(connection: PoolConnection, ctx: OAuthContext, attemptId: number) {
+    const [rows] = await connection.query<RowDataPacket[]>(
+      `SELECT id FROM mp_oauth_operations WHERE application_id=? AND environment=? AND local_id=?
+       AND oauth_attempt_id=? AND kind='authorization_code' FOR UPDATE`,
+      [ctx.applicationId, ctx.environment, ctx.localId, attemptId]);
+    return rows.length === 1 ? journal.load(connection, ctx, rows[0].id as string) : null;
   }
 
   async function clearAttempt(connection: PoolConnection, ctx: OAuthContext, id: number): Promise<void> {
@@ -216,8 +213,11 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
        WHERE local_id=? AND application_id=? AND environment=? AND (
          (callback_status='pending' AND expires_at<=UTC_TIMESTAMP(3))
          OR (callback_status='exchanging' AND exchange_deadline_at<=UTC_TIMESTAMP(3))
-         OR (callback_status='awaiting_confirmation' AND
-           (confirmation_expires_at<=UTC_TIMESTAMP(3) OR pending_token_expires_at<=UTC_TIMESTAMP(3)))
+          OR (callback_status='awaiting_confirmation' AND
+            (confirmation_expires_at<=UTC_TIMESTAMP(3) OR pending_token_expires_at<=UTC_TIMESTAMP(3)
+              OR EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE o.oauth_attempt_id=mp_oauth_attempts.id
+                AND o.application_id=mp_oauth_attempts.application_id AND o.environment=mp_oauth_attempts.environment
+                AND o.state='closed_unconfirmed')))
        ) FOR UPDATE`, scope(ctx));
     for (const row of rows) {
       await closeAttemptGate(connection, ctx, row, gate);
@@ -317,20 +317,18 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
   }
 
   async function quarantine(connection: PoolConnection, ctx: OAuthContext, gate: GateRow, op: OAuthOperation, reason: string) {
-    checkOperationOwner(ctx, gate, op);
     await journal.uncertain(connection, op, reason);
-    await connection.query(
-      `UPDATE mp_oauth_exchange_gates SET phase='uncertain',updated_at=UTC_TIMESTAMP(3)
-       WHERE application_id=? AND environment=? AND generation=? AND operation_id=?`,
-      [ctx.applicationId, ctx.environment, op.fence, op.id]);
+    if (gate.operation_id === op.id && gate.generation === op.fence && gate.owner_local_id === ctx.localId) {
+      await releaseGate(connection, ctx, gate);
+    }
   }
 
   async function retainOperation(ctx: OAuthContext, operationId: string, result: OAuthTokenResult): Promise<void> {
     const accepted = await operationRun(ctx, operationId, async (connection, gate, op) => {
-      checkOperationOwner(ctx, gate, op);
       if (!['dispatched','uncertain'].includes(op.state) || op.result_ciphertext) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
       await journal.retain(connection, op, result);
-      if (gate.phase !== 'exchanging' || !gate.unexpired || op.state === 'uncertain') {
+      if (gate.operation_id !== op.id || gate.generation !== op.fence
+        || gate.phase !== 'exchanging' || !gate.unexpired || op.state === 'uncertain') {
         await quarantine(connection, ctx, gate, op, 'late_result_retained');
         return false;
       }
@@ -348,10 +346,43 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     // Current locking read after acquiring the gate, not the preliminary RR snapshot.
     const [impact] = await connection.query<RowDataPacket[]>(
       `SELECT state FROM mp_oauth_operations WHERE application_id=? AND environment=?
-       AND (impact_scope='unknown' OR (impact_scope='seller' AND affected_seller_id=?)) FOR SHARE`,
+        AND impact_scope='seller' AND affected_seller_id=? FOR SHARE`,
       [ctx.applicationId, ctx.environment, sellerId]);
     if (impact.length) throw new MpOAuthError(impact.some(row => ['uncertain','closed_unconfirmed'].includes(row.state))
       ? 'EXCHANGE_REVIEW_REQUIRED' : 'AUTHORIZATION_BUSY');
+  }
+
+  async function requireLatestEmission(connection: PoolConnection, ctx: OAuthContext, op: OAuthOperation, sellerId: string) {
+    // The gate serializes this current read with admission, retention and all credential commits.
+    // Revision CAS alone cannot reject an old grant staged AFTER a newer grant committed.
+    const [newer] = await connection.query<RowDataPacket[]>(
+      `SELECT id FROM mp_oauth_operations WHERE application_id=? AND environment=? AND fence>?
+       AND dispatched_at IS NOT NULL AND (seller_id=? OR
+         (kind='authorization_code' AND seller_id IS NULL)) LIMIT 1 FOR SHARE`,
+      [ctx.applicationId, ctx.environment, op.fence, sellerId]);
+    if (newer.length) throw new MpOAuthError('REVISION_CONFLICT');
+  }
+
+  async function recoverOlderImpacts(connection: PoolConnection, ctx: OAuthContext, recovery: OAuthOperation, sellerId: string) {
+    const [older] = await connection.query<OAuthOperation[]>(
+      `SELECT * FROM mp_oauth_operations WHERE application_id=? AND environment=? AND fence<?
+       AND impact_scope='seller' AND affected_seller_id=? AND (state IN ('uncertain','closed_unconfirmed')
+         OR (kind='authorization_code' AND state='result_retained' AND verified_at IS NOT NULL
+           AND EXISTS(SELECT 1 FROM mp_oauth_attempts a WHERE a.id=mp_oauth_operations.oauth_attempt_id
+             AND a.local_id=mp_oauth_operations.local_id AND a.application_id=mp_oauth_operations.application_id
+             AND a.environment=mp_oauth_operations.environment AND a.callback_status='awaiting_confirmation'))) FOR UPDATE`,
+      [ctx.applicationId, ctx.environment, recovery.fence, sellerId]);
+    for (const row of older) {
+      // Staged authorization HTTP has completed; supersede it first. Never close an active dispatch.
+      // Its tenant cleans its pending attempt under its own local lock on the next status/start.
+      if (row.state === 'result_retained') await journal.finish(connection, await journal.load(connection, ctx, row.id), 'closed_unconfirmed', 'superseded_authorization');
+      await connection.query(
+        "UPDATE mp_oauth_operations SET impact_scope='none',affected_seller_id=NULL WHERE id=? AND fence<?",
+        [row.id, recovery.fence]);
+      // The committed recovery (seller + fence) is the durable watermark; keep AAD and old results.
+      // Server-generated reference: (application, environment, fence) uniquely identifies R.
+      await journal.audit(connection, row, 'resolved_by_reauth', `reauth_fence_${recovery.fence}`, ctx.userId);
+    }
   }
 
   async function verifyOperationGrant(connection: PoolConnection, ctx: OAuthContext, gate: GateRow,
@@ -529,7 +560,36 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           if (['committed','failed_before_dispatch','closed_unconfirmed'].includes(op.state)) return;
           await quarantine(connection, ctx, gate, op, 'refresh_outcome_requires_review');
         });
-      } catch { /* Durable closed gate remains; 3C owns recovery, never a blind retry. */ }
+      } catch { /* Seller impact survives; never infer permission for a blind retry. */ }
+    },
+
+    async rejectRefresh(ctx: OAuthContext, operationId: string): Promise<void> {
+      await operationRun(ctx, operationId, async (connection, gate, op) => {
+        if (op.kind !== 'refresh' || !['dispatched','uncertain'].includes(op.state) || op.result_ciphertext) return;
+        await journal.finish(connection, op, 'closed_unconfirmed', 'provider_rejected');
+        await connection.query("UPDATE mp_oauth_operations SET impact_scope='none',affected_seller_id=NULL WHERE id=?", [op.id]);
+        await connection.query(
+          `UPDATE mp_oauth_accounts SET credential_state='reconnect_required'
+           WHERE id=? AND application_id=? AND environment=? AND credential_revision=?`,
+          [op.account_id, ctx.applicationId, ctx.environment, op.base_revision]);
+        if (gate.operation_id === op.id && gate.generation === op.fence) await releaseGate(connection, ctx, gate);
+      });
+    },
+
+    async receiveAuthorizationSubject(ctx: OAuthContext, attemptId: number, sellerId: string): Promise<void> {
+      validateContext(ctx);
+      if (!validId(attemptId) || !validMpId(sellerId)) throw new MpOAuthError('INVALID_INPUT');
+      const accepted = await operationRun(ctx, await authorizationOperationId(ctx, attemptId), async (connection, gate, op) => {
+        if (!['dispatched','uncertain'].includes(op.state)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        await journal.receiveSubject(connection, op, sellerId);
+        if (gate.operation_id !== op.id || gate.generation !== op.fence
+          || gate.phase !== 'exchanging' || !gate.unexpired || op.state === 'uncertain') {
+          await quarantine(connection, ctx, gate, op, 'late_subject_received');
+          return false;
+        }
+        return true;
+      });
+      if (!accepted) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
     },
 
     async retainAuthorizationResult(ctx: OAuthContext, attemptId: number, result: OAuthTokenResult): Promise<void> {
@@ -618,6 +678,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
       return run(ctx, true, async (connection, legacyConfigured) => {
         const error = gateError(await lockGate(connection, ctx));
         if (error) throw new MpOAuthError(error);
+        await requireUnaffected(connection, ctx, grant.sellerId);
         return persistVerifiedGrant(connection, ctx, grant, legacyConfigured);
       });
     },
@@ -685,6 +746,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
         const blocked = gateError(await lockGate(connection, ctx));
         if (blocked) throw new MpOAuthError(blocked);
         const binding = await bindingById(connection, ctx, bindingId);
+        await requireUnaffected(connection, ctx, binding.sellerId);
         const [rows] = await connection.query<AccountRow[]>(
           `SELECT a.id, a.credentials_ciphertext, a.credential_revision FROM mp_oauth_accounts a
            JOIN mp_oauth_bindings b ON b.account_id = a.id AND b.application_id = a.application_id AND b.environment = a.environment
@@ -708,8 +770,6 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
       return run(ctx, true, async (connection, legacyConfigured) => {
         if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
         await expireLocalAttempts(connection, ctx);
-        const error = gateError(await lockGate(connection, ctx));
-        if (error) throw new MpOAuthError(error);
         const [inProgress] = await connection.query<RowDataPacket[]>(
           `SELECT id FROM mp_oauth_attempts WHERE local_id = ? AND application_id = ? AND environment = ?
             AND ((callback_status='pending' AND expires_at>UTC_TIMESTAMP(3))
@@ -849,6 +909,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
         if (operation.state === 'dispatched') await journal.retain(connection, operation, { ...grant, environment: ctx.environment });
         operation = await journal.load(connection, ctx, gate.operation_id);
         await verifyOperationGrant(connection, ctx, gate, operation, grant);
+        await requireLatestEmission(connection, ctx, operation, grant.sellerId);
         const [history] = await connection.query<BindingRow[]>(`${bindingSelect} ORDER BY b.id DESC LIMIT 1`, scope(ctx));
         if (history.length && history[0].seller_id !== grant.sellerId) throw new MpOAuthError('SELLER_CHANGE_UNAVAILABLE');
         const [accounts] = await connection.query<AccountRow[]>(
@@ -869,11 +930,8 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           [pending, grant.sellerId, scopes, grant.expiresInSeconds, rows[0].token_expires_at, rows[0].token_expires_at,
             attemptId, ctx.localId, ctx.userId, gate.generation, rows[0].token_expires_at]);
         if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
-        await connection.query(
-          `UPDATE mp_oauth_exchange_gates g JOIN mp_oauth_attempts a ON a.id=? AND a.local_id=?
-           SET g.phase='awaiting_confirmation',g.deadline_at=a.confirmation_expires_at,g.updated_at=UTC_TIMESTAMP(3)
-           WHERE g.application_id=? AND g.environment=? AND g.generation=? AND g.owner_attempt_id=a.id
-             AND g.owner_local_id=a.local_id`, [attemptId, ctx.localId, ctx.applicationId, ctx.environment, gate.generation]);
+        // Confirmation is seller-scoped and fenced by operation + revision, not a global mutex.
+        await releaseGate(connection, ctx, gate);
       });
     },
 
@@ -890,7 +948,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           await closeAttemptGate(connection, ctx, rows[0], gate);
           await clearAttempt(connection, ctx, attemptId);
         });
-      } catch { /* Leave the durable gate closed; never infer a safe retry from local cleanup failure. */ }
+      } catch { /* The mutex can expire; the journal still fences known sellers. */ }
     },
 
     async confirmCallback(ctx: OAuthContext, attemptId: number): Promise<
@@ -926,14 +984,22 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
           await clearAttempt(connection, ctx, attemptId);
           return { status: 'blocked' as const, code };
         };
-        if (gate.phase !== 'awaiting_confirmation' || !gate.unexpired || !ownsGate(gate, ctx, row)) {
-          return block('ATTEMPT_UNAVAILABLE');
+        // Do not commit ahead of an in-flight token exchange whose seller may still be unknown.
+        const busy = gateError(gate);
+        if (busy) return { status: 'blocked' as const, code: busy };
+        const operation = await attemptOperation(connection, ctx, attemptId);
+        if (!operation || operation.actor_user_id !== ctx.userId || operation.fence !== row.exchange_fence) return block('ATTEMPT_UNAVAILABLE');
+        try { await requireLatestEmission(connection, ctx, operation, sellerId); }
+        catch (error: unknown) {
+          if (error instanceof MpOAuthError && error.code === 'REVISION_CONFLICT') return block(error.code);
+          throw error;
         }
+        if (operation.state !== 'result_retained' || !operation.verified_at) return block('ATTEMPT_UNAVAILABLE');
         if (legacyConfigured) return block('LEGACY_REQUIRES_REVIEW');
         let staged: unknown;
         try {
           staged = JSON.parse(cipher.decrypt(pendingCiphertext,
-            pendingGrantAAD(ctx, attemptId, row.state_hash, sellerId, gate.generation)));
+            pendingGrantAAD(ctx, attemptId, row.state_hash, sellerId, operation.fence)));
         } catch { return block('CREDENTIAL_UNAVAILABLE'); }
         if (!staged || typeof staged !== 'object' || !('accessToken' in staged) || !('refreshToken' in staged)
           || !('expectedRevision' in staged) || !('scopes' in staged) || !('expiresInSeconds' in staged) || !('tokenExpiresAt' in staged)
@@ -963,13 +1029,11 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
             pending_expires_in=NULL,confirmation_expires_at=NULL,pending_token_expires_at=NULL
             WHERE id=? AND local_id=? AND actor_user_id=? AND callback_status='awaiting_confirmation'
               AND exchange_fence=? AND confirmation_expires_at>UTC_TIMESTAMP(3) AND pending_token_expires_at>UTC_TIMESTAMP(3)`,
-          [attemptId, ctx.localId, ctx.userId, gate.generation]);
+          [attemptId, ctx.localId, ctx.userId, operation.fence]);
         if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
-        if (gate.operation_id) {
-          await journal.finish(connection, await journal.load(connection, ctx, gate.operation_id), 'committed', 'admin_confirmed', binding.credentialRevision,
-            { accountId: binding.accountId, bindingId: binding.id, sellerId: binding.sellerId, baseRevision: grant.expectedRevision });
-        }
-        await releaseGate(connection, ctx, gate);
+        await journal.finish(connection, operation, 'committed', 'admin_confirmed', binding.credentialRevision,
+          { accountId: binding.accountId, bindingId: binding.id, sellerId: binding.sellerId, baseRevision: grant.expectedRevision });
+        await recoverOlderImpacts(connection, ctx, operation, sellerId);
         return { status: 'confirmed' as const, binding };
       });
       if (result.status === 'blocked' && result.code === 'ATTEMPT_UNAVAILABLE') throw new MpOAuthError('ATTEMPT_UNAVAILABLE');

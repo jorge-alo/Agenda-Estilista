@@ -43,5 +43,18 @@ ejecutar automáticamente todos los SQL de esta carpeta.
   exige 006 completa y columnas 007 ausentes; compara datos originales y hashes de envelopes/AAD.
   No desbloquea ni elimina incertidumbres. No repetir ante instalación completa/parcial.
 
+## 20261126 — OAuth ordering (posterior a 007)
+
+- `20261126_001_mp_oauth_ordering.sql`: un índice por seller/fence y backfill solo de identidad ya
+  conocida desde affected_seller_id. Sin nuevas tablas, cambios de AAD/envelopes o resets de gates.
+- Runner Docker-only: `node --require ts-node/register/transpile-only src/scripts/apply-mp-oauth-ordering-local.ts --apply`.
+  Exige esquema 007, índice ausente, workers detenidos y ningún intento/operación vivo. Compara
+  snapshots centrales, gates/generaciones y hashes/contexto AAD de operaciones. No rerun completo/parcial.
+- Aplicada solo Docker. Cambia coordinación en código: el gate es mutex corto de TODOS los token
+  POST; unknown es advisory y seller conserva afectación en journal. Ver arquitectura §29.5 y DB §33.
+  Los fences no cancelan HTTP ni garantizan exclusión remota frente a procesos pausados antes del envío.
+- **Pendiente antes de despliegue:** validar la cadena completa 002–008 desde esquema pre-OAuth limpio
+  y aislado, verificando DDL y preservación de datos. Esta aplicación local de 008 no sustituye esa prueba.
+
 Aplicadas solo en `agenda_mysql / agenda_db`. No aplicar en Railway sin aprobación separada.
 Detalle, precondiciones, evidencia y rollback no destructivo: `../../docs/database.md` §29.

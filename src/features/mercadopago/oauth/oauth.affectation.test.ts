@@ -65,7 +65,7 @@ function token(next: ExchangedOAuthGrant) {
 }
 after(async () => { await pool.end(); });
 
-test('REVIEW H1: unverified reconnection uncertainty blocks potentially affected ready credentials, not another environment', async () => {
+test('ordering: token-response subject fences only its seller before /users/me, not another environment', async () => {
   await fixture(async (a, b) => {
     const previous = grant();
     const aBinding = await store.saveVerifiedGrant(a, { ...previous, expectedRevision: 0 });
@@ -84,13 +84,13 @@ test('REVIEW H1: unverified reconnection uncertainty blocks potentially affected
     await service.callback({ state, code: 'fixture-code' });
     const [operation] = await sql('SELECT state,impact_scope FROM mp_oauth_operations WHERE application_id=?', [a.applicationId]);
     assert.equal(operation.state, 'uncertain');
-    assert.equal(operation.impact_scope, 'unknown');
+    assert.equal(operation.impact_scope, 'seller');
     assert.equal(await store.readUsableAccess(a), null);
-    assert.equal(await store.readUsableAccess(b), null); // Unknown subject cannot demonstrate B is unrelated.
+    assert.ok(await store.readUsableAccess(b));
     await assert.rejects(service.getUsableAccess(a), hasCode('EXCHANGE_REVIEW_REQUIRED'));
-    await assert.rejects(service.getUsableAccess(b), hasCode('EXCHANGE_REVIEW_REQUIRED'));
+    assert.ok(await service.getUsableAccess(b));
     assert.equal((await store.getOAuthStatus(a)).credentialStatus, 'review_required');
-    assert.equal((await store.getOAuthStatus(b)).credentialStatus, 'review_required');
+    assert.equal((await store.getOAuthStatus(b)).credentialStatus, 'ready');
     const untouched = await store.readCredentialsForBinding(a, aBinding.id);
     assert.ok(untouched.accessToken === previous.accessToken); // Retention is not permission to use.
     assert.ok((await store.readUsableAccess(production))?.accessToken === isolated.accessToken);
@@ -126,7 +126,7 @@ test('REVIEW H1: proven seller narrows uncertainty before staging failure; unrel
   });
 });
 
-test('REVIEW H1: unknown no-response/legacy operation does not treat default ready as proof of non-affectation', async () => {
+test('ordering: legacy unknown is advisory and cannot retain the global mutex', async () => {
   await fixture(async (a, b) => {
     await store.saveVerifiedGrant(a, { ...grant(), expectedRevision: 0 });
     await store.saveVerifiedGrant(b, { ...grant('98765002'), expectedRevision: 0 });
@@ -137,12 +137,16 @@ test('REVIEW H1: unknown no-response/legacy operation does not treat default rea
     await sql(`UPDATE mp_oauth_exchange_gates SET generation=99,phase='uncertain',owner_local_id=?,owner_attempt_id=999,
       operation_id=?,deadline_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=?`, [a.localId, id, a.applicationId, a.environment]);
     for (const ctx of [a, b]) {
-      assert.equal(await store.readUsableAccess(ctx), null);
-      await assert.rejects(store.prepareRefresh(ctx), hasCode('EXCHANGE_REVIEW_REQUIRED'));
+      assert.ok(await store.readUsableAccess(ctx));
+      assert.equal((await store.prepareRefresh(ctx)).status, 'ready');
     }
+    const attempt = await store.createAttempt(b, uri);
+    await store.claimCallback(b.applicationId, b.environment, attempt.state);
     const [gate] = await sql('SELECT generation,phase FROM mp_oauth_exchange_gates WHERE application_id=?', [a.applicationId]);
-    assert.equal(gate.generation, 99);
-    assert.equal(gate.phase, 'uncertain');
+    assert.equal(gate.generation, 100);
+    assert.equal(gate.phase, 'exchanging');
+    await store.failCallback(b, attempt.attemptId);
+    assert.ok(await store.createAttempt(a, uri));
   });
 });
 

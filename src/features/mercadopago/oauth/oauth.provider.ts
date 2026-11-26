@@ -6,7 +6,7 @@ const SELLER_ENDPOINT = 'https://api.mercadolibre.com/users/me';
 const MAX_RESPONSE_BYTES = 32768;
 
 export class MpOAuthProviderError extends Error {
-  constructor() { super('MP_OAUTH_PROVIDER_UNAVAILABLE'); this.name = 'MpOAuthProviderError'; }
+  constructor(readonly rejected = false) { super('MP_OAUTH_PROVIDER_UNAVAILABLE'); this.name = 'MpOAuthProviderError'; }
 }
 
 export interface ExchangeCodeInput {
@@ -20,7 +20,8 @@ export interface ExchangeCodeInput {
 }
 
 export interface MpOAuthProvider {
-  exchangeAuthorizationCode(input: ExchangeCodeInput, retain?: (result: OAuthTokenResult) => Promise<void>): Promise<ExchangedOAuthGrant>;
+  exchangeAuthorizationCode(input: ExchangeCodeInput, retain?: (result: OAuthTokenResult) => Promise<void>,
+    receiveSubject?: (sellerId: string) => Promise<void>): Promise<ExchangedOAuthGrant>;
   refreshCredentials?(input: { clientId: string; clientSecret: string; environment: MpEnvironment;
     sellerId: string; refreshToken: string }, retain: (result: OAuthTokenResult) => Promise<void>): Promise<ExchangedOAuthGrant>;
 }
@@ -71,11 +72,15 @@ async function requestJson(fetchImpl: typeof fetch, url: string, init: RequestIn
   try {
     const response = await abortable(fetchImpl(url, { ...init, signal: controller.signal, redirect: 'error' }), controller.signal);
     if (!response.ok) {
+      if (url === TOKEN_ENDPOINT && [400,401].includes(response.status)) {
+        const error = await readJson(response, controller.signal);
+        if (error.error === 'invalid_grant' || error.error === 'invalid_token') throw new MpOAuthProviderError(true);
+      }
       if (response.body) void response.body.cancel().catch(() => undefined);
       throw new MpOAuthProviderError();
     }
     return await readJson(response, controller.signal);
-  } catch { throw new MpOAuthProviderError(); }
+  } catch (error: unknown) { throw error instanceof MpOAuthProviderError ? error : new MpOAuthProviderError(); }
   finally { clearTimeout(timer); }
 }
 
@@ -101,15 +106,18 @@ function isOpaqueProviderToken(value: unknown): value is string {
 
 export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs = 5000): MpOAuthProvider {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 5000) throw new MpOAuthProviderError();
-  function parseToken(token: Record<string, unknown>): OAuthTokenResult {
+  function parseToken(token: Record<string, unknown>, environment: MpEnvironment): OAuthTokenResult {
     if (token.token_type !== 'bearer' || !isOpaqueProviderToken(token.access_token)
       || !isOpaqueProviderToken(token.refresh_token) || !Number.isInteger(token.expires_in)
-      || (token.expires_in as number) < 1 || (token.expires_in as number) > 31622400 || typeof token.live_mode !== 'boolean') {
+      || (token.expires_in as number) < 1 || (token.expires_in as number) > 31622400
+      || (token.live_mode !== undefined && typeof token.live_mode !== 'boolean')) {
       throw new MpOAuthProviderError();
     }
     return { sellerId: parseSellerId(token.user_id), scopes: parseScopes(token.scope), accessToken: token.access_token,
       refreshToken: token.refresh_token, expiresInSeconds: token.expires_in as number,
-      environment: token.live_mode ? 'production' : 'test' };
+      // Absence is not proof of test mode. Config + test_token select the intended environment.
+      // A present contradictory value is retained first, then rejected by validate().
+      environment: token.live_mode === undefined ? environment : token.live_mode ? 'production' : 'test' };
   }
   async function validate(result: OAuthTokenResult, environment: MpEnvironment, sellerId?: string): Promise<ExchangedOAuthGrant> {
     if (result.environment !== environment || (sellerId !== undefined && result.sellerId !== sellerId)
@@ -122,7 +130,7 @@ export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs
       scopes: result.scopes, expiresInSeconds: result.expiresInSeconds };
   }
   return {
-    async exchangeAuthorizationCode(input, retain): Promise<ExchangedOAuthGrant> {
+    async exchangeAuthorizationCode(input, retain, receiveSubject): Promise<ExchangedOAuthGrant> {
       if (!input.clientId || !input.clientSecret || !input.code || !input.state || !input.codeVerifier
         || input.redirectUri !== MP_OAUTH_REDIRECT_URI) throw new MpOAuthProviderError();
       const token = await requestJson(fetchImpl, TOKEN_ENDPOINT, {
@@ -140,7 +148,11 @@ export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs
         }),
       }, timeoutMs);
       if (!validMpId(input.clientId)) throw new MpOAuthProviderError();
-      const result = parseToken(token);
+      // Subject evidence survives rejection of ANY other field. This is not identity verification
+      // and never makes an incomplete/malformed token response eligible for activation.
+      const sellerId = parseSellerId(token.user_id);
+      if (receiveSubject) await receiveSubject(sellerId);
+      const result = parseToken(token, input.environment);
       if (retain) await retain(result);
       return validate(result, input.environment);
     },
@@ -153,7 +165,7 @@ export function createMpOAuthProvider(fetchImpl: typeof fetch = fetch, timeoutMs
           grant_type: 'refresh_token', refresh_token: input.refreshToken,
           test_token: input.environment === 'test' ? 'true' : 'false' }),
       }, timeoutMs);
-      const result = parseToken(token);
+      const result = parseToken(token, input.environment);
       await retain(result); // Retain BEFORE identity/scopes/environment checks: the rotating pair may already exist.
       return validate(result, input.environment, input.sellerId);
     },

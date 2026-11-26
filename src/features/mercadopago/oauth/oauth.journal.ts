@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
+import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type { CredentialCipher } from './credentialCipher';
 import { MpOAuthError, type OAuthContext, type OAuthTokenResult } from './oauth.types';
 
@@ -31,8 +31,29 @@ export function createOAuthJournal(cipher: CredentialCipher) {
     if (!rows.length) throw new MpOAuthError('NOT_FOUND');
     return rows[0];
   }
+  async function hasNewerRecovery(connection: PoolConnection, row: OAuthOperation, sellerId: string | null): Promise<boolean> {
+    const [recovery] = await connection.query<RowDataPacket[]>(
+      `SELECT id FROM mp_oauth_operations WHERE application_id=? AND environment=? AND kind='authorization_code'
+       AND state='committed' AND seller_id=? AND fence>? LIMIT 1 FOR SHARE`,
+      [row.application_id, row.environment, sellerId, row.fence]);
+    return recovery.length > 0;
+  }
   return {
     audit, load,
+    async receiveSubject(connection: PoolConnection, row: OAuthOperation, sellerId: string) {
+      if (row.seller_id !== null) {
+        if (row.seller_id !== sellerId) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+        return; // Already recorded, possibly resolved: never reactivate a resolved impact.
+      }
+      const recovered = await hasNewerRecovery(connection, row, sellerId);
+      const [updated] = await connection.query<ResultSetHeader>(
+        `UPDATE mp_oauth_operations SET seller_id=?,impact_scope=IF(?,'none','seller'),affected_seller_id=IF(?,NULL,?)
+         WHERE id=? AND kind='authorization_code' AND state IN ('dispatched','uncertain') AND dispatched_at IS NOT NULL`,
+        [sellerId, recovered, recovered, sellerId, row.id]);
+      if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+      // No verified_at, grant/ciphertext, AAD fields, revision or binding changes.
+      await audit(connection, row, 'subject_received', 'token_response_user_id');
+    },
     async prepare(connection: PoolConnection, ctx: OAuthContext, kind: OAuthOperation['kind'], fence: number,
       target: { accountId?: number; bindingId?: number; attemptId?: number; sellerId?: string; baseRevision?: number }) {
       const id = randomUUID();
@@ -60,10 +81,15 @@ export function createOAuthJournal(cipher: CredentialCipher) {
          FROM mp_oauth_operations WHERE id=? AND dispatched_at IS NOT NULL`, [result.expiresInSeconds, row.id]);
       if (!time.length) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
       const encrypted = cipher.encrypt(JSON.stringify({ ...result, tokenExpiresAt: time[0].expires }), aad(row));
+      const recovered = await hasNewerRecovery(connection, row, row.kind === 'refresh' ? row.seller_id : result.sellerId);
       await connection.query(
         `UPDATE mp_oauth_operations SET state=IF(state='uncertain','uncertain','result_retained'),result_ciphertext=?,
-         result_received_at=UTC_TIMESTAMP(3),token_expires_at=? WHERE id=? AND state IN ('dispatched','uncertain')`,
-        [encrypted, time[0].expires, row.id]);
+          result_received_at=UTC_TIMESTAMP(3),token_expires_at=?,seller_id=IF(kind='authorization_code',?,seller_id),
+          impact_scope=IF(?,'none','seller'),affected_seller_id=IF(?,NULL,IF(kind='refresh',seller_id,?))
+          WHERE id=? AND state IN ('dispatched','uncertain')`,
+        [encrypted, time[0].expires, result.sellerId, recovered, recovered, result.sellerId, row.id]);
+      // seller_id is evidence from the token response, not /users/me verification, and is outside AAD.
+      // A recovered old operation may retain evidence but must never reactivate its resolved impact.
       await audit(connection, row, 'result_retained', 'encrypted_response');
     },
     readResult(row: OAuthOperation): OAuthTokenResult & { tokenExpiresAt: string } {
@@ -103,7 +129,7 @@ export function createOAuthJournal(cipher: CredentialCipher) {
           [accountId, bindingId, sellerId, baseRevision, revision, row.id]);
       } else {
         // A discarded, completed remote authorization may still have affected its old credential.
-        // Preserve its impact until 3C; only a proved unsent operation clears impact.
+         // Expiry alone never clears seller impact; a newer confirmed authorization can resolve it.
         const retainedSeller = row.verified_at && row.result_ciphertext ? this.readResult(row).sellerId : row.seller_id;
         let accountId = row.account_id;
         let bindingId = row.binding_id;
