@@ -8,6 +8,19 @@ export interface OAuthContext {
   environment: MpEnvironment;
 }
 
+// Internal capability selector, never accepted by administrative routes or a token endpoint.
+// The receiver is loaded from this persisted PET operation in every transaction.
+export interface FinancialOAuthContext {
+  principal: 'pet_financial_operation';
+  localId: number;
+  userId: null;
+  applicationId: string;
+  environment: MpEnvironment;
+  financialOperationId: string;
+  purpose: 'creation' | 'reconciliation';
+}
+export type OAuthActorContext = OAuthContext | FinancialOAuthContext;
+
 // Internal persistence DTO; only the server OAuth provider/service may construct it after MP identity verification.
 // expectedRevision=0 only creates a new authorization. Existing grants require exact CAS.
 export interface VerifiedGrant {

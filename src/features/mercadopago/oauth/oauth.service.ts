@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { CredentialCipher, credentialCipherFromEnvironment } from './credentialCipher';
 import { MP_OAUTH_REDIRECT_URI, createMpOAuthProvider, MpOAuthProviderError, type MpOAuthProvider } from './oauth.provider';
 import { createMpOAuthStore } from './oauth.store';
+import { executeOAuthRefresh } from './oauth.refresh-flow';
 import { MpOAuthError, validId, validMpId, type MpEnvironment, type OAuthContext } from './oauth.types';
 
 export class MpOAuthConfigurationError extends Error {
@@ -66,24 +67,14 @@ export function createMpOAuthService(config: MpOAuthRuntimeConfig, store: MpOAut
 
   async function refresh(ctx: OAuthContext): Promise<{ status: 'ready' | 'renewed' }> {
     if (!provider.refreshCredentials) throw new MpOAuthConfigurationError();
-    const prepared = await store.prepareRefresh(ctx);
-    if (prepared.status === 'ready') return { status: 'ready' };
-    try {
-      const dispatch = await store.dispatchRefresh(ctx, prepared.operationId);
-      const result = await provider.refreshCredentials({ clientId: config.clientId, clientSecret: config.clientSecret,
-        environment: config.environment, sellerId: dispatch.sellerId, refreshToken: dispatch.refreshToken },
-      retained => store.retainRefreshResult(ctx, prepared.operationId, retained));
-      await store.verifyRefreshResult(ctx, prepared.operationId, result);
-      await store.commitRefresh(ctx, prepared.operationId);
-      return { status: 'renewed' };
-    } catch (error: unknown) {
-      if (error instanceof MpOAuthProviderError && error.rejected) {
-        await store.rejectRefresh(ctx, prepared.operationId);
-        throw new MpOAuthError('RECONNECT_REQUIRED');
-      }
-      await store.failRefresh(ctx, prepared.operationId);
-      throw error instanceof MpOAuthError ? error : new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
-    }
+    return executeOAuthRefresh({
+      prepareRefresh: () => store.prepareRefresh(ctx), dispatchRefresh: id => store.dispatchRefresh(ctx, id),
+      retainRefreshResult: (id, result) => store.retainRefreshResult(ctx, id, result),
+      verifyRefreshResult: (id, result) => store.verifyRefreshResult(ctx, id, result),
+      commitRefresh: id => store.commitRefresh(ctx, id), failRefresh: id => store.failRefresh(ctx, id),
+      rejectRefresh: id => store.rejectRefresh(ctx, id),
+    }, (dispatch, retain) => provider.refreshCredentials!({ clientId: config.clientId, clientSecret: config.clientSecret,
+      environment: config.environment, sellerId: dispatch.sellerId, refreshToken: dispatch.refreshToken }, retain));
   }
 
   function returnUrl(result: 'confirmation' | 'denied' | 'blocked' | 'error', attemptId?: number): string {

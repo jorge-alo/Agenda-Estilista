@@ -2,9 +2,16 @@ import { createHash, randomBytes } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { CredentialCipher } from './credentialCipher';
 import { createOAuthJournal, type OAuthOperation } from './oauth.journal';
-import { MpOAuthError, validateContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
-  type OAuthCallbackClaim, type OAuthContext, type OAuthStatus, type VerifiedGrant, type CredentialState,
+import { authorizeFinancialOrigin, validateFinancialContext } from './oauth.financial-authority';
+import { MpOAuthError, validateContext as validateAdminContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
+  type OAuthCallbackClaim, type OAuthActorContext as OAuthContext, type OAuthContext as AdminContext,
+  type FinancialOAuthContext, type MpEnvironment, type OAuthStatus, type VerifiedGrant, type CredentialState,
   type CredentialStatus, type OAuthTokenResult } from './oauth.types';
+
+function validateContext(ctx: OAuthContext): asserts ctx is AdminContext {
+  if (!ctx || 'principal' in ctx) throw new MpOAuthError('NOT_AUTHORIZED');
+  validateAdminContext(ctx);
+}
 
 interface BindingRow extends RowDataPacket {
   id: number; account_id: number; application_id: string; environment: OAuthContext['environment'];
@@ -96,13 +103,55 @@ function validateExchangedGrant(grant: ExchangedOAuthGrant): string {
   return scopes;
 }
 
-// Dormant internal store: no HTTP/OAuth exchanges, DB singleton, dotenv, schedulers or payment readers.
-// All public methods verify a current admin membership; shared grants are never listed globally.
+// No HTTP, DB singleton, dotenv or scheduler at import. The administrative facade retains
+// membership checks; the financial facade below exposes only origin-bound credential/refresh methods.
 export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher) {
+  return createStore(db, cipher);
+}
+
+// Only a bound, narrow facade escapes; no arbitrary account/binding/token-read methods.
+export function createFinancialOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
+  config: { applicationId: string; environment: MpEnvironment }, localId: number, financialOperationId: string,
+  purpose: FinancialOAuthContext['purpose']) {
+  const ctx: FinancialOAuthContext = Object.freeze({ ...config, localId, financialOperationId, purpose,
+    principal: 'pet_financial_operation', userId: null });
+  validateFinancialContext(ctx);
+  const store = createStore(db, cipher, ctx);
+  return {
+    readUsableAccess: (margin: 0 | 300) => store.readUsableAccess(ctx, margin),
+    prepareRefresh: () => store.prepareRefresh(ctx),
+    dispatchRefresh: (id: string) => store.dispatchRefresh(ctx, id),
+    retainRefreshResult: (id: string, result: OAuthTokenResult) => store.retainRefreshResult(ctx, id, result),
+    verifyRefreshResult: (id: string, result: ExchangedOAuthGrant) => store.verifyRefreshResult(ctx, id, result),
+    commitRefresh: (id: string) => store.commitRefresh(ctx, id),
+    failRefresh: (id: string) => store.failRefresh(ctx, id),
+    rejectRefresh: (id: string) => store.rejectRefresh(ctx, id),
+  };
+}
+
+function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, principal?: FinancialOAuthContext) {
   const journal = createOAuthJournal(cipher);
+  function validateActor(ctx: OAuthContext) {
+    if (!principal) return validateContext(ctx);
+    if (ctx !== principal) throw new MpOAuthError('NOT_AUTHORIZED');
+    validateFinancialContext(principal);
+  }
+  function target(ctx: OAuthContext): { sql: string; args: unknown[] } {
+    if (!principal) return { sql: ' AND b.disconnected_at IS NULL', args: [] };
+    return { sql: ` AND EXISTS(SELECT 1 FROM pet_booking_operations p WHERE p.id=? AND p.local_id=b.local_id
+      AND p.account_id=b.account_id AND p.binding_id=b.id AND p.seller_id=a.seller_id)
+      ${principal.purpose === 'creation' ? 'AND b.disconnected_at IS NULL' : ''}`,
+      args: [principal.financialOperationId] };
+  }
+  function owner(ctx: OAuthContext, op: OAuthOperation): boolean {
+    return op.local_id === ctx.localId && op.actor_user_id === ctx.userId && (principal
+      ? op.principal_kind === principal.principal && op.financial_operation_id === principal.financialOperationId
+        && op.financial_purpose === principal.purpose
+      : (op.principal_kind ?? 'admin') === 'admin' && !op.financial_operation_id);
+  }
   async function run<T>(ctx: OAuthContext, write: boolean,
     action: (connection: PoolConnection, legacyConfigured: boolean) => Promise<T>): Promise<T> {
-    validateContext(ctx);
+    validateActor(ctx);
     let connection: PoolConnection | undefined;
     try {
       connection = await db.getConnection();
@@ -111,10 +160,15 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
       const [locals] = await connection.query<RowDataPacket[]>(
         `SELECT id, (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
          FROM locales WHERE id = ? ${write ? 'FOR UPDATE' : 'FOR SHARE'}`, [ctx.localId]);
-      const [actors] = await connection.query<RowDataPacket[]>(
-        "SELECT id FROM usuarios WHERE id = ? AND local_id = ? AND rol = 'admin' AND activo = 1 FOR SHARE", [ctx.userId, ctx.localId]);
-      if (!locals.length || !actors.length) throw new MpOAuthError('NOT_AUTHORIZED');
+      if (!locals.length) throw new MpOAuthError('NOT_AUTHORIZED');
+      if (principal) await authorizeFinancialOrigin(connection, principal);
+      else {
+        const [actors] = await connection.query<RowDataPacket[]>(
+          "SELECT id FROM usuarios WHERE id = ? AND local_id = ? AND rol = 'admin' AND activo = 1 FOR SHARE", [ctx.userId, ctx.localId]);
+        if (!actors.length) throw new MpOAuthError('NOT_AUTHORIZED');
+      }
       const result = await action(connection, Number(locals[0].legacy_configured) === 1);
+      if (principal) await authorizeFinancialOrigin(connection, principal);
       await connection.commit();
       return result;
     } catch (error: unknown) {
@@ -287,7 +341,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
   }
 
   function checkOperationOwner(ctx: OAuthContext, gate: GateRow, op: OAuthOperation): void {
-    if (op.local_id !== ctx.localId || op.actor_user_id !== ctx.userId) throw new MpOAuthError('NOT_FOUND');
+    if (!owner(ctx, op)) throw new MpOAuthError('NOT_FOUND');
     if (gate.operation_id !== op.id || gate.generation !== op.fence || gate.owner_local_id !== ctx.localId) {
       throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
     }
@@ -297,16 +351,18 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
   // Retaining a remote outcome must survive admin disable/unlink, without creating any binding.
   async function operationRun<T>(ctx: OAuthContext, operationId: string,
     action: (connection: PoolConnection, gate: GateRow, operation: OAuthOperation) => Promise<T>): Promise<T> {
-    validateContext(ctx);
+    validateActor(ctx);
     if (!/^[0-9a-f-]{36}$/.test(operationId)) throw new MpOAuthError('INVALID_INPUT');
     let connection: PoolConnection | undefined;
     try {
       connection = await db.getConnection();
       await connection.beginTransaction();
       await connection.query('SELECT id FROM locales WHERE id=? FOR UPDATE', [ctx.localId]);
+      const origin = principal ? await authorizeFinancialOrigin(connection, principal, true) : null;
       const gate = await lockGate(connection, ctx);
       const operation = await journal.load(connection, ctx, operationId);
-      if (operation.local_id !== ctx.localId || operation.actor_user_id !== ctx.userId) throw new MpOAuthError('NOT_FOUND');
+      if (!owner(ctx, operation) || (origin && (origin.accountId !== operation.account_id
+        || origin.bindingId !== operation.binding_id || origin.sellerId !== operation.seller_id))) throw new MpOAuthError('NOT_FOUND');
       const result = await action(connection, gate, operation);
       await connection.commit();
       return result;
@@ -421,20 +477,38 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     readUsableAccess(ctx: OAuthContext, marginSeconds = 300) {
       return run(ctx, false, async connection => {
         if (![0,300].includes(marginSeconds)) throw new MpOAuthError('INVALID_INPUT');
+        const selected = target(ctx);
         const [secrets] = await connection.query<RowDataPacket[]>(
-          `SELECT a.credentials_ciphertext,a.seller_id,a.credential_revision,
+          `SELECT a.credentials_ciphertext,a.seller_id,a.credential_revision,a.id AS account_id,b.id AS binding_id,
              DATE_FORMAT(a.expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at
            FROM mp_oauth_accounts a JOIN mp_oauth_bindings b
              ON b.account_id=a.id AND b.application_id=a.application_id AND b.environment=a.environment
-           WHERE b.local_id=? AND b.application_id=? AND b.environment=? AND b.disconnected_at IS NULL AND a.credential_state='ready'
+            WHERE b.local_id=? AND b.application_id=? AND b.environment=? ${selected.sql} AND a.credential_state='ready'
              AND NOT EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount})
              AND a.expires_at>TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)) FOR SHARE`,
-          [...scope(ctx), marginSeconds]);
+           [...scope(ctx), ...selected.args, marginSeconds]);
         if (!secrets.length) return null;
+        if (principal) {
+          const [valid] = await connection.query<RowDataPacket[]>(
+            'SELECT CAST(? AS DATETIME(3))>TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)) AS valid',
+            [String(secrets[0].expires_at).replace('T',' ').replace('Z',''), marginSeconds]);
+          if (valid[0]?.valid !== 1) return null;
+          const [permissions] = await connection.query<RowDataPacket[]>(
+            'SELECT scopes FROM mp_oauth_accounts WHERE id=? AND application_id=? AND environment=? FOR SHARE',
+            [secrets[0].account_id, ctx.applicationId, ctx.environment]);
+          if (!['read','write','offline_access'].every(value => String(permissions[0]?.scopes).split(' ').includes(value))) {
+            throw new MpOAuthError('RECONNECT_REQUIRED');
+          }
+        }
         try {
           const pair: unknown = JSON.parse(cipher.decrypt(secrets[0].credentials_ciphertext, accountAAD(ctx, secrets[0].seller_id)));
           if (!pair || typeof pair !== 'object' || !('accessToken' in pair) || typeof pair.accessToken !== 'string') throw new Error();
-          return { accessToken: pair.accessToken, expiresAt: secrets[0].expires_at as string, credentialRevision: secrets[0].credential_revision as number };
+          if (principal && (!pair.accessToken.length || pair.accessToken.length > 8192
+            || /[\s\x00-\x1f\x7f]/.test(pair.accessToken))) throw new Error();
+          return { accessToken: pair.accessToken, expiresAt: secrets[0].expires_at as string,
+            credentialRevision: secrets[0].credential_revision as number, ...(principal ? {
+              accountId: secrets[0].account_id as number, bindingId: secrets[0].binding_id as number,
+              sellerId: secrets[0].seller_id as string } : {}) };
         } catch { throw new MpOAuthError('CREDENTIAL_UNAVAILABLE'); }
       });
     },
@@ -442,7 +516,8 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
     prepareRefresh(ctx: OAuthContext): Promise<{ status: 'ready' } | { status: 'prepared'; operationId: string }> {
       return run(ctx, true, async (connection, legacyConfigured) => {
         if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
-        const [snapshot] = await connection.query<BindingRow[]>(`${bindingSelect} AND b.disconnected_at IS NULL`, scope(ctx));
+        const selected = target(ctx);
+        const [snapshot] = await connection.query<BindingRow[]>(`${bindingSelect}${selected.sql}`, [...scope(ctx), ...selected.args]);
         if (!snapshot.length) throw new MpOAuthError('NOT_FOUND');
         if (Number(snapshot[0].affected)) throw new MpOAuthError(Number(snapshot[0].impact_review) ? 'EXCHANGE_REVIEW_REQUIRED' : 'AUTHORIZATION_BUSY');
         if (statusOf(snapshot[0]) === 'ready') return { status: 'ready' as const }; // No gate, even when another seller is quarantined.
@@ -450,7 +525,7 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
         const blocked = gateError(gate);
         if (blocked) throw new MpOAuthError(blocked);
         await requireUnaffected(connection, ctx, snapshot[0].seller_id);
-        const [rows] = await connection.query<BindingRow[]>(`${bindingSelect} AND b.disconnected_at IS NULL FOR UPDATE`, scope(ctx));
+        const [rows] = await connection.query<BindingRow[]>(`${bindingSelect}${selected.sql} FOR UPDATE`, [...scope(ctx), ...selected.args]);
         if (!rows.length) throw new MpOAuthError('NOT_FOUND');
         const row = rows[0];
         if (statusOf(row) === 'ready') return { status: 'ready' as const };

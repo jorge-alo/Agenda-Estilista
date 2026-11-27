@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type { CredentialCipher } from './credentialCipher';
-import { MpOAuthError, type OAuthContext, type OAuthTokenResult } from './oauth.types';
+import { MpOAuthError, type OAuthActorContext as OAuthContext, type OAuthTokenResult } from './oauth.types';
 
 export interface OAuthOperation extends RowDataPacket {
   id: string; application_id: string; environment: OAuthContext['environment']; local_id: number; actor_user_id: number | null;
@@ -11,11 +11,16 @@ export interface OAuthOperation extends RowDataPacket {
   verified_at: string | null; live: number;
   impact_scope: 'none' | 'unknown' | 'seller'; affected_seller_id: string | null;
   association_status: 'unresolved' | 'complete' | 'legacy_unresolved';
+  principal_kind?: 'admin' | 'pet_financial_operation';
+  financial_operation_id?: string | null;
+  financial_purpose?: 'creation' | 'reconciliation' | null;
 }
 
 export function createOAuthJournal(cipher: CredentialCipher) {
   function aad(row: OAuthOperation): string {
-    return `operation:${row.application_id}:${row.environment}:${row.local_id}:${row.actor_user_id}:${row.id}:${row.fence}:${row.kind}:${row.account_id}:${row.base_revision}`;
+    const legacy = `operation:${row.application_id}:${row.environment}:${row.local_id}:${row.actor_user_id}:${row.id}:${row.fence}:${row.kind}:${row.account_id}:${row.base_revision}`;
+    return row.principal_kind === 'pet_financial_operation'
+      ? `financial:${row.financial_operation_id}:${row.financial_purpose}:${row.binding_id}:${legacy}` : legacy;
   }
   async function audit(connection: PoolConnection, row: OAuthOperation,
     event: string, reason: string, actorId: number | null = null): Promise<void> {
@@ -59,12 +64,15 @@ export function createOAuthJournal(cipher: CredentialCipher) {
       const id = randomUUID();
       await connection.query(
         `INSERT INTO mp_oauth_operations(id,application_id,environment,local_id,actor_user_id,kind,state,fence,
-           account_id,binding_id,oauth_attempt_id,seller_id,base_revision,impact_scope,affected_seller_id,prepared_at,deadline_at)
-         VALUES (?,?,?,?,?,?,'prepared',?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)))`,
+            account_id,binding_id,oauth_attempt_id,seller_id,base_revision,impact_scope,affected_seller_id,
+            principal_kind,financial_operation_id,financial_purpose,prepared_at,deadline_at)
+          VALUES (?,?,?,?,?,?,'prepared',?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)))`,
         [id, ctx.applicationId, ctx.environment, ctx.localId, ctx.userId, kind, fence,
           target.accountId ?? null, target.bindingId ?? null, target.attemptId ?? null,
           target.sellerId ?? null, target.baseRevision ?? null, kind === 'refresh' ? 'seller' : 'unknown',
-          kind === 'refresh' ? target.sellerId : null]);
+          kind === 'refresh' ? target.sellerId : null,
+          'principal' in ctx ? ctx.principal : 'admin',
+          'principal' in ctx ? ctx.financialOperationId : null, 'principal' in ctx ? ctx.purpose : null]);
       const row = await load(connection, ctx, id);
       await audit(connection, row, 'prepared', 'authorized_demand', ctx.userId);
       return row;
