@@ -7,6 +7,8 @@ import { bloquearSesionParaReserva, comprobarVigenciaSesion } from "../session/s
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
 import { bloquearConfiguracionCreacion } from "./turnos.creation-locks";
 import { requirePetPublicBookingEnabled, type PetPublicBookingLocal } from "../shared/publicBookingAccess";
+import { bookingPayloadHash, insertFreeBookingOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
+import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
 
 interface LocalRow extends RowDataPacket { business_type: string; pet_concurrent_capacity: number }
 interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal { slug: string }
@@ -67,17 +69,38 @@ export async function crearTurnoPetDesdeSesion(
   return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado }, seleccion);
 }
 
+export async function crearTurnoPetIdempotenteDesdeSesion(
+  session: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string,
+): Promise<BookingOperationResult> {
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, requestKey }, seleccion);
+}
+
 type AutoridadCreacion =
   | { tipo: "ADMIN"; localId: number; clienteId: number }
-  | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string };
+  | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: string };
 
-async function crearTurnoPetTransaccional(autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet): Promise<TurnoPetCreado> {
+function crearTurnoPetTransaccional(
+  autoridad: Exclude<AutoridadCreacion, { tipo: "PUBLIC" }> | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: never },
+  data: SeleccionCreacionTurnoPet,
+): Promise<TurnoPetCreado>;
+function crearTurnoPetTransaccional(
+  autoridad: { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey: string },
+  data: SeleccionCreacionTurnoPet,
+): Promise<BookingOperationResult>;
+async function crearTurnoPetTransaccional(
+  autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet,
+): Promise<TurnoPetCreado | BookingOperationResult> {
   const session = autoridad.tipo === "PUBLIC" ? autoridad.session : null;
+  const requestKey = autoridad.tipo === "PUBLIC" ? autoridad.requestKey : undefined;
+  const payloadHash = requestKey ? bookingPayloadHash(data) : null;
   const localId = autoridad.tipo === "PUBLIC" ? autoridad.session.localId : autoridad.localId;
   const clienteId = autoridad.tipo === "PUBLIC" ? autoridad.session.clienteId : autoridad.clienteId;
   const lockingRead = session ? " FOR SHARE" : "";
   const connection = await pool.getConnection();
   try {
+    // Only this next keyed transaction: local X and existing parent locks remain
+    // authoritative; the pre-eligibility key probe must not pin a catalog snapshot.
+    if (requestKey) await connection.query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
     await connection.beginTransaction();
     // Lock even when there are no turns: all PET reservations of this local serialize here.
     const [locales] = await connection.query<LocalCreacionRow[]>(
@@ -93,10 +116,18 @@ async function crearTurnoPetTransaccional(autoridad: AutoridadCreacion, data: Se
     if (locales[0].business_type !== "PET_GROOMING") {
       throw new TurnoPetError(403, "PET_LOCAL_REQUIRED", "Funcionalidad solo para PET_GROOMING");
     }
-    const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
-
     if (session) await bloquearSesionParaReserva(connection, session);
+    if (session && requestKey && payloadHash) {
+      const receipt = await readBookingOperation(connection, localId, clienteId, requestKey, payloadHash);
+      if (receipt) {
+        await comprobarVigenciaSesion(connection, session);
+        await connection.commit();
+        return { receipt, replay: true };
+      }
+    }
+    const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
+    await expirePetHoldsLocked(connection, localId);
 
     const [mascotas] = await connection.query<MascotaRow[]>(
       session
@@ -149,9 +180,14 @@ async function crearTurnoPetTransaccional(autoridad: AutoridadCreacion, data: Se
         [turno.insertId, extra.id, extra.nombre, extra.duracionMinutos],
       );
     }
+    // pilot_compatible only: never read a token, admit a payment or create a pending hold.
+    const receipt = requestKey && payloadHash
+      ? await insertFreeBookingOperation(connection, localId, clienteId, turno.insertId, requestKey, payloadHash)
+      : null;
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
     if (session) await comprobarVigenciaSesion(connection, session);
     await connection.commit();
+    if (receipt) return { receipt, replay: false };
     return {
       id: turno.insertId, fecha: data.fecha, hora: data.hora, horaFin, estado: "activo",
       mascotaId: data.mascotaId, clienteId, servicioId: data.servicioId,
@@ -180,6 +216,7 @@ export async function reprogramarTurnoPet(
       throw new TurnoPetError(403, "PET_LOCAL_REQUIRED", "Funcionalidad solo para PET_GROOMING");
     }
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
+    await expirePetHoldsLocked(connection, localId);
 
     const [turnos] = await connection.query<TurnoPetSnapshotRow[]>(
       `SELECT id, fecha, hora, hora_fin, estado, mascota_id, cliente_id, servicio_id,
@@ -286,6 +323,12 @@ async function cambiarEstadoTurnoPet(
       [turnoId, localId],
     );
     if (!turnos.length) throw new TurnoPetError(404, "PET_TURNO_NOT_FOUND", "Turno no encontrado");
+    if (nuevoEstado === "cancelado" && turnos[0].estado === "pendiente_pago") {
+      await cancelPendingPetHoldLocked(connection, localId, turnoId);
+      await connection.commit();
+      transactionStarted = false;
+      return { id: turnoId, estado: "cancelado" };
+    }
     if (turnos[0].estado !== "activo") {
       throw new TurnoPetError(409, code, `Solo se pueden ${action} turnos PET activos`);
     }

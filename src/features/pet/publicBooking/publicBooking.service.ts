@@ -9,7 +9,8 @@ import {
 } from "../disponibilidad/disponibilidad.service";
 import { autorizarMascota } from "./publicBooking.authorization";
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
-import { crearTurnoPetDesdeSesion } from "../turnos/turnos.service";
+import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from "../turnos/turnos.service";
+import { BookingOperationError, type BookingOperationResult } from "../payments/bookingOperation";
 import { TurnoPetError, type SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { PetPublicBookingUnavailableError, PetPublicLocalUnavailableError, requirePetPublicBookingForLocal } from "../shared/publicBookingAccess";
 import {
@@ -91,6 +92,9 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
  * rethrown into the sanitized 500 pipeline. Empty slots are a valid answer.
  */
 function mapearErrorPublicBooking(error: unknown): never {
+  if (error instanceof BookingOperationError) {
+    throw new PublicBookingError(error.status, error.code, "Operación de reserva no disponible");
+  }
   if (error instanceof PetPublicBookingUnavailableError) {
     throw new PublicBookingError(409, "PET_BOOKING_UNAVAILABLE", "Reserva no disponible");
   }
@@ -154,7 +158,7 @@ export async function obtenerDisponibilidadPublica(
   }
 }
 
-/** No idempotency record: a retry after a lost 201 may instead receive a slot conflict. */
+/** Headerless pilot compatibility: preserves the deployed response and transaction. */
 export async function crearReservaPublica(
   context: PetSessionContext,
   slugEsperado: string,
@@ -165,6 +169,20 @@ export async function crearReservaPublica(
     // Explicit projection; the shared ADMIN result also carries internal IDs.
     return { id: turno.id, fecha: turno.fecha, hora: turno.hora, horaFin: turno.horaFin, estado: turno.estado };
   } catch (error: unknown) {
+    mapearErrorPublicBooking(error);
+  }
+}
+
+export async function crearReservaPublicaIdempotente(
+  context: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string,
+): Promise<BookingOperationResult> {
+  try {
+    return await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey);
+  } catch (error: unknown) {
+    if (error && typeof error === "object" && "code" in error
+      && (error.code === "ER_LOCK_WAIT_TIMEOUT" || error.code === "ER_LOCK_DEADLOCK")) {
+      throw new PublicBookingError(409, "PET_REQUEST_IN_PROGRESS", "Reintentar la misma operación");
+    }
     mapearErrorPublicBooking(error);
   }
 }

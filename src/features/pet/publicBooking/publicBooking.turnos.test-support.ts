@@ -278,6 +278,7 @@ export function useBookingHarness(label = "pet12e"): void {
   afterEach(async t => {
     if ("mock" in t) t.mock.restoreAll();
     for (const localId of locals) {
+      await q("DELETE FROM pet_booking_operations WHERE local_id = ?", [localId]);
       await q("DELETE FROM turnos WHERE local_id = ?", [localId]);
       await q("DELETE FROM bloqueos_local WHERE local_id = ?", [localId]);
       await q("DELETE FROM horarios_local WHERE local_id = ?", [localId]);

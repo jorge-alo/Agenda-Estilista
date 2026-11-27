@@ -26,6 +26,7 @@ import publicBookingRouter from "./features/pet/publicBooking/publicBooking.rout
 import { mpOAuthRouter } from "./features/mercadopago/oauth/oauth.routes";
 import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./features/pet/recordatorios/recordatorios.scheduler";
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
+import { startPetHoldExpirationScheduler } from "./features/pet/payments/holds.scheduler";
 
 if (!process.env.JWT_SECRET) {
   console.error("❌ FALTA JWT_SECRET en variables de entorno");
@@ -98,4 +99,5 @@ app.listen(PORT, () => {
      startPetReminderScheduler();
    }
    startPetRecurrenceScheduler();
+   startPetHoldExpirationScheduler();
 });

@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
-import { crearReservaPublica, obtenerDisponibilidadPublica, obtenerOpcionesReserva } from "./publicBooking.service";
+import { crearReservaPublica, crearReservaPublicaIdempotente, obtenerDisponibilidadPublica, obtenerOpcionesReserva } from "./publicBooking.service";
 import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreacionPublica, validarMascotaId } from "./publicBooking.types";
+import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
 
 export async function obtener(req: Request, res: Response, next: NextFunction): Promise<void> {
   res.set("Cache-Control", "no-store");
@@ -51,11 +52,18 @@ export async function crear(req: Request, res: Response, next: NextFunction): Pr
       res.status(401).json({ error: "PET_SESSION_INVALID" });
       return;
     }
+    const requestKey = optionalBookingKey(req.headers["idempotency-key"]);
     const seleccion = validarCreacionPublica(req.body);
+    if (requestKey) {
+      const result = await crearReservaPublicaIdempotente(context, slug, seleccion, requestKey);
+      res.status(result.replay ? 200 : 201).json(result.receipt);
+      return;
+    }
     const turno = await crearReservaPublica(context, slug, seleccion);
     res.status(201).json(turno);
   } catch (error: unknown) {
-    if (error instanceof PublicBookingError) {
+    if (error instanceof PublicBookingError || error instanceof BookingOperationError) {
+      if (error.code === "PET_REQUEST_IN_PROGRESS") res.set("Retry-After", "2");
       res.status(error.status).json({ error: error.code });
       return;
     }

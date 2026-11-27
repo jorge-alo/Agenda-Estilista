@@ -49,14 +49,14 @@ test("capacidad DB 2: público/admin muestran segunda plaza, no tercera; la masc
   assert.equal((await counts(f)).turnos, 2);
 });
 
-test("capacidad DB 2 respeta snapshots high-demand y separa ocupación activa de estados históricos", async () => {
+test("capacidad DB 2 respeta snapshots activos e impide tratar un pendiente incoherente como plaza libre", async () => {
   const f = await fixture();
   const other = await otherPet(f);
   await q("UPDATE locales SET pet_concurrent_capacity = 2 WHERE id = ?", [f.localId]);
   await existing(f, "10:00", "11:00", FECHA, "pendiente_pago", 1);
-  assert.equal((record(await publicSlots(f, other)).slots as Array<{ horaInicio: string }>).some(s => s.horaInicio === "10:00"), true);
+  rejected(await publicSlots(f, other), 500, "INTERNAL_SERVER_ERROR");
   await highDemand(f, "MAX_PER_DAY", 1);
-  assert.equal((record(await publicSlots(f)).slots as unknown[]).length, 0, "pending high-demand sigue en MAX_PER_DAY");
+  rejected(await publicSlots(f), 500, "INTERNAL_SERVER_ERROR");
   await q("DELETE FROM turnos WHERE local_id = ?", [f.localId]);
   await q("UPDATE mascotas SET alta_exigencia = 0 WHERE id = ? AND local_id = ?", [f.mascotaId, f.localId]);
   assert.equal((await admin(f)).status, 201);
@@ -350,6 +350,7 @@ for (const state of ["activo", "pendiente_pago", "cancelado", "completado"]) {
     await existing(f, "10:30", "11:30", FECHA, state);
     const result = await post(f);
     if (state === "activo") rejected(result, 409, "PET_SLOT_UNAVAILABLE");
+    else if (state === "pendiente_pago") rejected(result, 500, "INTERNAL_SERVER_ERROR");
     else assert.equal(result.status, 201);
   });
 }
@@ -369,7 +370,7 @@ for (const scenario of ["intradía", "interfecha anterior", "interfecha posterio
       }
       if (scenario === "interfecha posterior") {
         await horario(f.localId, FECHA, "18:00", "21:00");
-        await existing(f, "00:00", "01:00", SIGUIENTE, "pendiente_pago", 1);
+        await existing(f, "00:00", "01:00", SIGUIENTE, "activo", 1);
       }
       const payload = scenario === "interfecha anterior" ? body(f, { fecha: SIGUIENTE, hora: "02:30" })
         : scenario === "interfecha posterior" ? body(f, { hora: "18:30" }) : body(f);
@@ -399,7 +400,8 @@ test("PET-12E preflight: todas las lecturas son locking y extras se bloquean ASC
   const domainRead = reads.findIndex(sql => sql.startsWith("SELECT id, activo, alta_exigencia FROM mascotas"));
   assert.ok(domainRead > 0);
   assert.ok(reads.slice(0, domainRead).every(sql => /FOR (UPDATE|SHARE)/.test(sql)
-    || (sql.startsWith("SELECT CONCAT(DATE_FORMAT(UTC_TIMESTAMP(3)") && !/\bFROM\b/.test(sql))));
+    || ((sql.startsWith("SELECT CONCAT(DATE_FORMAT(UTC_TIMESTAMP(3)") || sql.startsWith("SELECT DATE_FORMAT(UTC_TIMESTAMP(3)"))
+      && !/\bFROM\b/.test(sql))));
   assert.deepEqual(lockedExtras, f.extraIds);
 });
 

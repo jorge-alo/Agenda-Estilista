@@ -2,6 +2,7 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { calcularDuracionTotal, calcularSlotsDisponibles, horaAMinutos, minutosAHora } from "./disponibilidad.engine";
 import type { AvailabilityBlock, AvailableInterval, HighDemandInput, HighDemandInterval, HighDemandSettings, MinuteInterval, OccupiedInterval } from "./disponibilidad.types";
+import { assertPetHoldIntegrity, readPetHoldClock } from "../payments/holds";
 
 const INT_MAX = 2147483647;
 const TIME_ZONE = "America/Argentina/Buenos_Aires";
@@ -202,17 +203,18 @@ async function obtenerBloqueos(reader: SqlReader, localId: number, fecha: string
   });
 }
 
-async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: string, excludeTurnoId?: number): Promise<{
+async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: string, holdClock: string, excludeTurnoId?: number): Promise<{
   occupiedIntervals: OccupiedInterval[];
   highDemandIntervals: HighDemandInterval[];
   highDemandCount: number;
 }> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const values = excludeTurnoId === undefined ? [localId, fecha] : [localId, fecha, excludeTurnoId];
+  const values = excludeTurnoId === undefined ? [localId, fecha, holdClock] : [localId, fecha, holdClock, excludeTurnoId];
   const [rows] = await reader.query<TurnoPetRow[]>(
     `SELECT mascota_id, hora, hora_fin, estado, alta_exigencia_snapshot
      FROM turnos
-     WHERE local_id = ? AND fecha = ? AND mascota_id IS NOT NULL${exclusion}`,
+     WHERE local_id = ? AND fecha = ? AND mascota_id IS NOT NULL
+       AND (estado<>'pendiente_pago' OR pet_deposit_expires_at>CAST(? AS DATETIME(3)))${exclusion}`,
     values,
   );
   const occupiedIntervals: OccupiedInterval[] = [];
@@ -230,7 +232,7 @@ async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: strin
 
     // The schema requires hora_fin for every PET row. Keep a runtime guard for legacy/corrupt rows.
     const interval = intervaloDb(row.hora, row.hora_fin, `turnos PET[${index}]`);
-    if (row.estado === "activo") {
+    if (row.estado === "activo" || row.estado === "pendiente_pago") {
       occupiedIntervals.push({ ...interval, mascotaId: numeroEnteroPositivo(row.mascota_id, "turnos.mascota_id"),
         isHighDemand: row.alta_exigencia_snapshot === 1 });
     }
@@ -279,14 +281,16 @@ async function obtenerVecinosHighDemand(
   reader: SqlReader,
   localId: number,
   fecha: string,
+  holdClock: string,
   excludeTurnoId?: number,
 ): Promise<HighDemandInterval[]> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const values = excludeTurnoId === undefined ? [fecha, localId, fecha] : [fecha, localId, fecha, excludeTurnoId];
+  const values = excludeTurnoId === undefined ? [fecha, localId, holdClock, fecha] : [fecha, localId, holdClock, fecha, excludeTurnoId];
   const columnas = `hora, hora_fin, estado, DATEDIFF(fecha, ?) AS day_offset`;
   const filtro = `local_id = ? AND mascota_id IS NOT NULL
        AND alta_exigencia_snapshot = 1
-       AND estado IN ('activo', 'pendiente_pago', 'completado')`;
+       AND estado IN ('activo', 'pendiente_pago', 'completado')
+       AND (estado<>'pendiente_pago' OR pet_deposit_expires_at>CAST(? AS DATETIME(3)))`;
 
   const [previos] = await reader.query<VecinoHighDemandRow[]>(
     `SELECT ${columnas}
@@ -356,12 +360,14 @@ export async function prepararSlotsPorContexto(
     ? await obtenerCapacidadPet(reader, localId) : validarCapacidadPet(input.petConcurrentCapacity);
   const temporal = contextoTemporalArgentina();
   if (input.fecha < temporal.fecha) return [];
+  await assertPetHoldIntegrity(reader, localId);
+  const holdClock = await readPetHoldClock(reader);
 
   const [year, month, day] = input.fecha.split("-").map(Number);
   const diaSemana = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
   const schedules = await obtenerHorarios(reader, localId, diaSemana);
   const blocks = await obtenerBloqueos(reader, localId, input.fecha);
-  const turns = await obtenerTurnosPet(reader, localId, input.fecha, input.excludeTurnoId);
+  const turns = await obtenerTurnosPet(reader, localId, input.fecha, holdClock, input.excludeTurnoId);
 
   const minimumStartMinutes = input.fecha === temporal.fecha ? temporal.minimumStartMinutes : null;
   if (minimumStartMinutes !== null && minimumStartMinutes >= 1440) return [];
@@ -371,7 +377,7 @@ export async function prepararSlotsPorContexto(
     highDemand = { isHighDemand: false, settings: null };
   } else if (input.settings?.rule === "MIN_GAP") {
     // Only MIN_GAP needs the cross-date axis; MAX_PER_DAY keeps counting the candidate day alone.
-    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, input.excludeTurnoId);
+    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, holdClock, input.excludeTurnoId);
     highDemand = {
       isHighDemand: true,
       settings: input.settings,

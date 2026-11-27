@@ -189,7 +189,8 @@ test("SaaS vencido conserva contexto/request/consume/me/logout y no revoca chall
   assert.ok(typeof secret === "string");
   const me = await call(`/api/pet/public/${f.slug}/session/me`, { headers: { Authorization: `Bearer ${secret}` } });
   assert.equal(me.status, 200);
-  assert.deepEqual(Object.keys(record(me)).sort(), ["cliente", "mascotas"]);
+  assert.deepEqual(Object.keys(record(me)).sort(), ["cliente", "mascotas", "proximosTurnos"]);
+  assert.deepEqual(record(me).proximosTurnos, []);
   const logout = await call(`/api/pet/public/${f.slug}/session/logout`, { method: "POST", headers: { Authorization: `Bearer ${secret}` } });
   assert.equal(logout.status, 204);
   assert.equal(logout.noStore, true);

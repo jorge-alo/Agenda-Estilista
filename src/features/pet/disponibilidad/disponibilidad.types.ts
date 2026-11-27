@@ -47,7 +47,7 @@ export interface CalculateAvailabilityInput {
   petConcurrentCapacity?: number;
   /** Candidate pet identity; required when capacity is greater than one. */
   candidateMascotaId?: number;
-  /** Already-normalized physical occupancy; callers must pass only active PET appointments in the new flow. */
+  /** Already-normalized occupancy: active PET appointments and coherent unexpired payment holds. */
   occupiedIntervals?: OccupiedInterval[];
   /** Exclude candidate starts earlier than this day-minute; null disables the filter. */
   minimumStartMinutes?: number | null;
