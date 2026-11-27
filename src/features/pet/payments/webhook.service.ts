@@ -1,0 +1,41 @@
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+
+type Database = Pick<Pool, 'query' | 'getConnection'>;
+export class PetWebhookQueueError extends Error { constructor() { super('PET_WEBHOOK_QUEUE_UNAVAILABLE'); } }
+
+/** Signed provider IDs locate persisted tuples; no tenant value is accepted from the event. */
+export function createPetOrderWebhookQueue(db: Database) {
+  return { async enqueue(applicationId: string, environment: 'test' | 'production', orderId: string): Promise<boolean> {
+    let refs: RowDataPacket[];
+    try {
+      [refs] = await db.query<RowDataPacket[]>(`SELECT id,local_id,turno_id FROM pet_booking_operations
+        WHERE deposit_required=1 AND application_id=? AND environment=? AND order_id=?`, [applicationId,environment,orderId]);
+    } catch { throw new PetWebhookQueueError(); }
+    if (refs.length !== 1 || !Number.isSafeInteger(refs[0].local_id) || !Number.isSafeInteger(refs[0].turno_id)) return false;
+    const localId = Number(refs[0].local_id), operationId = String(refs[0].id), turnoId = Number(refs[0].turno_id);
+    const connection = await db.getConnection();
+    try {
+      await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      await connection.beginTransaction();
+      const [locals] = await connection.query<RowDataPacket[]>(
+        "SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE", [localId]);
+      if (locals.length !== 1) { await connection.commit(); return false; }
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE', [turnoId,localId]);
+      const [rows] = await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
+        WHERE id=? AND local_id=? AND turno_id=? AND deposit_required=1 AND application_id=? AND environment=? AND order_id=? FOR UPDATE`,
+        [operationId,localId,turnoId,applicationId,environment,orderId]);
+      if (rows.length !== 1) { await connection.commit(); return false; }
+      const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
+        next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
+        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND application_id=? AND environment=? AND order_id=?`,
+        [operationId,localId,applicationId,environment,orderId]);
+      if (updated.affectedRows !== 1) throw new PetWebhookQueueError();
+      await connection.commit();
+      return true;
+    } catch {
+      try { await connection.rollback(); } catch { /* sanitized queue failure */ }
+      throw new PetWebhookQueueError();
+    } finally { connection.release(); }
+  } };
+}
+export type PetOrderWebhookQueue = ReturnType<typeof createPetOrderWebhookQueue>;

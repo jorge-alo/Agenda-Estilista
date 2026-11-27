@@ -1,0 +1,441 @@
+import { randomUUID } from 'node:crypto';
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import type { FinancialCredentialResolver } from './credentials';
+import { amountInCents, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+
+const PAGE_LOCALS = 20, PAGE_OPERATIONS = 10, CLAIM_SECONDS = 30;
+type Database = Pick<Pool, 'query' | 'getConnection'>;
+type PaymentState = 'pending' | 'processing' | 'paid' | 'closed_unpaid' | 'refunded' | 'disputed';
+type ReviewCode = 'FINANCIAL_MISMATCH' | 'UNKNOWN_PROVIDER_STATE' | 'DISPUTED' | 'PARTIAL_REFUND'
+  | 'PAYMENT_LATE' | 'PAYMENT_WITHOUT_ACTIVE_RESERVATION' | 'REMOTE_UNCERTAIN' | 'CREDENTIAL_UNAVAILABLE';
+interface Candidate extends RowDataPacket { local_id: number; id: string; }
+interface Claimed extends RowDataPacket {
+  id: string; local_id: number; turno_id: number; amount: string; created_at: string; expires_at: string;
+  created_iso: string; create_admitted_iso: string | null;
+  application_id: string; environment: 'test' | 'production'; seller_id: string; account_id: number; binding_id: number;
+  external_reference: string; order_id: string | null; checkout_state: string; payment_state: PaymentState;
+  accredited_amount: string; refunded_amount: string; financial_evidence: unknown; provider_status: string | null;
+  provider_status_detail: string | null; provider_updated_at: string | null; create_admitted_at: string | null;
+  cancel_idempotency_key: string | null; cancellation_reason: string | null; requires_review: number;
+  review_reason: string | null; next_reconcile_at: string | null; reconcile_generation: number;
+  claim_id: string | null; claim_action: string | null; turn_state: string; last_attempt_at: string | null;
+  previous_delay_seconds: number | null;
+}
+interface Work extends Claimed { claim_id: string; claim_action: 'get' | 'search' | 'cancel'; }
+export interface FinancialOrderDispatcher { dispatchCreation(localId: number, operationId: string): Promise<{ status: string; code?: string }> }
+export interface ReconcileCycleResult { locals: number; processed: number; deferred: number; failures: number; nextLocalId: number }
+
+function cents(value: unknown): bigint | null {
+  try { return amountInCents(value); } catch { return null; }
+}
+function uniqueEvidence(items: Record<string,string>[]): Record<string,string>[] | null {
+  const byId = new Map<string,string>();
+  const unique: Record<string,string>[] = [];
+  for (const item of items) {
+    const id = item.id;
+    if (!id) return null;
+    const encoded = JSON.stringify(Object.keys(item).sort().map(key => [key,item[key]]));
+    const previous = byId.get(id);
+    if (previous !== undefined) { if (previous !== encoded) return null; continue; }
+    byId.set(id,encoded); unique.push(item);
+  }
+  return unique;
+}
+interface Assessment {
+  paymentState: PaymentState | null; accredited: bigint | null; refunded: bigint | null;
+  review: ReviewCode | null; open: boolean; safeEvidence: string;
+}
+export function assessOrder(snapshot: OrderSnapshot, expectedAmount: string): Assessment {
+  const expected = cents(expectedAmount), payments = uniqueEvidence(snapshot.transactions.payments);
+  const refunds = uniqueEvidence(snapshot.transactions.refunds), chargebacks = uniqueEvidence(snapshot.transactions.chargebacks);
+  const raw = { order: { id:snapshot.id,status:snapshot.status,status_detail:snapshot.statusDetail,
+    total_amount:snapshot.amount,currency:snapshot.currency,updated_at:snapshot.updatedAt },
+    payments:snapshot.transactions.payments,refunds:snapshot.transactions.refunds,chargebacks:snapshot.transactions.chargebacks };
+  const safeEvidence = JSON.stringify(raw);
+  if (expected === null || payments === null || refunds === null || chargebacks === null || safeEvidence.length > 60000) {
+    return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence:'{}' };
+  }
+  const paymentIds = new Set(payments.map(payment => payment.id));
+  let accredited = 0n, processing = false, pending = false, rejected = false;
+  for (const payment of payments) {
+    if ((payment.currency !== undefined && payment.currency !== 'ARS')) {
+      return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+    }
+    if (payment.status === 'processed' && payment.status_detail === 'accredited') {
+      const paid = cents(payment.paid_amount), amount = cents(payment.amount);
+      if (paid === null || amount === null || paid <= 0n || paid > amount) {
+        return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+      }
+      accredited += paid;
+    } else if (['processing','in_process'].includes(payment.status ?? '') || ['in_process','pending'].includes(payment.status_detail ?? '')) {
+      processing = true;
+    } else if (['pending','authorized'].includes(payment.status ?? '') || payment.status_detail === 'pending_capture') {
+      pending = true;
+    } else if (['rejected','cancelled','canceled'].includes(payment.status ?? '')) {
+      rejected = true;
+    } else if (payment.status !== undefined) {
+      return { paymentState:null,accredited:null,refunded:null,review:'UNKNOWN_PROVIDER_STATE',open:true,safeEvidence };
+    }
+  }
+  let refundTotal = 0n, pendingRefund = false;
+  for (const refund of refunds) {
+    if (!refund.transaction_id || !paymentIds.has(refund.transaction_id)) {
+      return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+    }
+    if (refund.status === 'approved') {
+      const amount = cents(refund.amount);
+      if (amount === null || amount <= 0n) return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+      refundTotal += amount;
+    } else if (refund.status === 'pending' || refund.status === 'processing') pendingRefund = true;
+    else return { paymentState:null,accredited:null,refunded:null,review:'UNKNOWN_PROVIDER_STATE',open:true,safeEvidence };
+  }
+  if (chargebacks.length) {
+    const disputed = chargebacks.every(item => item.status && ['opened','pending','in_review','closed'].includes(item.status));
+    return { paymentState:disputed?'disputed':null,accredited,refunded:refundTotal,
+      review:disputed?'DISPUTED':'UNKNOWN_PROVIDER_STATE',open:true,safeEvidence };
+  }
+  if (payments.some(payment => payment.refunded_amount !== undefined)) {
+    const aggregate = payments.reduce<bigint | null>((sum,payment) => {
+      const value = payment.refunded_amount === undefined ? 0n : cents(payment.refunded_amount);
+      return sum === null || value === null ? null : sum + value;
+    },0n);
+    if (aggregate === null || (refunds.length > 0 && aggregate !== refundTotal)) {
+      return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+    }
+    refundTotal = aggregate;
+  }
+  if (refundTotal > accredited) return { paymentState:null,accredited:null,refunded:null,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+  if (refundTotal > 0n && refundTotal < accredited) {
+    return { paymentState:'paid',accredited,refunded:refundTotal,review:'PARTIAL_REFUND',open:true,safeEvidence };
+  }
+  if (refundTotal === accredited && accredited > 0n) {
+    return { paymentState:'refunded',accredited,refunded:refundTotal,review:null,open:pendingRefund,safeEvidence };
+  }
+  if (snapshot.status === 'processed' && snapshot.statusDetail === 'accredited') {
+    if (accredited !== expected) return { paymentState:accredited>0n?'processing':null,accredited,
+      refunded:refundTotal,review:'FINANCIAL_MISMATCH',open:true,safeEvidence };
+    return { paymentState:'paid',accredited,refunded:refundTotal,review:null,open:pendingRefund,safeEvidence };
+  }
+  if (accredited > 0n) return { paymentState:'processing',accredited,refunded:refundTotal,
+    review:accredited > expected ? 'FINANCIAL_MISMATCH' : null,open:true,safeEvidence };
+  if (['cancelled','canceled','rejected'].includes(snapshot.status) && !processing && !pending) {
+    return { paymentState:'closed_unpaid',accredited:0n,refunded:0n,review:null,open:false,safeEvidence };
+  }
+  if (processing || snapshot.status === 'processing') return { paymentState:'processing',accredited:0n,refunded:0n,review:null,open:true,safeEvidence };
+  if (pending || snapshot.status === 'created' || snapshot.status === 'processed') {
+    return { paymentState:'pending',accredited:0n,refunded:0n,review:null,open:true,safeEvidence };
+  }
+  if (rejected && snapshot.status === 'rejected') return { paymentState:'closed_unpaid',accredited:0n,refunded:0n,review:null,open:false,safeEvidence };
+  return { paymentState:null,accredited:null,refunded:null,review:'UNKNOWN_PROVIDER_STATE',open:true,safeEvidence };
+}
+
+export function calculateReconcileBackoffMs(prior: number | null, retryAfterMs = 0): number {
+  const intervals = [15,30,60,120,300];
+  const next = prior === null ? 15 : intervals.find(value => value > prior) ?? 300;
+  return Math.max(next * 1000, retryAfterMs);
+}
+function dbDateToIso(value: string): string {
+  const iso = value.includes('T') ? value : `${value.replace(' ','T')}Z`;
+  const time = Date.parse(iso);
+  if (!Number.isFinite(time)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+  return new Date(time).toISOString();
+}
+
+/** Locks always local -> turno -> operation; discovery is read-only and bounded. */
+export function createPetOrderReconciler(input: {
+  db: Database; gateway: OrdersGateway; resolver: FinancialCredentialResolver; dispatcher: FinancialOrderDispatcher;
+}) {
+  const { db,gateway,resolver,dispatcher } = input;
+  async function deferPrepared(localId:number,operationId:string):Promise<void> {
+    await finishWithoutClaim(localId,operationId,'PET_INTEGRATION_UNAVAILABLE',15000);
+  }
+  async function finishWithoutClaim(localId:number,operationId:string,code:string,delayMs:number):Promise<void> {
+    await withLocalTransaction(db,localId,async(connection)=>{
+      const [rows]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared'`,[operationId,localId]);
+      if (!rows.length) return;
+      const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[operationId,localId]);
+      if(refs.length!==1)return;
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
+      const [locked]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared' FOR UPDATE`,[operationId,localId]);
+      if(!locked.length)return;
+      await connection.query(`UPDATE pet_booking_operations SET last_error_code=?,last_attempt_at=UTC_TIMESTAMP(3),
+        next_reconcile_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3),version=version+1
+        WHERE id=? AND local_id=? AND create_admitted_at IS NULL`,[code,delayMs*1000,operationId,localId]);
+    });
+  }
+  async function claim(localId:number,operationId:string):Promise<Work|null|Claimed> {
+    return withLocalTransaction(db,localId,async(connection)=>{
+      const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[operationId,localId]);
+      if(refs.length!==1)return null;
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
+      const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
+        DATE_FORMAT(o.created_at,'%Y-%m-%d %H:%i:%s.%f') AS created_iso,
+        DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso,
+        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 FOR UPDATE`,[operationId,localId]);
+      if(rows.length!==1)return null;
+      const row=rows[0];
+      const [due]=await connection.query<RowDataPacket[]>(`SELECT (
+        ((o.next_reconcile_at IS NOT NULL AND o.next_reconcile_at<=UTC_TIMESTAMP(3))
+          OR (o.next_reconcile_at IS NULL AND (o.checkout_state='prepared'
+            OR (o.create_admitted_at IS NOT NULL AND o.payment_state IN ('none','pending','processing','disputed')))))
+        AND (o.claim_id IS NULL OR o.claim_expires_at<=UTC_TIMESTAMP(3))) AS due
+        FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?`,[operationId,localId]);
+      if(due[0]?.due!==1)return null;
+      if(row.create_admitted_at===null && row.checkout_state==='prepared'){
+        if(row.claim_id!==null)await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,
+          claim_expires_at=NULL,version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,[operationId,localId,row.claim_id]);
+        return {...row,claim_id:null,claim_action:null};
+      }
+      const shouldCancel = Boolean(row.order_id) && (row.turn_state==='cancelado' || row.cancellation_reason!==null
+        || (await databaseExpired(connection,operationId,localId)))
+        && !['paid','refunded','disputed'].includes(row.payment_state);
+      const action: Work['claim_action']=shouldCancel?'cancel':row.order_id?'get':'search';
+      const claimId=randomUUID();
+      const cancelKey=action==='cancel'?(row.cancel_idempotency_key??randomUUID()):row.cancel_idempotency_key;
+      const [updated]=await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET claim_id=?,claim_action=?,
+        claim_expires_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)),cancel_idempotency_key=COALESCE(cancel_idempotency_key,?),
+        last_attempt_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3),version=version+1
+        WHERE id=? AND local_id=? AND (claim_id IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3))`,
+        [claimId,action,CLAIM_SECONDS,cancelKey,operationId,localId]);
+      if(updated.affectedRows!==1)return null;
+      return { ...row,claim_id:claimId,claim_action:action,cancel_idempotency_key:cancelKey??null } as Work;
+    });
+  }
+  async function fail(work:Work,code:string,retryAfterMs=0):Promise<void>{
+    await withLocalTransaction(db,work.local_id,async(connection)=>{
+      const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
+      if(refs.length!==1)return;
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
+      const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
+        DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso,
+        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+        WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
+      const row=rows[0];if(!row||row.claim_id!==work.claim_id)return;
+      const now=await readClock(connection), admitted=row.create_admitted_iso?Date.parse(dbDateToIso(row.create_admitted_iso)):Date.parse(now);
+      const uncertainFor=Date.parse(now)-admitted;
+      const immediateReview=['PET_ORDER_IDENTITY_MISMATCH','PET_ORDER_INVALID_PAYLOAD','PET_ORDER_INVALID_RESPONSE'].includes(code);
+      const openReview=immediateReview||uncertainFor>=60000;
+      const reason:ReviewCode=code==='PET_MP_CREDENTIAL_UNAVAILABLE'?'CREDENTIAL_UNAVAILABLE'
+        :code==='PET_ORDER_IDENTITY_MISMATCH'||code==='PET_ORDER_INVALID_PAYLOAD'?'FINANCIAL_MISMATCH'
+        :code==='PET_ORDER_INVALID_RESPONSE'?'UNKNOWN_PROVIDER_STATE':'REMOTE_UNCERTAIN';
+      const delay=calculateReconcileBackoffMs(work.previous_delay_seconds,retryAfterMs);
+      const [gen]=await connection.query<RowDataPacket[]>('SELECT reconcile_generation FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
+      const newer=Number(gen[0]?.reconcile_generation)!==Number(work.reconcile_generation);
+      await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+        checkout_state=IF(create_admitted_at IS NOT NULL AND order_id IS NULL,'uncertain',checkout_state),last_error_code=?,
+        next_reconcile_at=IF(?,UTC_TIMESTAMP(3),TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3))),
+        requires_review=IF(?,1,requires_review),review_reason=IF(?,IF(review_reason IN ('DISPUTED','FINANCIAL_MISMATCH'),review_reason,?),review_reason),
+        review_opened_at=IF(?,COALESCE(review_opened_at,UTC_TIMESTAMP(3)),review_opened_at),
+        reconcile_generation=IF(?,reconcile_generation+1,reconcile_generation),updated_at=UTC_TIMESTAMP(3),version=version+1
+        WHERE id=? AND local_id=? AND claim_id=?`,
+        [code,newer,delay*1000,openReview,openReview,reason,openReview,newer,work.id,work.local_id,work.claim_id]);
+    });
+  }
+  async function apply(work:Work,snapshot:OrderSnapshot):Promise<'applied'|'stale'|'lost'>{
+    return withLocalTransaction(db,work.local_id,async(connection)=>{
+      const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
+      if(refs.length!==1)return 'lost';
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
+      const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
+        DATE_FORMAT(o.provider_updated_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS provider_updated_iso,
+        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+        WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
+      const row=rows[0];if(!row||row.claim_id!==work.claim_id)return 'lost';
+      const [gen]=await connection.query<RowDataPacket[]>('SELECT reconcile_generation FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
+      if(Number(gen[0]?.reconcile_generation)!==Number(work.reconcile_generation)){
+        await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+          next_reconcile_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,
+          [work.id,work.local_id,work.claim_id]);return 'stale';
+      }
+      if(work.order_id&&snapshot.id!==work.order_id)throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
+      const assessment=assessOrder(snapshot,row.amount);
+      const remoteTime=snapshot.updatedAt?Date.parse(snapshot.updatedAt):null;
+      const storedTime=row.provider_updated_iso?Date.parse(row.provider_updated_iso):null;
+      if(storedTime!==null&&(remoteTime===null||remoteTime<storedTime)){
+        await scheduleSuccessfulClaim(connection,row,work,15,false);return 'stale';
+      }
+      const safeEvidence=assessment.safeEvidence;
+      const financialMismatch=assessment.review==='FINANCIAL_MISMATCH';
+      const [clockRows]=await connection.query<RowDataPacket[]>(`SELECT DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now,
+        (o.expires_at<=UTC_TIMESTAMP(3)) AS expired FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?`,[work.id,work.local_id]);
+      const now=String(clockRows[0]?.now),expired=clockRows[0]?.expired===1;
+      let paymentState=assessment.paymentState??row.payment_state;
+      let accredited=assessment.accredited??cents(row.accredited_amount)??0n;
+      let refunded=assessment.refunded??cents(row.refunded_amount)??0n;
+      if(row.payment_state==='disputed')paymentState='disputed';
+      else if(row.payment_state==='refunded'&&paymentState==='paid')paymentState='refunded';
+      else if(['paid','refunded'].includes(row.payment_state)&&!['paid','refunded','disputed'].includes(paymentState))paymentState=row.payment_state;
+      else if(row.payment_state==='closed_unpaid'&&['pending','processing'].includes(paymentState))paymentState='closed_unpaid';
+      if(['paid','refunded','disputed'].includes(row.payment_state)&&accredited<(cents(row.accredited_amount)??0n))accredited=cents(row.accredited_amount)??accredited;
+      if(refunded<(cents(row.refunded_amount)??0n))refunded=cents(row.refunded_amount)??refunded;
+      let review=assessment.review;
+      let lateReason:string|null=null;
+      const expectedCents=cents(row.amount);
+      const freshFullPayment=assessment.paymentState==='paid'&&assessment.review===null
+        &&assessment.accredited!==null&&assessment.accredited===expectedCents&&assessment.refunded===0n;
+      const canCloseTechnical=Boolean(row.requires_review&&['REMOTE_UNCERTAIN','CREDENTIAL_UNAVAILABLE','UNKNOWN_PROVIDER_STATE'].includes(row.review_reason??'')
+        &&!review);
+      const mayConfirm=freshFullPayment&&(!row.requires_review||canCloseTechnical);
+      const expiredPending=row.turn_state==='pendiente_pago'&&expired;
+      if(expiredPending){
+        const [turnUpdate]=await connection.query<ResultSetHeader>(`UPDATE turnos SET estado='cancelado'
+          WHERE id=? AND local_id=? AND estado='pendiente_pago' AND pet_deposit_expires_at<=UTC_TIMESTAMP(3)`,[row.turno_id,work.local_id]);
+        if(turnUpdate.affectedRows===1&&paymentState==='paid')lateReason='PAYMENT_LATE';
+      }else if(mayConfirm&&row.turn_state==='pendiente_pago'){
+        const [turnUpdate]=await connection.query<ResultSetHeader>(`UPDATE turnos SET estado='activo'
+          WHERE id=? AND local_id=? AND mascota_id IS NOT NULL AND estado='pendiente_pago'
+            AND pet_deposit_expires_at>UTC_TIMESTAMP(3)`,[row.turno_id,work.local_id]);
+        if(turnUpdate.affectedRows!==1){
+          const [state]=await connection.query<RowDataPacket[]>('SELECT estado FROM turnos WHERE id=? AND local_id=?',[row.turno_id,work.local_id]);
+          if(state[0]?.estado==='cancelado')lateReason=row.cancellation_reason==='expired'?'PAYMENT_LATE':'PAYMENT_WITHOUT_ACTIVE_RESERVATION';
+        }
+      }else if(paymentState==='paid'&&row.turn_state==='cancelado'){
+        lateReason=row.cancellation_reason==='expired'?'PAYMENT_LATE':'PAYMENT_WITHOUT_ACTIVE_RESERVATION';
+      }
+      if(lateReason)review=lateReason as ReviewCode;
+      if(paymentState==='disputed')review='DISPUTED';
+      if(refunded>accredited){paymentState=row.payment_state;accredited=cents(row.accredited_amount)??0n;refunded=cents(row.refunded_amount)??0n;review='FINANCIAL_MISMATCH';}
+      const reviewPriority = row.review_reason==='DISPUTED'||row.review_reason==='FINANCIAL_MISMATCH'
+        ? row.review_reason : review??lateReason??null;
+      const clearTechnicalReview=Boolean(row.requires_review&&['REMOTE_UNCERTAIN','CREDENTIAL_UNAVAILABLE','UNKNOWN_PROVIDER_STATE'].includes(row.review_reason??'')
+        &&!reviewPriority);
+      const finalReviewReason=reviewPriority??(clearTechnicalReview?null:row.review_reason);
+      const finalReviewRequired=finalReviewReason===null?0:1;
+      const newReview=finalReviewReason!==null&&finalReviewReason!==row.review_reason;
+      const due=assessment.open||['FINANCIAL_MISMATCH','UNKNOWN_PROVIDER_STATE','DISPUTED','PARTIAL_REFUND'].includes(review??'');
+      const pollSeconds=due?await nextPollSeconds(connection,row.id,work.local_id):null;
+      const checkout=paymentState==='paid'||paymentState==='refunded'||paymentState==='closed_unpaid'||paymentState==='disputed'
+        || row.turn_state==='cancelado'||expiredPending?'closed':row.checkout_state;
+      const providerTime=remoteTime===null?null:new Date(remoteTime).toISOString();
+      const providerTimeDb=providerTime===null?null:providerTime.slice(0,23).replace('T',' ');
+      const [updated]=await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
+        order_id=COALESCE(order_id,?),provider_status=?,provider_status_detail=?,
+        provider_updated_at=COALESCE(CAST(? AS DATETIME(3)),provider_updated_at),
+        payment_state=?,accredited_amount=?,refunded_amount=?,financial_evidence=CAST(? AS JSON),
+        verified_at=UTC_TIMESTAMP(3),paid_at=IF(?=1,COALESCE(paid_at,UTC_TIMESTAMP(3)),paid_at),
+        checkout_url=IF(?='closed',NULL,IF(? IS NOT NULL,?,checkout_url)),checkout_state=IF(?='closed',
+          IF(?='closed_unpaid','rejected',checkout_state),checkout_state),
+        cancellation_reason=IF(?=1,COALESCE(cancellation_reason,'expired'),cancellation_reason),
+        requires_review=?,review_reason=?,
+        review_opened_at=IF(?,IF(?,UTC_TIMESTAMP(3),COALESCE(review_opened_at,UTC_TIMESTAMP(3))),IF(?,NULL,review_opened_at)),
+        review_acknowledged_at=IF(?,NULL,IF(?,NULL,review_acknowledged_at)),
+        review_actor_user_id=IF(?,NULL,IF(?,NULL,review_actor_user_id)),
+        review_resolved_at=IF(?,NULL,IF(?,NULL,review_resolved_at)),last_error_code=?,
+        claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+        next_reconcile_at=IF(?,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)),NULL),
+        updated_at=UTC_TIMESTAMP(3),version=version+1
+        WHERE id=? AND local_id=? AND claim_id=? AND reconcile_generation=?`,
+        [snapshot.id,snapshot.status,snapshot.statusDetail,providerTimeDb,paymentState,formatCents(accredited),formatCents(refunded),safeEvidence,
+          accredited>0n?1:0,checkout,snapshot.checkoutUrl,snapshot.checkoutUrl,checkout,paymentState,
+          expiredPending?1:0,finalReviewRequired,finalReviewReason,finalReviewRequired,newReview?1:0,clearTechnicalReview?1:0,
+          newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,
+          financialMismatch?'PET_PAYMENT_FINANCIAL_MISMATCH':null,due,pollSeconds??0,
+          row.id,work.local_id,work.claim_id,work.reconcile_generation]);
+      if(updated.affectedRows!==1)return 'lost';
+      return 'applied';
+    });
+  }
+  async function process(work:Work):Promise<void>{
+    const credentialResult=await resolver.resolveForReconciliation(work.local_id,work.id);
+    if(!credentialResult.available){await fail(work,credentialResult.code);return;}
+    const credential=credentialResult.credential,expected={externalReference:work.external_reference,amount:work.amount};
+    try{
+      let snapshot:OrderSnapshot;
+      if(work.claim_action==='search'){
+        const begin=new Date(Date.parse(dbDateToIso(work.created_iso))-10*60_000).toISOString();
+        const end=new Date().toISOString();
+        const search=await gateway.search(credential,expected,begin,end);
+        if(search.kind!=='found'){await fail(work,search.kind==='ambiguous'?'PET_ORDER_AMBIGUOUS':'PET_ORDER_NOT_FOUND');return;}
+        snapshot=search.order;
+      }else if(work.claim_action==='cancel'){
+        if(!work.order_id||!work.cancel_idempotency_key){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return;}
+        snapshot=await gateway.cancel(credential,expected,work.order_id,work.cancel_idempotency_key);
+      }else{
+        if(!work.order_id){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return;}
+        snapshot=await gateway.get(credential,expected,work.order_id);
+      }
+      await apply(work,snapshot);
+    }catch(error){
+      const code=error instanceof OrdersGatewayError?error.code:'PET_ORDER_UNAVAILABLE';
+      const retry=error instanceof OrdersGatewayError?error.retryAfterMs??0:0;
+      await fail(work,code,retry);
+    }
+  }
+  async function runCycle(afterLocalId=0):Promise<ReconcileCycleResult>{
+    if(!Number.isSafeInteger(afterLocalId)||afterLocalId<0)throw new Error('PET_RECONCILE_CURSOR_INVALID');
+    const locals=await dueLocals(db,afterLocalId);
+    let processed=0,deferred=0,failures=0,nextLocalId=0;
+    for(const localId of locals){
+      nextLocalId=localId;
+      let candidates:Candidate[];
+      try{[candidates]=await db.query<Candidate[]>(`SELECT local_id,id FROM pet_booking_operations
+        WHERE local_id=? AND deposit_required=1 AND ((next_reconcile_at IS NOT NULL AND next_reconcile_at<=UTC_TIMESTAMP(3))
+          OR (next_reconcile_at IS NULL AND (checkout_state='prepared'
+            OR (create_admitted_at IS NOT NULL AND payment_state IN ('none','pending','processing','disputed')))))
+          AND (claim_id IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3))
+        ORDER BY next_reconcile_at,id LIMIT ${PAGE_OPERATIONS}`,[localId]);}
+      catch{failures++;continue;}
+      for(const candidate of candidates){
+        try{
+          const claimed=await claim(localId,candidate.id);
+          if(!claimed){deferred++;continue;}
+          if(!claimed.claim_id){
+            const result=await dispatcher.dispatchCreation(localId,claimed.id);
+            if(result.status==='disabled'||result.status==='not_admitted')await deferPrepared(localId,claimed.id);
+            processed++;continue;
+          }
+          await process(claimed as Work);processed++;
+        }catch{failures++;}
+      }
+    }
+    return {locals:locals.length,processed,deferred,failures,nextLocalId};
+  }
+  return { runCycle };
+}
+
+async function withLocalTransaction<T>(db:Database,localId:number,action:(connection:PoolConnection)=>Promise<T>):Promise<T>{
+  const connection=await db.getConnection();
+  try{
+    await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
+    const [locals]=await connection.query<RowDataPacket[]>("SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE",[localId]);
+    if(locals.length!==1){await connection.commit();return undefined as T;}
+    const result=await action(connection);await connection.commit();return result;
+  }catch(error){try{await connection.rollback();}catch{/* safe rollback */}throw error;}
+  finally{connection.release();}
+}
+async function databaseExpired(connection:PoolConnection,operationId:string,localId:number):Promise<boolean>{
+  const [rows]=await connection.query<RowDataPacket[]>('SELECT expires_at<=UTC_TIMESTAMP(3) AS expired FROM pet_booking_operations WHERE id=? AND local_id=?',[operationId,localId]);
+  return rows[0]?.expired===1;
+}
+async function readClock(connection:PoolConnection):Promise<string>{
+  const [rows]=await connection.query<RowDataPacket[]>("SELECT DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now");
+  if(typeof rows[0]?.now!=='string')throw new Error('PET_RECONCILE_CLOCK_UNAVAILABLE');return rows[0].now;
+}
+async function dueLocals(db:Database,after:number):Promise<number[]>{
+  const select=async(cursor:number)=> (await db.query<(RowDataPacket&{local_id:number})[]>(`SELECT DISTINCT o.local_id
+    FROM pet_booking_operations o JOIN locales l ON l.id=o.local_id
+    WHERE o.deposit_required=1 AND l.business_type='PET_GROOMING'
+      AND ((o.next_reconcile_at IS NOT NULL AND o.next_reconcile_at<=UTC_TIMESTAMP(3))
+        OR (o.next_reconcile_at IS NULL AND (o.checkout_state='prepared'
+          OR (o.create_admitted_at IS NOT NULL AND o.payment_state IN ('none','pending','processing','disputed')))))
+      AND (o.claim_id IS NULL OR o.claim_expires_at<=UTC_TIMESTAMP(3)) AND o.local_id>?
+    ORDER BY o.local_id LIMIT ${PAGE_LOCALS}`,[cursor]))[0].map(row=>Number(row.local_id));
+  const locals=await select(after);return !locals.length&&after>0?select(0):locals;
+}
+async function nextPollSeconds(connection:PoolConnection,id:string,localId:number):Promise<number>{
+  const [rows]=await connection.query<RowDataPacket[]>(`SELECT expires_at<=UTC_TIMESTAMP(3) AS expired,
+    TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(3),expires_at) AS remaining FROM pet_booking_operations WHERE id=? AND local_id=?`,[id,localId]);
+  return rows[0]?.expired===1||Number(rows[0]?.remaining)<=120?15:60;
+}
+async function scheduleSuccessfulClaim(connection:PoolConnection,row:Claimed,work:Work,seconds:number,immediate:boolean):Promise<void>{
+  await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+    next_reconcile_at=IF(?,UTC_TIMESTAMP(3),TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3))),updated_at=UTC_TIMESTAMP(3),version=version+1
+    WHERE id=? AND local_id=? AND claim_id=?`,[immediate,seconds,row.id,work.local_id,work.claim_id]);
+}
+function formatCents(value:bigint):string{return `${value/100n}.${String(value%100n).padStart(2,'0')}`;}

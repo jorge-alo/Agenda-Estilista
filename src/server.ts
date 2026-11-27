@@ -27,6 +27,17 @@ import { mpOAuthRouter } from "./features/mercadopago/oauth/oauth.routes";
 import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./features/pet/recordatorios/recordatorios.scheduler";
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
 import { startPetHoldExpirationScheduler } from "./features/pet/payments/holds.scheduler";
+import { pool } from "./config/db";
+import { resolveMpOAuthRuntimeConfig } from "./features/mercadopago/oauth/oauth.service";
+import { credentialCipherFromEnvironment } from "./features/mercadopago/oauth/credentialCipher";
+import { createMpOAuthProvider } from "./features/mercadopago/oauth/oauth.provider";
+import { createFinancialCredentialResolver } from "./features/pet/payments/credentials";
+import { createOrdersGateway } from "./features/pet/payments/orders.gateway";
+import { createPetOrderDispatcher } from "./features/pet/payments/orders.dispatch";
+import { createPetOrderReconciler } from "./features/pet/payments/orders.reconcile";
+import { isPetFinancialReconciliationEnabled, startPetFinancialReconciliationScheduler } from "./features/pet/payments/orders.reconcile.scheduler";
+import { createPetOrderWebhookQueue } from "./features/pet/payments/webhook.service";
+import { createPetOrderWebhookRouter, petOrderWebhookRuntimeFromEnvironment } from "./features/pet/payments/webhook.routes";
 
 if (!process.env.JWT_SECRET) {
   console.error("❌ FALTA JWT_SECRET en variables de entorno");
@@ -87,6 +98,8 @@ app.use("/api/pet/public", solicitudesPublicRouter);
 app.use("/api/pet/public", petSessionPublicRouter);
 app.use("/api/pet/public", publicBookingRouter);
 app.use("/api/mercadopago/oauth", mpOAuthRouter);
+app.use("/api/mercadopago/webhooks", createPetOrderWebhookRouter(
+  petOrderWebhookRuntimeFromEnvironment(process.env, createPetOrderWebhookQueue(pool))));
 
 // Keep Express' default 404 behavior; sanitize only errors passed through next(err).
 app.use(sanitizedErrorMiddleware);
@@ -98,6 +111,21 @@ app.listen(PORT, () => {
    if (isPetReminderSchedulerEnabled(process.env.PET_REMINDERS_ENABLED)) {
      startPetReminderScheduler();
    }
-   startPetRecurrenceScheduler();
-   startPetHoldExpirationScheduler();
+    startPetRecurrenceScheduler();
+    startPetHoldExpirationScheduler();
+    if (isPetFinancialReconciliationEnabled(process.env)) {
+      try {
+        const config = resolveMpOAuthRuntimeConfig(process.env);
+        const cipher = credentialCipherFromEnvironment(process.env);
+        const provider = createMpOAuthProvider();
+        const resolver = createFinancialCredentialResolver(pool, cipher, config, provider);
+        const gateway = createOrdersGateway(fetch);
+        // Periodic reconciliation never admits new checkout Orders. Stage 5 keeps creation readiness closed.
+        const dispatcher = createPetOrderDispatcher(pool, resolver, gateway, () => false);
+        const reconciler = createPetOrderReconciler({ db: pool, gateway, resolver, dispatcher });
+        startPetFinancialReconciliationScheduler(undefined, reconciler.runCycle);
+      } catch {
+        console.error("PET financial reconciliation unavailable", { class: "RECONCILIATION_CONFIGURATION_UNAVAILABLE" });
+      }
+    }
 });

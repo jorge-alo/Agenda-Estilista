@@ -79,7 +79,8 @@ function evidence(value: unknown): Record<string, string>[] {
   if (!Array.isArray(value) || value.length > 100) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
   return value.map(item => {
     const record = object(item), result: Record<string, string> = {};
-    for (const key of ['id','payment_id','reference_id','status','status_detail','amount','paid_amount','refunded_amount','currency']) {
+    for (const key of ['id','payment_id','transaction_id','case_id','reference_id','status','status_detail',
+      'amount','paid_amount','refunded_amount','currency']) {
       if (record[key] !== undefined) {
         const text = typeof record[key] === 'number' && Number.isSafeInteger(record[key]) ? String(record[key]) : record[key];
         result[key] = tag(text, 64);
@@ -205,7 +206,9 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = 5000) {
       validateReference(credential, expected);
       if (!ORDER_ID.test(id) || !UUID.test(persistedKey)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       // Check immutable receiver/reference BEFORE a destructive call, not only in its response.
-      parseOrder(await request(`/${encodeURIComponent(id)}`, credential), credential, expected, id);
+      const before = parseOrder(await request(`/${encodeURIComponent(id)}`, credential), credential, expected, id);
+      if (before.status !== 'created' || before.transactions.payments.some(payment =>
+        ['approved','processed','processing','accredited','in_process'].includes(payment.status ?? ''))) return before;
       return parseOrder(await request(`/${encodeURIComponent(id)}/cancel`, credential, 'POST', undefined, persistedKey), credential, expected, id);
     },
   };

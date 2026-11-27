@@ -105,4 +105,12 @@ test('Orders: cancellation validates original Order BEFORE POST and preserves it
   });
   await assert.rejects(foreign.cancel(f.credential,f.expected,f.row.id,key),code('PET_ORDER_IDENTITY_MISMATCH'));
   assert.equal(foreignPosts,0);
+  let processedPosts=0;
+  const processed=createOrdersGateway(async(_input,init)=>{
+    if(init?.method==='POST')processedPosts++;
+    return Response.json({...f.row,status:'processed',status_detail:'accredited',
+      transactions:{payments:[{id:'PAY1',status:'processed',status_detail:'accredited',amount:'12.34',paid_amount:'12.34'}]}});
+  });
+  const noOp=await processed.cancel(f.credential,f.expected,f.row.id,key);
+  assert.equal(noOp.status,'processed');assert.equal(processedPosts,0);
 });

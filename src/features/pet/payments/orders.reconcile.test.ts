@@ -1,0 +1,196 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
+import { OrdersGatewayError, type OrderExpectation, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import { createFinancialCredentialResolver } from './credentials';
+import { createPetOrderReconciler, assessOrder, calculateReconcileBackoffMs } from './orders.reconcile';
+import { createPetOrderWebhookQueue } from './webhook.service';
+import { createPetOrderWebhookHandler } from './webhook.routes';
+import { FinancialCredential } from './credentials';
+import { fixture, harness, operation, pool, q, state, type Fixture, type Operation, cipher } from './financial.test-support';
+import { createHmac } from 'node:crypto';
+
+harness();
+const SECRET='local-reconcile-signing-secret';
+function snapshot(f:Fixture,op:Operation,overrides:Partial<OrderSnapshot>={}):OrderSnapshot{
+  return {id:`ORD_${op.id}`,sellerId:f.grant.sellerId,applicationId:f.ctx.applicationId,externalReference:op.id,
+    amount:'1.00',currency:'ARS',status:'processed',statusDetail:'accredited',checkoutUrl:null,updatedAt:new Date().toISOString(),
+    transactions:{payments:[{id:'PAY-1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]},
+    ...overrides};
+}
+async function admitted(f:Fixture,op:Operation){
+  await q(`UPDATE pet_booking_operations SET order_id=?,create_admitted_at=created_at,checkout_state='ready',
+    next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=1 WHERE id=? AND local_id=?`,[`ORD_${op.id}`,op.id,f.localId]);
+}
+function reconciler(f:Fixture,op:Operation,remote:(credential:FinancialCredential)=>Promise<OrderSnapshot>,
+  db:Pick<Pool,'query'|'getConnection'>=pool,cancel:(credential:FinancialCredential)=>Promise<OrderSnapshot>=remote,
+  search:OrdersGateway['search']=async()=>({kind:'inconclusive_empty'}),
+  dispatch:()=>Promise<{status:string;code?:string}>=async()=>({status:'disabled'})){
+  const resolver=createFinancialCredentialResolver(pool,cipher,f.config,{exchangeAuthorizationCode:async()=>{throw new Error('AUTH_CODE_FORBIDDEN');},
+    refreshCredentials:async()=>{throw new Error('UNEXPECTED_REFRESH');}});
+  const injected:OrdersGateway={create:async()=>{throw new Error('CREATE_FORBIDDEN');},
+    get:async (credential:FinancialCredential)=>remote(credential),search,
+    cancel:async (credential:FinancialCredential,_expected:OrderExpectation,_id:string)=>cancel(credential)} as unknown as OrdersGateway;
+  return createPetOrderReconciler({db,gateway:injected,resolver,dispatcher:{dispatchCreation:dispatch}});
+}
+function webhookSignature(dataId:string,requestId:string,ts:string){
+  const manifest=`id:${dataId.toLowerCase()};request-id:${requestId};ts:${ts};`;
+  return `ts=${ts},v1=${createHmac('sha256',SECRET).update(manifest).digest('hex')}`;
+}
+
+test('assessment credits only unique fully captured ARS transactions and detects duplicate, partial, wrong refund and chargeback',()=>{
+  const f={id:'ORD_1',sellerId:'1',applicationId:'2',externalReference:randomUUID(),amount:'1.00',currency:'ARS' as const,
+    status:'processed',statusDetail:'accredited',checkoutUrl:null,updatedAt:null,
+    transactions:{payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]}} satisfies OrderSnapshot;
+  assert.equal(assessOrder(f,'1.00').paymentState,'paid');
+  assert.equal(assessOrder({...f,transactions:{...f.transactions,payments:[...f.transactions.payments,...f.transactions.payments]}},'1.00').paymentState,'paid');
+  assert.equal(assessOrder({...f,transactions:{...f.transactions,payments:[...f.transactions.payments,{...f.transactions.payments[0],paid_amount:'0.90'}]}},'1.00').review,'FINANCIAL_MISMATCH');
+  assert.equal(assessOrder({...f,transactions:{...f.transactions,payments:[{...f.transactions.payments[0],paid_amount:'0.90'}]}},'1.00').review,'FINANCIAL_MISMATCH');
+  const partial={...f,transactions:{...f.transactions,payments:[{...f.transactions.payments[0],refunded_amount:'0.25'}],
+    refunds:[{id:'r1',transaction_id:'p1',amount:'0.25',status:'approved'}]}};
+  assert.equal(assessOrder(partial,'1.00').review,'PARTIAL_REFUND');
+  assert.equal(assessOrder({...partial,transactions:{...partial.transactions,refunds:[{id:'r1',transaction_id:'other',amount:'0.25',status:'approved'}]}},'1.00').review,'FINANCIAL_MISMATCH');
+  assert.equal(assessOrder({...f,transactions:{...f.transactions,chargebacks:[{id:'cb1',transaction_id:'p1',status:'opened'}]}},'1.00').paymentState,'disputed');
+});
+
+test('periodic reconciler confirms full accredited payment only before deadline and stops normal polling',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  let requests=0;
+  const worker=reconciler(f,op,async credential=>{requests++;assert.equal(credential.operationId,op.id);return snapshot(f,op);});
+  const result=await worker.runCycle(0),row=await state(f,op);
+  assert.equal(result.processed,1);assert.equal(requests,1);assert.equal(row.estado,'activo');
+  assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');assert.equal(row.requires_review,0);
+  assert.equal(row.next_reconcile_at,null);assert.ok(row.paid_at);assert.ok(row.financial_evidence);
+});
+
+test('periodic recovery gets paid Order when an old webhook is rejected; local policy rejects but durable polling continues',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  const orderId=`ORD_${op.id}`,requestId='old-event-request',now=Date.now(),oldTs=String(Math.floor(now/1000)-301);
+  const queue=createPetOrderWebhookQueue(pool),handler=createPetOrderWebhookHandler({applicationId:f.ctx.applicationId,
+    environment:'test',secret:SECRET,queue,now:()=>now});
+  let status=0;const response={status(value:number){status=value;return this;},json(){return this;},send(){return this;}} as any;
+  const req={get:(name:string)=>name==='x-signature'?webhookSignature(orderId,requestId,oldTs):name==='x-request-id'?requestId:undefined,
+    query:{'data.id':orderId},body:{type:'order',data:{id:orderId}}} as any;
+  await handler(req,response);assert.equal(status,401);
+  assert.equal((await state(f,op)).next_reconcile_at!==null,true);
+  let calls=0;const worker=reconciler(f,op,async()=>{calls++;return snapshot(f,op);});
+  await worker.runCycle(0);
+  const row=await state(f,op);assert.equal(calls,1);assert.equal(row.estado,'activo');assert.equal(row.payment_state,'paid');
+});
+
+test('creation uncertainty searches persisted reference, associates one match, and never issues another create',async()=>{
+  const f=await fixture(),op=await operation(f);
+  await q(`UPDATE pet_booking_operations SET create_admitted_at=created_at,checkout_state='uncertain',order_id=NULL,
+    next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=1 WHERE id=? AND local_id=?`,[op.id,f.localId]);
+  let searches=0,creates=0;
+  const worker=reconciler(f,op,async()=>{throw new Error('GET_NOT_EXPECTED');},pool,async()=>{throw new Error('CANCEL_NOT_EXPECTED');},
+    async(_credential,expected)=>{searches++;assert.equal(expected.externalReference,op.id);return{kind:'found',order:snapshot(f,op)};},
+    async()=>{creates++;return{status:'ready'};});
+  await worker.runCycle(0);
+  const row=await state(f,op);assert.equal(searches,1);assert.equal(creates,0);assert.equal(row.order_id,`ORD_${op.id}`);
+  assert.equal(row.estado,'activo');assert.equal(row.payment_state,'paid');assert.equal(row.next_reconcile_at,null);
+
+  const second=await fixture(),other=await operation(second);
+  await q(`UPDATE pet_booking_operations SET create_admitted_at=created_at,checkout_state='uncertain',order_id=NULL,
+    next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=1 WHERE id=? AND local_id=?`,[other.id,second.localId]);
+  let emptyCreates=0;
+  const empty=reconciler(second,other,async()=>{throw new Error('GET_NOT_EXPECTED');},pool,async()=>{throw new Error('CANCEL_NOT_EXPECTED');},
+    async()=>({kind:'inconclusive_empty'}),async()=>{emptyCreates++;return{status:'ready'};});
+  await empty.runCycle(0);
+  const unresolved=await state(second,other);assert.equal(unresolved.order_id,null);assert.equal(unresolved.payment_state,'none');
+  assert.ok(unresolved.next_reconcile_at);assert.equal(unresolved.checkout_state,'uncertain');assert.equal(emptyCreates,0);
+});
+
+test('webhook generation arriving during remote GET fences old result and leaves immediate recovery due',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>{entered=resolve;}),wait=new Promise<void>(resolve=>{release=resolve;});
+  const worker=reconciler(f,op,async()=>{entered();await wait;return snapshot(f,op);});
+  const cycle=worker.runCycle(0);await started;
+  const orderId=`ORD_${op.id}`,requestId='event-during-get',ts=String(Math.floor(Date.now()/1000));
+  const response={status(value:number){assert.equal(value,200);return this;},json(){return this;},send(){return this;}} as any;
+  const handler=createPetOrderWebhookHandler({applicationId:f.ctx.applicationId,environment:'test',secret:SECRET,
+    queue:createPetOrderWebhookQueue(pool)});
+  await handler({get:(name:string)=>name==='x-signature'?webhookSignature(orderId,requestId,ts):name==='x-request-id'?requestId:undefined,
+    query:{'data.id':orderId},body:{type:'order',data:{id:orderId}}} as any,response);
+  release();await cycle;
+  const row=await state(f,op);assert.equal(row.estado,'pendiente_pago');assert.equal(row.payment_state,'none');
+  assert.equal(row.reconcile_generation,2);assert.equal(row.claim_id,null);assert.ok(row.next_reconcile_at);
+  const [due]=await q<RowDataPacket[]>('SELECT next_reconcile_at<=UTC_TIMESTAMP(3) AS due FROM pet_booking_operations WHERE id=? AND local_id=?',[op.id,f.localId]);
+  assert.equal(due.due,1);
+});
+
+test('two reconciler instances claim one GET; paid response after hold expiry remains canceled and opens PAYMENT_LATE review',async()=>{
+  const f=await fixture(),op=await operation(f,-1);await admitted(f,op);
+  let calls=0;let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>{entered=resolve;}),wait=new Promise<void>(resolve=>{release=resolve;});
+  const make=()=>reconciler(f,op,async()=>{calls++;entered();await wait;return snapshot(f,op);});
+  const a=make(),b=make(),first=a.runCycle(0);await started;const second=b.runCycle(0);release();await Promise.all([first,second]);
+  const row=await state(f,op);assert.equal(calls,1);assert.equal(row.estado,'cancelado');assert.equal(row.cancellation_reason,'expired');
+  assert.equal(row.payment_state,'paid');assert.equal(row.requires_review,1);assert.equal(row.review_reason,'PAYMENT_LATE');
+  assert.equal(row.next_reconcile_at,null);assert.equal(row.financial_evidence!==null,true);
+});
+
+test('partial refund does not confirm; dispute preserves an already-active turn and opens persistent review',async()=>{
+  const partial=await fixture(),partialOp=await operation(partial);await admitted(partial,partialOp);
+  const partialSnapshot=snapshot(partial,partialOp,{transactions:{payments:[{id:'PAY-1',status:'processed',status_detail:'accredited',
+    amount:'1.00',paid_amount:'1.00',refunded_amount:'0.25',currency:'ARS'}],
+    refunds:[{id:'REF-1',transaction_id:'PAY-1',amount:'0.25',status:'approved'}],chargebacks:[]}});
+  await reconciler(partial,partialOp,async()=>partialSnapshot).runCycle(0);
+  const partialState=await state(partial,partialOp);
+  assert.equal(partialState.estado,'pendiente_pago');assert.equal(partialState.payment_state,'paid');
+  assert.equal(partialState.accredited_amount,'1.00');assert.equal(partialState.refunded_amount,'0.25');
+  assert.equal(partialState.review_reason,'PARTIAL_REFUND');assert.ok(partialState.next_reconcile_at);
+
+  const disputed=await fixture(),disputedOp=await operation(disputed);
+  await q("UPDATE turnos SET estado='activo' WHERE id=? AND local_id=?",[disputedOp.turnoId,disputed.localId]);
+  await admitted(disputed,disputedOp);
+  const disputedSnapshot=snapshot(disputed,disputedOp,{transactions:{...snapshot(disputed,disputedOp).transactions,
+    chargebacks:[{id:'CB-1',transaction_id:'PAY-1',status:'opened'}]}});
+  await reconciler(disputed,disputedOp,async()=>disputedSnapshot).runCycle(0);
+  const disputedState=await state(disputed,disputedOp);
+  assert.equal(disputedState.estado,'activo');assert.equal(disputedState.payment_state,'disputed');
+  assert.equal(disputedState.review_reason,'DISPUTED');assert.ok(disputedState.next_reconcile_at);
+});
+
+test('expired created Order is canceled with its persistent key and not polled after definitive unpaid closure',async()=>{
+  const f=await fixture(),op=await operation(f,-1),cancelled=snapshot(f,op,{status:'cancelled',statusDetail:'cancelled',
+    transactions:{payments:[],refunds:[],chargebacks:[]}});await admitted(f,op);
+  let cancels=0;
+  const worker=reconciler(f,op,async()=>{throw new Error('GET_NOT_EXPECTED');},pool,async()=>{cancels++;return cancelled;});
+  await worker.runCycle(0);
+  const row=await state(f,op);assert.equal(cancels,1);assert.ok(row.cancel_idempotency_key);
+  assert.equal(row.estado,'cancelado');assert.equal(row.cancellation_reason,'expired');
+  assert.equal(row.payment_state,'closed_unpaid');assert.equal(row.accredited_amount,'0.00');
+  assert.equal(row.claim_id,null);assert.equal(row.next_reconcile_at,null);
+  await worker.runCycle(0);assert.equal(cancels,1);
+});
+
+test('stale provider status cannot overwrite newer persisted evidence and is retried with local backoff',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  await q("UPDATE pet_booking_operations SET provider_updated_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),payment_state='pending' WHERE id=? AND local_id=?",[op.id,f.localId]);
+  const worker=reconciler(f,op,async()=>snapshot(f,op,{updatedAt:new Date(Date.now()-60000).toISOString()}));
+  await worker.runCycle(0);
+  const row=await state(f,op),[due]=await q<RowDataPacket[]>(`SELECT next_reconcile_at BETWEEN
+    TIMESTAMPADD(SECOND,10,UTC_TIMESTAMP(3)) AND TIMESTAMPADD(SECOND,20,UTC_TIMESTAMP(3)) AS backoff
+    FROM pet_booking_operations WHERE id=? AND local_id=?`,[op.id,f.localId]);
+  assert.equal(row.estado,'pendiente_pago');assert.equal(row.payment_state,'pending');assert.equal(due.backoff,1);
+});
+
+test('incompatible Order identity opens immediate financial review; Retry-After is not shortened to the booking deadline',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  const mismatch=reconciler(f,op,async()=>{throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');});
+  await mismatch.runCycle(0);
+  let row=await state(f,op);assert.equal(row.review_reason,'FINANCIAL_MISMATCH');assert.equal(row.requires_review,1);
+  const retry=await fixture(),retryOp=await operation(retry);await admitted(retry,retryOp);
+  const throttled=reconciler(retry,retryOp,async()=>{throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE',180000);});
+  await throttled.runCycle(0);
+  row=await state(retry,retryOp);
+  const [delay]=await q<RowDataPacket[]>('SELECT next_reconcile_at>=TIMESTAMPADD(SECOND,175,UTC_TIMESTAMP(3)) AS preserved FROM pet_booking_operations WHERE id=? AND local_id=?',[retryOp.id,retry.localId]);
+  assert.equal(delay.preserved,1);assert.ok(row.next_reconcile_at);
+});
+
+test('reconcile error backoff uses 15/30/60/120/300 seconds and never shortens Retry-After',()=>{
+  assert.deepEqual([null,15,30,60,120,300].map(value=>calculateReconcileBackoffMs(value)),
+    [15000,30000,60000,120000,300000,300000]);
+  assert.equal(calculateReconcileBackoffMs(15,90000),90000);
+});
