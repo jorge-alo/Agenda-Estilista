@@ -1,0 +1,161 @@
+import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { pool } from '../../../config/db';
+import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt';
+
+export class PaymentOperationError extends Error {
+  constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
+}
+export interface PaymentActor{localId:number;userId:number}
+interface Cursor{v:1;localId:number;review:'required'|'all';required:0|1;at:string;id:string}
+export interface PaymentOperationDetail{
+  operationId:string;version:number;reservation:{id:number;fecha:string;hora:string;estado:string;cancellationReason:string|null};
+  clienteNombre:string;mascotaNombre:string|null;
+  deposit:{amount:string;currency:'ARS';paymentStatus:string;accreditedAmount:string;refundedAmount:string};
+  review:{required:boolean;code:string|null;openedAt:string|null;acknowledgedAt:string|null;resolvedAt:string|null};
+  reconciliation:{lastCheckedAt:string|null;nextAttemptAt:string|null;status:'scheduled'|'running'|'blocked'|'idle';code:string|null;overdue:boolean};
+  seller:{id:string;environment:string};orderId?:string|null;financialSummary?:Record<string,unknown>|null;
+}
+interface OperationRow extends RowDataPacket{
+  id:string;version:number;turno_id:number;fecha:string;hora:string;estado:string;cancellation_reason:string|null;
+  cliente_nombre:string;mascota_nombre:string|null;amount:string;payment_state:string;accredited_amount:string;refunded_amount:string;
+  requires_review:number;review_reason:string|null;opened:string|null;acknowledged:string|null;resolved:string|null;
+  verified:string|null;next:string|null;claim:string|null;last_attempt:string|null;last_error_code:string|null;
+  seller_id:string;environment:string;order_id:string|null;financial_evidence:unknown;sort_at:string;
+}
+const SELECT=`SELECT o.*,DATE_FORMAT(t.fecha,'%Y-%m-%d') AS fecha,TIME_FORMAT(t.hora,'%H:%i') AS hora,t.estado,
+  t.cliente_nombre,m.nombre AS mascota_nombre,
+  DATE_FORMAT(COALESCE(o.review_opened_at,o.created_at),'%Y-%m-%d %H:%i:%s.%f') AS sort_at,
+  DATE_FORMAT(o.review_opened_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS opened,
+  DATE_FORMAT(o.review_acknowledged_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS acknowledged,
+  DATE_FORMAT(o.review_resolved_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS resolved,
+  DATE_FORMAT(o.verified_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS verified,
+  DATE_FORMAT(o.next_reconcile_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS next,
+  DATE_FORMAT(o.claim_expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS claim,
+  DATE_FORMAT(o.last_attempt_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS last_attempt
+  FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+  LEFT JOIN mascotas m ON m.id=t.mascota_id AND m.local_id=o.local_id
+  WHERE o.local_id=? AND o.deposit_required=1`;
+const invalid=()=>new PaymentOperationError(400,'PET_PAYMENT_OPERATION_INVALID');
+const notFound=()=>new PaymentOperationError(404,'PET_PAYMENT_OPERATION_NOT_FOUND');
+function validId(value:unknown):value is number{return typeof value==='number'&&Number.isSafeInteger(value)&&value>0&&value<=2147483647;}
+function id(value:unknown):string{if(typeof value!=='string'||!OPERATION_UUID.test(value))throw notFound();return value;}
+function iso(value:string|null){return value===null?null:utcMillis(value);}
+function validCursorTime(value:unknown):value is string{
+  if(typeof value!=='string'||!/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(value)||value.slice(0,4)<'1000')return false;
+  const iso=value.replace(' ','T'),time=Date.parse(`${iso}Z`);
+  return Number.isFinite(time)&&new Date(time).toISOString().slice(0,23)===iso.slice(0,23);
+}
+function summary(value:unknown):Record<string,unknown>|null{
+  if(typeof value==='string'){try{value=JSON.parse(value) as unknown;}catch{return null;}}
+  if(!value||typeof value!=='object'||Array.isArray(value))return null;
+  const data=value as Record<string,unknown>,result:Record<string,unknown>={};
+  for(const name of ['payments','refunds','chargebacks']){
+    const rows=data[name];if(!Array.isArray(rows))continue;
+    result[name]=rows.slice(0,100).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)).map(row=>{
+      const clean:Record<string,string>={};
+      for(const key of ['id','transaction_id','status','status_detail','amount','paid_amount','refunded_amount','currency']){
+        const entry:unknown=(row as Record<string,unknown>)[key];
+        if(typeof entry==='string'&&/^[A-Za-z0-9_.:-]{1,64}$/.test(entry))clean[key]=entry;
+      }return clean;
+    });
+  }return result;
+}
+function dto(row:OperationRow,clock:string,detail=false):PaymentOperationDetail{
+  const next=iso(row.next),claim=iso(row.claim),code=['PET_MP_CREDENTIAL_UNAVAILABLE','PET_ORDER_UNAVAILABLE','PET_ORDER_TIMEOUT',
+    'PET_ORDER_NOT_FOUND','PET_ORDER_CONFLICT','PET_ORDER_IDENTITY_MISMATCH','PET_ORDER_INVALID_RESPONSE','PET_ORDER_AMBIGUOUS',
+    'PET_ORDER_INVALID_PAYLOAD','PET_PAYMENT_FINANCIAL_MISMATCH','PET_INTEGRATION_UNAVAILABLE'].includes(row.last_error_code??'')?row.last_error_code:null;
+  const blocked=code==='PET_MP_CREDENTIAL_UNAVAILABLE';
+  const status=claim&&claim>clock?'running':blocked?'blocked':next?'scheduled':'idle';
+  return {operationId:row.id,version:row.version,reservation:{id:row.turno_id,fecha:row.fecha,hora:row.hora,estado:row.estado,cancellationReason:row.cancellation_reason},
+    clienteNombre:row.cliente_nombre,mascotaNombre:row.mascota_nombre,
+    deposit:{amount:row.amount,currency:'ARS',paymentStatus:row.payment_state,accreditedAmount:row.accredited_amount,refundedAmount:row.refunded_amount},
+    review:{required:row.requires_review===1,code:REVIEW_CODES.find(value=>value===row.review_reason)??(row.requires_review?'UNKNOWN_PROVIDER_STATE':null),
+      openedAt:iso(row.opened),acknowledgedAt:iso(row.acknowledged),resolvedAt:iso(row.resolved)},
+    reconciliation:{lastCheckedAt:iso(row.verified),nextAttemptAt:next,status,code,
+      overdue:status==='scheduled'&&next!==null&&Date.parse(clock)-Date.parse(next)>30000},
+    seller:{id:row.seller_id,environment:row.environment},...(detail?{orderId:row.order_id,financialSummary:summary(row.financial_evidence)}:{})};
+}
+async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:PoolConnection)=>Promise<T>):Promise<T>{
+  if(!validId(actor.localId)||!validId(actor.userId))throw new PaymentOperationError(401,'UNAUTHORIZED');
+  const connection=await pool.getConnection();
+  try{
+    await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
+    const [local]=await connection.query<RowDataPacket[]>(`SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
+    const [user]=await connection.query<RowDataPacket[]>("SELECT id FROM usuarios WHERE id=? AND local_id=? AND rol='admin' AND activo=1 FOR SHARE",[actor.userId,actor.localId]);
+    if(local.length!==1||user.length!==1)throw new PaymentOperationError(403,'FORBIDDEN');
+    const value=await fn(connection);await connection.commit();return value;
+  }catch(error){try{await connection.rollback();}catch{/* HTTP errors sanitized */}throw error;}
+  finally{connection.release();}
+}
+async function locked(connection:PoolConnection,localId:number,operationId:string){
+  const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=? AND deposit_required=1',[operationId,localId]);
+  if(refs.length!==1)throw notFound();
+  await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
+  const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=? FOR UPDATE`,[localId,operationId]);
+  if(rows.length!==1)throw notFound();return rows[0];
+}
+export async function getPaymentOperation(actor:PaymentActor,value:unknown){
+  const operationId=id(value);return authorized(actor,false,async connection=>{
+    const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=?`,[actor.localId,operationId]);
+    if(rows.length!==1)throw notFound();return dto(rows[0],await receiptClock(connection),true);
+  });
+}
+export async function listPaymentOperations(actor:PaymentActor,query:Record<string,unknown>){
+  if(Object.keys(query).some(key=>!['review','limit','cursor'].includes(key)))throw invalid();
+  const review=query.review??'required',limit=query.limit===undefined?25:typeof query.limit==='string'&&/^[1-9]\d{0,2}$/.test(query.limit)?Number(query.limit):NaN;
+  if(typeof review!=='string'||!['required','all'].includes(review)||!Number.isInteger(limit)||limit<1||limit>100)throw invalid();
+  let cursor:Cursor|null=null;
+  if(query.cursor!==undefined){
+    try{
+      if(typeof query.cursor!=='string'||query.cursor.length>1024||!/^[A-Za-z0-9_-]+$/.test(query.cursor))throw invalid();
+      const decoded:unknown=JSON.parse(Buffer.from(query.cursor,'base64url').toString('utf8'));
+      if(!decoded||typeof decoded!=='object'||Array.isArray(decoded))throw invalid();
+      const row=decoded as Record<string,unknown>;
+      if(row.v!==1||row.localId!==actor.localId||row.review!==review||![0,1].includes(Number(row.required))
+        ||typeof row.required!=='number'||!validCursorTime(row.at)
+        ||typeof row.id!=='string'||!OPERATION_UUID.test(row.id))throw invalid();
+      cursor=row as unknown as Cursor;
+    }catch{throw invalid();}
+  }
+  return authorized(actor,false,async connection=>{
+    const values:unknown[]=[actor.localId];let filter=review==='required'?' AND o.requires_review=1':'';
+    if(cursor){filter+=` AND (o.requires_review<? OR (o.requires_review=? AND
+      (COALESCE(o.review_opened_at,o.created_at)>? OR (COALESCE(o.review_opened_at,o.created_at)=? AND o.id>?))))`;
+      values.push(cursor.required,cursor.required,cursor.at,cursor.at,cursor.id);}
+    values.push(limit+1);
+    const [rows]=await connection.query<OperationRow[]>(`${SELECT}${filter}
+      ORDER BY o.requires_review DESC,COALESCE(o.review_opened_at,o.created_at),o.id LIMIT ?`,values);
+    const [count]=await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM pet_booking_operations WHERE local_id=? AND deposit_required=1 AND requires_review=1',[actor.localId]);
+    const more=rows.length>limit,items=rows.slice(0,limit),last=items[items.length-1],clock=await receiptClock(connection);
+    return {items:items.map(row=>dto(row,clock)),reviewCount:Number(count[0].total),nextCursor:more&&last?
+      Buffer.from(JSON.stringify({v:1,localId:actor.localId,review,required:last.requires_review,at:last.sort_at,id:last.id})).toString('base64url'):null};
+  });
+}
+export async function acknowledgePaymentOperation(actor:PaymentActor,value:unknown,body:unknown){
+  const operationId=id(value);
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!('expectedVersion'in body)
+    ||typeof body.expectedVersion!=='number'||!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<1)throw invalid();
+  return authorized(actor,true,async connection=>{
+    const row=await locked(connection,actor.localId,operationId),clock=await receiptClock(connection);
+    if(row.version!==body.expectedVersion)throw new PaymentOperationError(409,'PET_OPERATION_VERSION_CONFLICT',dto(row,clock,true));
+    if(row.requires_review===1&&row.acknowledged===null){
+      await connection.query(`UPDATE pet_booking_operations SET review_acknowledged_at=UTC_TIMESTAMP(3),review_actor_user_id=?,
+        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND version=?`,[actor.userId,operationId,actor.localId,body.expectedVersion]);
+    }
+    return dto(await locked(connection,actor.localId,operationId),await receiptClock(connection),true);
+  });
+}
+export async function requestPaymentReconciliation(actor:PaymentActor,value:unknown,body:unknown){
+  const operationId=id(value);
+  if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==0)throw invalid();
+  return authorized(actor,true,async connection=>{
+    const row=await locked(connection,actor.localId,operationId),clock=await receiptClock(connection);
+    const next=iso(row.next),attempt=iso(row.last_attempt),claim=iso(row.claim),live=claim!==null&&claim>clock;
+    const backoff=Boolean(row.last_error_code&&next&&next>clock),pending=next!==null&&next<=clock;
+    if(!live&&!backoff&&!pending)await connection.query(`UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3),
+      reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[operationId,actor.localId]);
+    return {detail:dto(await locked(connection,actor.localId,operationId),await receiptClock(connection),true),
+      retryAfter:live&&claim?Math.max(2,Math.ceil((Date.parse(claim)-Date.parse(clock))/1000))
+        :backoff&&next?Math.max(2,Math.ceil((Date.parse(next)-Date.parse(clock))/1000)):2};
+  });
+}

@@ -18,6 +18,7 @@ interface Claimed extends RowDataPacket {
   provider_status_detail: string | null; provider_updated_at: string | null; create_admitted_at: string | null;
   cancel_idempotency_key: string | null; cancellation_reason: string | null; requires_review: number;
   review_reason: string | null; next_reconcile_at: string | null; reconcile_generation: number;
+  review_acknowledged_at:string|null;
   claim_id: string | null; claim_action: string | null; turn_state: string; last_attempt_at: string | null;
   previous_delay_seconds: number | null;
 }
@@ -40,6 +41,17 @@ function uniqueEvidence(items: Record<string,string>[]): Record<string,string>[]
     byId.set(id,encoded); unique.push(item);
   }
   return unique;
+}
+function canonicalJson(value:unknown):string{
+  if(Array.isArray(value))return`[${value.map(canonicalJson).join(',')}]`;
+  if(value&&typeof value==='object')return`{${Object.keys(value as Record<string,unknown>).sort()
+    .map(key=>`${JSON.stringify(key)}:${canonicalJson((value as Record<string,unknown>)[key])}`).join(',')}}`;
+  return JSON.stringify(value);
+}
+function evidenceChanged(previous:unknown,currentJson:string):boolean{
+  if(previous===null)return true;
+  try{const old=typeof previous==='string'?JSON.parse(previous):previous;return canonicalJson(old)!==canonicalJson(JSON.parse(currentJson));}
+  catch{return true;}
 }
 interface Assessment {
   paymentState: PaymentState | null; accredited: bigint | null; refunded: bigint | null;
@@ -305,9 +317,15 @@ export function createPetOrderReconciler(input: {
         ? row.review_reason : review??lateReason??null;
       const clearTechnicalReview=Boolean(row.requires_review&&['REMOTE_UNCERTAIN','CREDENTIAL_UNAVAILABLE','UNKNOWN_PROVIDER_STATE'].includes(row.review_reason??'')
         &&!reviewPriority);
-      const finalReviewReason=reviewPriority??(clearTechnicalReview?null:row.review_reason);
+      const resolvedRefund=Boolean(row.requires_review&&['PAYMENT_LATE','PAYMENT_WITHOUT_ACTIVE_RESERVATION','PARTIAL_REFUND'].includes(row.review_reason??'')
+        &&assessment.paymentState==='refunded'&&assessment.review===null&&assessment.accredited!==null
+        &&assessment.accredited>0n&&assessment.accredited===assessment.refunded
+        &&assessment.accredited===accredited&&assessment.refunded===refunded&&refunded===accredited
+        &&assessment.accredited===expectedCents&&!reviewPriority);
+      const finalReviewReason=reviewPriority??(clearTechnicalReview||resolvedRefund?null:row.review_reason);
       const finalReviewRequired=finalReviewReason===null?0:1;
-      const newReview=finalReviewReason!==null&&finalReviewReason!==row.review_reason;
+      const newReview=finalReviewReason!==null&&(finalReviewReason!==row.review_reason
+        ||Boolean(row.requires_review&&row.review_acknowledged_at&&reviewPriority&&evidenceChanged(row.financial_evidence,safeEvidence)));
       const due=assessment.open||['FINANCIAL_MISMATCH','UNKNOWN_PROVIDER_STATE','DISPUTED','PARTIAL_REFUND'].includes(review??'');
       const pollSeconds=due?await nextPollSeconds(connection,row.id,work.local_id):null;
       const checkout=paymentState==='paid'||paymentState==='refunded'||paymentState==='closed_unpaid'||paymentState==='disputed'
@@ -326,7 +344,7 @@ export function createPetOrderReconciler(input: {
         review_opened_at=IF(?,IF(?,UTC_TIMESTAMP(3),COALESCE(review_opened_at,UTC_TIMESTAMP(3))),IF(?,NULL,review_opened_at)),
         review_acknowledged_at=IF(?,NULL,IF(?,NULL,review_acknowledged_at)),
         review_actor_user_id=IF(?,NULL,IF(?,NULL,review_actor_user_id)),
-        review_resolved_at=IF(?,NULL,IF(?,NULL,review_resolved_at)),last_error_code=?,
+        review_resolved_at=IF(?,NULL,IF(?,UTC_TIMESTAMP(3),IF(?,NULL,review_resolved_at))),last_error_code=?,
         claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
         next_reconcile_at=IF(?,TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)),NULL),
         updated_at=UTC_TIMESTAMP(3),version=version+1
@@ -334,7 +352,7 @@ export function createPetOrderReconciler(input: {
         [snapshot.id,snapshot.status,snapshot.statusDetail,providerTimeDb,paymentState,formatCents(accredited),formatCents(refunded),safeEvidence,
           accredited>0n?1:0,checkout,snapshot.checkoutUrl,snapshot.checkoutUrl,checkout,paymentState,
           expiredPending?1:0,finalReviewRequired,finalReviewReason,finalReviewRequired,newReview?1:0,clearTechnicalReview?1:0,
-          newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,
+          newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,resolvedRefund?1:0,clearTechnicalReview?1:0,
           financialMismatch?'PET_PAYMENT_FINANCIAL_MISMATCH':null,due,pollSeconds??0,
           row.id,work.local_id,work.claim_id,work.reconcile_generation]);
       if(updated.affectedRows!==1)return 'lost';

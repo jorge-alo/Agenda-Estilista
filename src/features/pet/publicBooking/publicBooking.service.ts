@@ -80,7 +80,8 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
       listarServiciosPublicos(localId, mascotaId),
       listarExtrasPublicos(localId, mascotaId),
     ]);
-    return { servicios, extras };
+    return { servicios, extras,bookingContract:{version:1,idempotencyRequired:false},
+      deposit:{required:false,amount:null,currency:'ARS',available:true} };
   } catch (error: unknown) {
     mapearErrorPublicBooking(error);
   }

@@ -68,6 +68,7 @@ app.use(cors({
     }
   },
   credentials: true, // si en algún momento usás cookies, esto es necesario
+  exposedHeaders: ['Retry-After'],
 }));
 
 app.use(express.json({ limit: "1mb" }));

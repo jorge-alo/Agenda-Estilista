@@ -194,3 +194,28 @@ test('reconcile error backoff uses 15/30/60/120/300 seconds and never shortens R
     [15000,30000,60000,120000,300000,300000]);
   assert.equal(calculateReconcileBackoffMs(15,90000),90000);
 });
+
+test('owner workflow: only a verified complete refund resolves late-payment review, never an acknowledgement or a partial refund',async()=>{
+  const f=await fixture(),op=await operation(f,-1);await admitted(f,op);
+  await q("UPDATE turnos SET estado='cancelado' WHERE id=? AND local_id=?",[op.turnoId,f.localId]);
+  await q(`UPDATE pet_booking_operations SET payment_state='paid',accredited_amount='1.00',requires_review=1,
+    review_reason='PAYMENT_LATE',review_opened_at=UTC_TIMESTAMP(3),review_acknowledged_at=UTC_TIMESTAMP(3),
+    review_actor_user_id=?,cancellation_reason='expired' WHERE id=? AND local_id=?`,[f.ctx.userId,op.id,f.localId]);
+  const payments=[{id:'PAY-1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',refunded_amount:'0.25',currency:'ARS'}];
+  const partial=snapshot(f,op,{transactions:{payments,refunds:[{id:'REF-1',transaction_id:'PAY-1',status:'approved',amount:'0.25'}],chargebacks:[]}});
+  await reconciler(f,op,async()=>partial).runCycle(0);
+  let row=await state(f,op);assert.equal(row.requires_review,1);assert.equal(row.refunded_amount,'0.25');assert.equal(row.estado,'cancelado');
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  const insufficient=snapshot(f,op,{transactions:{payments:[{...payments[0],paid_amount:'0.50',refunded_amount:'0.50'}],
+    refunds:[{id:'REF-1',transaction_id:'PAY-1',status:'approved',amount:'0.50'}],chargebacks:[]}});
+  await reconciler(f,op,async()=>insufficient).runCycle(0);
+  row=await state(f,op);assert.equal(row.requires_review,1);assert.equal(row.review_acknowledged_at,null);
+  assert.equal(row.accredited_amount,'1.00');assert.equal(row.refunded_amount,'0.50');
+  assert.equal(row.review_resolved_at,null);
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  const full=snapshot(f,op,{transactions:{payments:[{...payments[0],refunded_amount:'1.00'}],
+    refunds:[{id:'REF-1',transaction_id:'PAY-1',status:'approved',amount:'0.25'},{id:'REF-2',transaction_id:'PAY-1',status:'approved',amount:'0.75'}],chargebacks:[]}});
+  await reconciler(f,op,async()=>full).runCycle(0);
+  row=await state(f,op);assert.equal(row.payment_state,'refunded');assert.equal(row.refunded_amount,'1.00');assert.equal(row.requires_review,0);
+  assert.ok(row.review_resolved_at);assert.equal(row.review_reason,null);assert.equal(row.estado,'cancelado');assert.equal(row.cancellation_reason,'expired');
+});

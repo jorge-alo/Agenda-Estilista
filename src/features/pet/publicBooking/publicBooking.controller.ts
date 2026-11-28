@@ -2,6 +2,19 @@ import type { NextFunction, Request, Response } from "express";
 import { crearReservaPublica, crearReservaPublicaIdempotente, obtenerDisponibilidadPublica, obtenerOpcionesReserva } from "./publicBooking.service";
 import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreacionPublica, validarMascotaId } from "./publicBooking.types";
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
+import { getOwnBookingReceipt } from '../payments/receipt.service';
+import { PetSessionRequestError } from '../session/session.types';
+
+export async function recibo(req:Request,res:Response,next:NextFunction):Promise<void>{
+  res.set('Cache-Control','no-store');
+  try{
+    if(!req.petSession||typeof req.params.slug!=='string'){res.status(401).json({error:'PET_SESSION_INVALID'});return;}
+    res.json(await getOwnBookingReceipt(req.petSession,req.params.slug,req.params.operationId));
+  }catch(error){
+    if(error instanceof BookingOperationError||error instanceof PetSessionRequestError){res.status(error.status).json({error:error.code});return;}
+    next(error);
+  }
+}
 
 export async function obtener(req: Request, res: Response, next: NextFunction): Promise<void> {
   res.set("Cache-Control", "no-store");

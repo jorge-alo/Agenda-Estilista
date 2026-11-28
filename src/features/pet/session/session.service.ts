@@ -206,7 +206,7 @@ export async function consumePetAccess(slug: string, body: unknown): Promise<Con
 interface SessionContextRow extends RowDataPacket, PetSessionContext {}
 
 export interface PetSessionMe {
-  cliente: { nombre: string };
+  cliente: { id:number; nombre: string };
   mascotas: Array<{ id: number; nombre: string }>;
   proximosTurnos: Array<{
     id: number;
@@ -279,7 +279,7 @@ export async function getPetSessionMe(context: PetSessionContext): Promise<PetSe
     [context.localId, context.clienteId],
   );
   return {
-    cliente: { nombre: rows[0].clienteNombre }, mascotas,
+    cliente: { id:context.clienteId,nombre: rows[0].clienteNombre }, mascotas,
     proximosTurnos: turnos.map(turno => ({
       id: turno.id, mascota: { id: turno.mascotaId, nombre: turno.mascotaNombre },
       fecha: turno.fecha, hora: turno.hora, servicio: turno.servicio, estado: turno.estado,

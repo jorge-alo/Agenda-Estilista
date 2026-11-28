@@ -177,6 +177,7 @@ test("PET-12C autoriza mascota propia y devuelve servicios/extras activos con or
   assert.equal(result.status, 200);
   assert.equal(result.noStore, true);
   assert.deepEqual(json(result), {
+    bookingContract:{version:1,idempotencyRequired:false},deposit:{required:false,amount:null,currency:'ARS',available:true},
     servicios: [
       { id: servicioA, nombre: "Alfa corte", descripcion: null, duracionMinutos: 90 },
       { id: servicioB, nombre: "Zeta baño", descripcion: null, duracionMinutos: 50 },
@@ -197,7 +198,7 @@ test("PET-12C lista vacía es válida y no convierte a la mascota en no autoriza
   const session = await createSession(local.id, client);
   const result = await opciones(local, session.secret, pet);
   assert.equal(result.status, 200);
-  assert.deepEqual(json(result), { servicios: [], extras: [] });
+  assert.deepEqual(json(result), { servicios: [], extras: [],bookingContract:{version:1,idempotencyRequired:false},deposit:{required:false,amount:null,currency:'ARS',available:true} });
 });
 
 test("descripción pública pertenece al servicio del tenant y no expone servicios ajenos o no configurados", async () => {
@@ -254,6 +255,7 @@ test("PET-12C excluye servicios/extras no configurados y de catálogo inactivo",
   assert.deepEqual(json(result), {
     servicios: [{ id: activo, nombre: "Activo", descripcion: null, duracionMinutos: 30 }],
     extras: [{ id: extraActivo, nombre: "Extra activo", duracionExtraMinutos: 10 }],
+    bookingContract:{version:1,idempotencyRequired:false},deposit:{required:false,amount:null,currency:'ARS',available:true},
   });
 });
 
@@ -286,7 +288,7 @@ test("PET-12C mascota compartida M:N es accesible para cada responsable", async 
   for (const secret of [firstSession.secret, secondSession.secret]) {
     const result = await opciones(local, secret, pet);
     assert.equal(result.status, 200);
-    assert.deepEqual(json(result), { servicios: [], extras: [] });
+    assert.deepEqual(json(result), { servicios: [], extras: [],bookingContract:{version:1,idempotencyRequired:false},deposit:{required:false,amount:null,currency:'ARS',available:true} });
   }
 });
 
