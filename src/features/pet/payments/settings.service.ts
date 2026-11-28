@@ -1,20 +1,26 @@
-import type { RowDataPacket } from "mysql2/promise";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { PetDepositSettingsError, type PetDepositSettings, type PetDepositSettingsWrite } from "./settings.types";
+import { oauthMetadataScope,readLocalOAuthMetadata } from '../../mercadopago/oauth/oauth.metadata';
 
 interface LocalRow extends RowDataPacket {
   business_type: string;
   pet_deposit_enabled: number;
   pet_deposit_amount: string | null;
-  mp_access_token: string | null;
 }
 
-function estado(row: LocalRow): PetDepositSettings {
+async function estado(connection:PoolConnection,localId:number,row:LocalRow):Promise<PetDepositSettings> {
+  // Missing central scope is an operational/configuration blocker, not a request to fall back
+  // to another application/environment or a manually stored token. Never claim money readiness here.
+  const scope=oauthMetadataScope(process.env);
+  const link=scope?await readLocalOAuthMetadata(connection,localId,scope):null;
   return {
     pet_deposit_enabled: row.pet_deposit_enabled === 1,
     pet_deposit_amount: row.pet_deposit_amount,
     currency: "ARS",
-    mpConfigured: typeof row.mp_access_token === "string" && row.mp_access_token.trim().length > 0,
+    mpConfigured:link?.linked??false,
+    depositReadiness:!scope?'integration_unavailable':!link?.linked?'not_linked'
+      :!link.metadataAvailable?'credential_unavailable':'integration_unavailable',
   };
 }
 
@@ -26,30 +32,36 @@ function localPet(rows: LocalRow[]): LocalRow {
   return rows[0];
 }
 
-const selectLocal = `SELECT business_type, pet_deposit_enabled, pet_deposit_amount, mp_access_token
+const selectLocal = `SELECT business_type, pet_deposit_enabled, pet_deposit_amount
                      FROM locales WHERE id = ?`;
 
 export async function obtener(localId: number): Promise<PetDepositSettings> {
-  const [rows] = await pool.query<LocalRow[]>(selectLocal, [localId]);
-  return estado(localPet(rows));
+  const connection=await pool.getConnection();
+  try{
+    await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
+    const [rows]=await connection.query<LocalRow[]>(`${selectLocal} FOR SHARE`,[localId]);
+    const result=await estado(connection,localId,localPet(rows));await connection.commit();return result;
+  }catch(error){try{await connection.rollback();}catch{/* HTTP controller sanitizes errors */}throw error;}
+  finally{connection.release();}
 }
 
 export async function guardar(localId: number, payload: PetDepositSettingsWrite): Promise<PetDepositSettings> {
   const connection = await pool.getConnection();
   try {
+    await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
     await connection.beginTransaction();
-    // Serializa esta verificación con las escrituras del token en la misma fila de locales.
+    // Same local lock as OAuth binding admission/unlink; this write changes policy only.
     const [rows] = await connection.query<LocalRow[]>(`${selectLocal} FOR UPDATE`, [localId]);
     const local = localPet(rows);
-    if (payload.pet_deposit_enabled && !estado(local).mpConfigured) {
+    const current=await estado(connection,localId,local);
+    if (payload.pet_deposit_enabled && !current.mpConfigured) {
       throw new PetDepositSettingsError(409, "PET_DEPOSIT_MP_REQUIRED");
     }
     await connection.query(
       "UPDATE locales SET pet_deposit_enabled = ?, pet_deposit_amount = ? WHERE id = ?",
       [payload.pet_deposit_enabled ? 1 : 0, payload.pet_deposit_amount, localId],
     );
-    const [updated] = await connection.query<LocalRow[]>(selectLocal, [localId]);
-    const result = estado(localPet(updated));
+    const result:PetDepositSettings={...current,...payload};
     await connection.commit();
     return result;
   } catch (error: unknown) {

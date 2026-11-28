@@ -38,7 +38,7 @@ interface GateRow extends RowDataPacket {
 }
 
 // Unknown authorization outcomes are advisory. Only a known subject fences its shared account.
-const impactForAccount = `o.application_id=a.application_id AND o.environment=a.environment
+export const impactForAccount = `o.application_id=a.application_id AND o.environment=a.environment
   AND o.impact_scope='seller' AND o.affected_seller_id=a.seller_id`;
 const bindingSelect = `SELECT b.id, b.account_id, b.application_id, b.environment, a.seller_id,
   a.credential_revision, DATE_FORMAT(b.connected_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS connected_at,

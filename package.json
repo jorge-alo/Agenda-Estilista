@@ -11,7 +11,7 @@
     "pretest": "npm run test:m6d",
     "posttest": "npm run test:pet-deposit-schema && npm run test:pet-deposit-settings && npm run test:pet-booking-operations && npm run test:pet-holds && npm run test:pet-orders && npm run test:pet-reconciliation && npm run test:pet-receipts",
     "test:pet-deposit-schema": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/turnos/pet-deposit.schema.test.ts",
-    "test:pet-deposit-settings": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/payments/settings.test.ts",
+    "test:pet-deposit-settings": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/payments/settings.test.ts src/features/pet/payments/settings.oauth.test.ts",
     "test:pet-booking-operations": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/publicBooking/publicBooking.operations.test.ts",
     "test:pet-holds": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/payments/holds.test.ts",
     "test:pet-orders": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 --test-timeout=15000 src/features/pet/payments/credentials.test.ts src/features/pet/payments/orders.gateway.test.ts src/features/pet/payments/orders.dispatch.test.ts",

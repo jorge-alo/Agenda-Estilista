@@ -6,6 +6,7 @@ export interface PetDepositSettingsWrite {
 export interface PetDepositSettings extends PetDepositSettingsWrite {
   currency: "ARS";
   mpConfigured: boolean;
+  depositReadiness:'ready'|'not_linked'|'credential_unavailable'|'integration_unavailable';
 }
 
 export class PetDepositSettingsError extends Error {
