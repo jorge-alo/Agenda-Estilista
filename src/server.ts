@@ -38,6 +38,7 @@ import { createPetOrderReconciler } from "./features/pet/payments/orders.reconci
 import { isPetFinancialReconciliationEnabled, startPetFinancialReconciliationScheduler } from "./features/pet/payments/orders.reconcile.scheduler";
 import { createPetOrderWebhookQueue } from "./features/pet/payments/webhook.service";
 import { createPetOrderWebhookRouter, petOrderWebhookRuntimeFromEnvironment } from "./features/pet/payments/webhook.routes";
+import { inspectLocalOAuthConfiguration,shouldReportLocalOAuth } from './features/mercadopago/oauth/oauth.config';
 
 if (!process.env.JWT_SECRET) {
   console.error("❌ FALTA JWT_SECRET en variables de entorno");
@@ -50,6 +51,9 @@ if (!process.env.CORS_ORIGINS) {
 }
 
 const app = express();
+if(shouldReportLocalOAuth(process.env)){
+  console.info('MP OAuth local configuration',{source:'backend_process_environment',...inspectLocalOAuthConfiguration(process.env)});
+}
 app.set('trust proxy', 1);
 app.use(helmet());
 

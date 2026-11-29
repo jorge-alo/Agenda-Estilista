@@ -220,7 +220,11 @@ test('OAuth: ciphertext substitution across sellers is rejected without leaking 
 
 test('OAuth: invalid grant/scope/identity inputs fail before persistence', async () => {
   await fixture(async ({ a }) => {
-    for (const input of [{ ...grant(), scopes: ['read', 'write'] }, { ...grant(), sellerId: '01' },
+    for (const input of [{ ...grant(), scopes: ['read', 'write'] },
+      {...grant(),scopes:['write','offline_access','READ']}, {...grant(),scopes:['read','offline_access','write/extra']},
+      {...grant(),scopes:['read','write','offline_access','bad"value']},
+      {...grant(),scopes:['read','write','offline_access','bad\\value']},
+      {...grant(),scopes:['read','write','offline_access','x'.repeat(65)]}, { ...grant(), sellerId: '01' },
       { ...grant(), expiresInSeconds: 0 }, { ...grant(), expectedRevision: -1 },
       { ...grant(), refreshToken: '' }, { ...grant(), accessToken: 'fixture\nsecret' }]) {
       await assert.rejects(store.saveVerifiedGrant(a, input), hasCode('INVALID_INPUT'));

@@ -3,6 +3,8 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { CredentialCipher } from './credentialCipher';
 import { createOAuthJournal, type OAuthOperation } from './oauth.journal';
 import { authorizeFinancialOrigin, validateFinancialContext } from './oauth.financial-authority';
+import type { OAuthExchangeDiagnostic } from './oauth.types';
+import { hasRequiredOAuthScopes,isOAuthScopeToken } from './oauth.scopes';
 import { MpOAuthError, validateContext as validateAdminContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
   type OAuthCallbackClaim, type OAuthActorContext as OAuthContext, type OAuthContext as AdminContext,
   type FinancialOAuthContext, type MpEnvironment, type OAuthStatus, type VerifiedGrant, type CredentialState,
@@ -76,8 +78,8 @@ function validateGrant(grant: VerifiedGrant): string {
     || ![grant.accessToken, grant.refreshToken].every(value => typeof value === 'string'
       && value.length > 0 && value.length <= 8192 && !/[\s\x00-\x1f\x7f]/.test(value))
     || !Array.isArray(grant.scopes) || !grant.scopes.length || grant.scopes.length > 32
-    || !grant.scopes.every(value => typeof value === 'string' && /^[a-z][a-z0-9_:.-]{0,63}$/.test(value))
-    || !grant.scopes.includes('offline_access')) throw new MpOAuthError('INVALID_INPUT');
+    || !grant.scopes.every(isOAuthScopeToken)
+    || !hasRequiredOAuthScopes(grant.scopes)) throw new MpOAuthError('INVALID_INPUT');
   const scopes = [...new Set(grant.scopes)].sort().join(' ');
   if (scopes.length > 2048) throw new MpOAuthError('INVALID_INPUT');
   return scopes;
@@ -96,8 +98,8 @@ function validateExchangedGrant(grant: ExchangedOAuthGrant): string {
     || ![grant.accessToken, grant.refreshToken].every(value => typeof value === 'string'
       && value.length > 0 && value.length <= 8192 && !/[\s\x00-\x1f\x7f]/.test(value))
     || !Array.isArray(grant.scopes) || !grant.scopes.length || grant.scopes.length > 32
-    || !grant.scopes.every(value => typeof value === 'string' && /^[a-z][a-z0-9_:.-]{0,63}$/.test(value))
-    || !grant.scopes.includes('offline_access')) throw new MpOAuthError('INVALID_INPUT');
+    || !grant.scopes.every(isOAuthScopeToken)
+    || !hasRequiredOAuthScopes(grant.scopes)) throw new MpOAuthError('INVALID_INPUT');
   const scopes = [...new Set(grant.scopes)].sort().join(' ');
   if (scopes.length > 2048) throw new MpOAuthError('INVALID_INPUT');
   return scopes;
@@ -273,7 +275,14 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
                 AND o.application_id=mp_oauth_attempts.application_id AND o.environment=mp_oauth_attempts.environment
                 AND o.state='closed_unconfirmed')))
        ) FOR UPDATE`, scope(ctx));
-    for (const row of rows) {
+     for (const row of rows) {
+      if(row.callback_status==='awaiting_confirmation'){
+        const operation=await attemptOperation(connection,ctx,row.id);
+        if(operation&&operation.state==='result_retained'&&operation.verified_at&&operation.result_ciphertext){
+          try{await journal.audit(connection,operation,'exchange_diagnostic','confirmation_expired',ctx.userId);}
+          catch{/* Expiry/quarantine remains authoritative if diagnostic storage fails. */}
+        }
+      }
       await closeAttemptGate(connection, ctx, row, gate);
       await clearAttempt(connection, ctx, row.id);
     }
@@ -396,6 +405,26 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
   function statusOf(row: BindingRow): CredentialStatus {
     if (Number(row.affected)) return Number(row.impact_review) ? 'review_required' : 'refreshing';
     return row.credential_state !== 'ready' ? row.credential_state : Number(row.fresh) ? 'ready' : Number(row.valid) ? 'expires_soon' : 'expired';
+  }
+
+  function confirmationDiagnosticCode(code:string):OAuthExchangeDiagnostic{
+    switch(code){
+      case'ATTEMPT_UNAVAILABLE':return'confirmation_attempt_unavailable';
+      case'AUTHORIZATION_BUSY':return'confirmation_gate_busy';
+      case'EXCHANGE_REVIEW_REQUIRED':return'confirmation_exchange_review_required';
+      case'CREDENTIAL_UNAVAILABLE':return'confirmation_credential_unavailable';
+      case'REVISION_CONFLICT':return'confirmation_revision_conflict';
+      case'SELLER_CHANGE_UNAVAILABLE':return'confirmation_seller_change_blocked';
+      case'LEGACY_REQUIRES_REVIEW':return'confirmation_policy_blocked';
+      default:return'confirmation_policy_blocked';
+    }
+  }
+  async function auditConfirmationDiagnostic(connection:PoolConnection,ctx:OAuthContext,
+    operation:OAuthOperation|null|undefined,code:string):Promise<void>{
+    if(!operation||operation.kind!=='authorization_code'||operation.state!=='result_retained'
+      ||!operation.result_ciphertext||!operation.verified_at)return;
+    try{await journal.audit(connection,operation,'exchange_diagnostic',confirmationDiagnosticCode(code),ctx.userId);}
+    catch{/* Diagnostics never change the confirmation decision or rollback policy. */}
   }
 
   async function requireUnaffected(connection: PoolConnection, ctx: OAuthContext, sellerId: string) {
@@ -667,6 +696,45 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       if (!accepted) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
     },
 
+    /** Sandbox-local diagnostic only; no response data is persisted and uncertain attempts are immutable here. */
+    async recordAuthorizationDiagnostic(ctx:OAuthContext,attemptId:number,code:OAuthExchangeDiagnostic):Promise<void>{
+      const beforeRetention:readonly OAuthExchangeDiagnostic[]=['token_type_invalid','access_token_invalid','refresh_token_invalid',
+        'expires_in_invalid','live_mode_invalid','retention_failed'];
+      const afterRetention:readonly OAuthExchangeDiagnostic[]=['environment_mismatch','required_scope_missing',
+        'scope_absent','scope_empty','scope_not_string','scope_too_long','scope_too_many','scope_malformed','scope_unsupported',
+        'identity_lookup_failed','identity_id_invalid','identity_seller_mismatch','sandbox_site_mismatch',
+        'sandbox_test_user_missing','seller_id_mismatch','retained_result_verification_failed','grant_staging_failed',
+        'grant_seller_change_blocked','grant_revision_conflict','grant_policy_blocked','grant_attempt_unavailable'];
+      if(!validId(attemptId)||(!beforeRetention.includes(code)&&!afterRetention.includes(code)))throw new MpOAuthError('INVALID_INPUT');
+      await operationRun(ctx,await authorizationOperationId(ctx,attemptId),async(connection,gate,op)=>{
+        checkOperationOwner(ctx,gate,op);
+        const permittedState=beforeRetention.includes(code)?op.state==='dispatched':op.state==='result_retained'&&op.result_ciphertext!==null;
+        if(op.kind!=='authorization_code'||op.oauth_attempt_id!==attemptId||!permittedState
+          ||gate.phase!=='exchanging'||!gate.unexpired)throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        await journal.audit(connection,op,'exchange_diagnostic',code,ctx.userId);
+      });
+    },
+
+    async recordConfirmationDiagnostic(ctx:OAuthContext,attemptId:number,code:OAuthExchangeDiagnostic):Promise<void>{
+      const allowed:readonly OAuthExchangeDiagnostic[]=['confirmation_gate_busy','confirmation_attempt_unavailable',
+        'confirmation_exchange_review_required','confirmation_credential_unavailable','confirmation_revision_conflict',
+        'confirmation_seller_change_blocked','confirmation_policy_blocked','confirmation_store_failure','confirmation_expired'];
+      if(!validId(attemptId)||!allowed.includes(code))throw new MpOAuthError('INVALID_INPUT');
+      await run(ctx,true,async connection=>{
+        // No gate mutation: diagnostics are allowed only for this actor's still-pending,
+        // identity-verified retained authorization, never an uncertain/failed attempt.
+        await connection.query(`SELECT generation FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=? FOR SHARE`,
+          [ctx.applicationId,ctx.environment]);
+        const [attempts]=await connection.query<RowDataPacket[]>(`SELECT id FROM mp_oauth_attempts WHERE id=? AND local_id=?
+          AND actor_user_id=? AND application_id=? AND environment=? AND callback_status='awaiting_confirmation'
+          AND pending_grant_ciphertext IS NOT NULL FOR UPDATE`,[attemptId,ctx.localId,ctx.userId,ctx.applicationId,ctx.environment]);
+        if(attempts.length!==1)throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        const operation=await attemptOperation(connection,ctx,attemptId);
+        if(!operation||operation.state!=='result_retained'||!operation.verified_at||!operation.result_ciphertext)throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        await journal.audit(connection,operation,'exchange_diagnostic',code,ctx.userId);
+      });
+    },
+
     async retainAuthorizationResult(ctx: OAuthContext, attemptId: number, result: OAuthTokenResult): Promise<void> {
       await retainOperation(ctx, await authorizationOperationId(ctx, attemptId), result);
     },
@@ -876,7 +944,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
 
     // Public OAuth callback carries no JWT. State is a 256-bit, single-use capability; the
     // attempt's server-created tenant/actor/app/environment are returned only after DB lookup.
-    async claimCallback(applicationId: string, environment: OAuthContext['environment'], state: string): Promise<OAuthCallbackClaim> {
+    async claimCallback(applicationId: string, environment: OAuthContext['environment'], state: string,expectedRedirectUri?:string): Promise<OAuthCallbackClaim> {
       if (!validMpId(applicationId) || !['test', 'production'].includes(environment)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
       const hash = stateHash(state);
       let lookup: PoolConnection | undefined;
@@ -884,9 +952,9 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       try {
         lookup = await db.getConnection();
         const [rows] = await lookup.query<AttemptRow[]>(
-          `SELECT local_id,actor_user_id FROM mp_oauth_attempts
+          `SELECT local_id,actor_user_id,redirect_uri FROM mp_oauth_attempts
            WHERE application_id=? AND environment=? AND state_hash=?`, [applicationId, environment, hash]);
-        if (!rows.length) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        if (!rows.length||(expectedRedirectUri!==undefined&&rows[0].redirect_uri!==expectedRedirectUri)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
         ctx = { localId: rows[0].local_id, userId: rows[0].actor_user_id, applicationId, environment };
       } catch (error: unknown) {
         throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
@@ -900,6 +968,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
              AND expires_at>UTC_TIMESTAMP(3) FOR UPDATE`, [applicationId, environment, hash, ctx.localId, ctx.userId]);
         if (!rows.length) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
         const row = rows[0];
+        if(expectedRedirectUri!==undefined&&row.redirect_uri!==expectedRedirectUri)throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
         const blocked = gateError(gate);
         if (blocked) {
           // No remote call started. Consume this queued callback, without touching the other owner.
@@ -931,7 +1000,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
 
     // A valid provider denial consumes the same one-time state without storing provider text.
     async rejectCallback(applicationId: string, environment: OAuthContext['environment'], state: string,
-      status: 'denied' | 'failed' = 'denied'): Promise<{ attemptId: number; context: OAuthContext }> {
+      status: 'denied' | 'failed' = 'denied',expectedRedirectUri?:string): Promise<{ attemptId: number; context: OAuthContext }> {
       if (!validMpId(applicationId) || !['test', 'production'].includes(environment)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
       const hash = stateHash(state);
       let connection: PoolConnection | undefined;
@@ -939,11 +1008,12 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         connection = await db.getConnection();
         await connection.beginTransaction();
         const [rows] = await connection.query<AttemptRow[]>(
-          `SELECT id, local_id, actor_user_id FROM mp_oauth_attempts
+          `SELECT id, local_id, actor_user_id,redirect_uri FROM mp_oauth_attempts
            WHERE application_id = ? AND environment = ? AND state_hash = ? AND callback_status = 'pending'
              AND consumed_at IS NULL AND expires_at > UTC_TIMESTAMP(3) FOR UPDATE`,
           [applicationId, environment, hash]);
-        if (!rows.length || !validId(rows[0].local_id) || !validId(rows[0].actor_user_id)) {
+        if (!rows.length || !validId(rows[0].local_id) || !validId(rows[0].actor_user_id)
+          ||(expectedRedirectUri!==undefined&&rows[0].redirect_uri!==expectedRedirectUri)) {
           throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
         }
         const row = rows[0];
@@ -1026,7 +1096,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       } catch { /* The mutex can expire; the journal still fences known sellers. */ }
     },
 
-    async confirmCallback(ctx: OAuthContext, attemptId: number): Promise<
+    async confirmCallback(ctx: OAuthContext, attemptId: number,expectedRedirectUri?:string): Promise<
       { status: 'confirmed'; binding: OAuthBinding } | { status: 'blocked'; code: string }
     > {
       const result = await run(ctx, true, async (connection, legacyConfigured) => {
@@ -1034,7 +1104,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         await expireLocalAttempts(connection, ctx);
         const gate = await lockGate(connection, ctx);
         const [rows] = await connection.query<AttemptRow[]>(
-          `SELECT id, state_hash, pending_grant_ciphertext, pending_seller_id, pending_scopes,
+          `SELECT id, state_hash, pending_grant_ciphertext, pending_seller_id, pending_scopes,redirect_uri,
              pending_expires_in,callback_status,exchange_fence,
              DATE_FORMAT(pending_token_expires_at,'%Y-%m-%d %H:%i:%s.%f') AS pending_token_expires_at,
              DATE_FORMAT(confirmation_expires_at,'%Y-%m-%d %H:%i:%s.%f') AS confirmation_expires_at
@@ -1044,6 +1114,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
           [attemptId, ctx.localId, ctx.userId, ctx.applicationId, ctx.environment]);
         if (!rows.length) return { status: 'blocked' as const, code: 'ATTEMPT_UNAVAILABLE' };
         const row = rows[0];
+        if(expectedRedirectUri!==undefined&&row.redirect_uri!==expectedRedirectUri)return{status:'blocked' as const,code:'ATTEMPT_UNAVAILABLE'};
         const pendingCiphertext = row.pending_grant_ciphertext;
         const sellerId = row.pending_seller_id;
         const pendingScopes = row.pending_scopes;
@@ -1054,15 +1125,22 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
           || typeof sellerId !== 'string' || typeof pendingScopes !== 'string'
           || typeof expiresInSeconds !== 'number' || expiresInSeconds < 1
           || typeof tokenExpiresAt !== 'string' || typeof confirmationExpiresAt !== 'string') throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+        let diagnosticOperation:OAuthOperation|null|undefined;
         const block = async (code: string) => {
+          await auditConfirmationDiagnostic(connection,ctx,diagnosticOperation,code);
           await closeAttemptGate(connection, ctx, row, gate);
           await clearAttempt(connection, ctx, attemptId);
           return { status: 'blocked' as const, code };
         };
         // Do not commit ahead of an in-flight token exchange whose seller may still be unknown.
         const busy = gateError(gate);
-        if (busy) return { status: 'blocked' as const, code: busy };
+        if (busy) {
+          try{diagnosticOperation=await attemptOperation(connection,ctx,attemptId);}catch{/* no diagnostic if no owned journal row */}
+          await auditConfirmationDiagnostic(connection,ctx,diagnosticOperation,busy);
+          return { status: 'blocked' as const, code: busy };
+        }
         const operation = await attemptOperation(connection, ctx, attemptId);
+        diagnosticOperation=operation;
         if (!operation || operation.actor_user_id !== ctx.userId || operation.fence !== row.exchange_fence) return block('ATTEMPT_UNAVAILABLE');
         try { await requireLatestEmission(connection, ctx, operation, sellerId); }
         catch (error: unknown) {

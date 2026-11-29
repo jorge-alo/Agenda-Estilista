@@ -1,6 +1,8 @@
 import mysql from "mysql2/promise"
 import dotenv from 'dotenv'
+import { assertLocalOAuthDatabase } from '../features/mercadopago/oauth/oauth.config';
 dotenv.config();
+assertLocalOAuthDatabase(process.env);
 
 export const pool = mysql.createPool({
     host: process.env.DB_HOST,

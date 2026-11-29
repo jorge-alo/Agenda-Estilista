@@ -35,6 +35,15 @@ export interface VerifiedGrant {
 // Validated in the callback after token exchange and an authenticated /users/me seller check.
 export type ExchangedOAuthGrant = Omit<VerifiedGrant, 'expectedRevision'>;
 export interface OAuthTokenResult extends ExchangedOAuthGrant { environment: MpEnvironment }
+export type OAuthExchangeDiagnostic='token_type_invalid'|'access_token_invalid'|'refresh_token_invalid'
+  |'expires_in_invalid'|'live_mode_invalid'|'retention_failed'|'environment_mismatch'|'required_scope_missing'
+  |'scope_absent'|'scope_empty'|'scope_not_string'|'scope_too_long'|'scope_too_many'|'scope_malformed'|'scope_unsupported'
+  |'identity_lookup_failed'|'identity_id_invalid'|'identity_seller_mismatch'|'sandbox_site_mismatch'
+  |'sandbox_test_user_missing'|'seller_id_mismatch'|'retained_result_verification_failed'|'grant_staging_failed'
+  |'grant_seller_change_blocked'|'grant_revision_conflict'|'grant_policy_blocked'|'grant_attempt_unavailable'
+  |'confirmation_gate_busy'|'confirmation_attempt_unavailable'|'confirmation_exchange_review_required'
+  |'confirmation_credential_unavailable'|'confirmation_revision_conflict'|'confirmation_seller_change_blocked'
+  |'confirmation_policy_blocked'|'confirmation_store_failure'|'confirmation_expired';
 export type CredentialState = 'ready' | 'refreshing' | 'reconnect_required' | 'review_required';
 export type CredentialStatus = CredentialState | 'expires_soon' | 'expired' | 'not_linked';
 

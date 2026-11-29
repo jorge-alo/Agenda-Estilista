@@ -68,3 +68,22 @@ test('3B provider: authorization-code exchange also retains the token response b
   async value => { retained = value.refreshToken === payload.refresh_token; }), MpOAuthProviderError);
   assert.equal(retained, true);
 });
+
+test('refresh uses RFC syntax but never infers omitted, malformed or incomplete scopes from the old grant',async()=>{
+  for(const scope of ['read write offline_access https://example.test/Scope 9Custom',
+    undefined,'read write','READ write offline_access','read write offline_access bad\\value','read\twrite offline_access']){
+    let retained:OAuthTokenResult|undefined,identityCalls=0,tokenCalls=0;
+    const provider=createMpOAuthProvider(async url=>{
+      if(String(url).endsWith('/oauth/token')){tokenCalls++;return json({...payload,scope});}
+      assert.ok(retained);identityCalls++;return json({id:456});
+    });
+    const promise=provider.refreshCredentials!(input,async result=>{retained=result;});
+    const accepted=scope?.includes('https://')===true;
+    if(accepted){
+      const result=await promise;
+      assert.deepEqual(result.scopes,['9Custom','https://example.test/Scope','offline_access','read','write']);
+    }else await assert.rejects(promise,MpOAuthProviderError);
+    assert.equal(retained?.refreshToken,payload.refresh_token);
+    assert.equal(tokenCalls,1);assert.equal(identityCalls,accepted?1:0);
+  }
+});
