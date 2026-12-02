@@ -14,7 +14,7 @@ import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/ho
 import { isProductionPilotParticipant, resolveProductionPilotContract } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 
-interface LocalRow extends RowDataPacket { business_type: string; pet_concurrent_capacity: number }
+interface LocalRow extends RowDataPacket { id: number; slug: string; business_type: string; pet_concurrent_capacity: number }
 interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal, DepositPolicyRow { slug: string }
 interface ClienteRow extends RowDataPacket { nombre: string; telefono: string }
 interface MascotaRow extends RowDataPacket { activo: number; reserva_online_habilitada?: number }
@@ -118,7 +118,7 @@ async function crearTurnoPetTransaccional(
     const [locales] = await connection.query<LocalCreacionRow[]>(
       session
         ? "SELECT id, business_type, pet_concurrent_capacity, activo, slug, pet_deposit_enabled, pet_deposit_amount, suscripcion_estado, DATE_FORMAT(suscripcion_vencimiento, '%Y-%m-%d') AS suscripcion_vencimiento FROM locales WHERE id = ? FOR UPDATE"
-        : "SELECT id, business_type, pet_concurrent_capacity FROM locales WHERE id = ? FOR UPDATE", [localId],
+        : "SELECT id, business_type, pet_concurrent_capacity, slug FROM locales WHERE id = ? FOR UPDATE", [localId],
     );
     if (autoridad.tipo === "PUBLIC" && (!locales.length || locales[0].activo !== 1
       || locales[0].business_type !== "PET_GROOMING" || locales[0].slug !== autoridad.slugEsperado)) {
@@ -170,7 +170,9 @@ async function crearTurnoPetTransaccional(
       throw new TurnoPetError(409, "PET_RESPONSABLE_NO_ASOCIADO", "Responsable no asociado a la mascota");
     }
     if (session) await bloquearConfiguracionCreacion(connection, localId, data);
-    const context = await prepararDisponibilidad(connection, localId, data, { lockSettings: true, petConcurrentCapacity });
+    const context = await prepararDisponibilidad(connection, localId, data, {
+      lockSettings: true, petConcurrentCapacity, rolloutLocal: locales[0],
+    });
 
     const slot = context.slots.find(candidate => candidate.startMinutes === horaAMinutos(data.hora));
     if (!slot) throw new TurnoPetError(409, "PET_SLOT_UNAVAILABLE", "El horario ya no está disponible");
@@ -240,7 +242,7 @@ export async function reprogramarTurnoPet(
   try {
     await connection.beginTransaction();
     const [locales] = await connection.query<LocalRow[]>(
-      "SELECT id, business_type, pet_concurrent_capacity FROM locales WHERE id = ? FOR UPDATE", [localId],
+      "SELECT id, business_type, pet_concurrent_capacity, slug FROM locales WHERE id = ? FOR UPDATE", [localId],
     );
     if (!locales.length) throw new TurnoPetError(404, "PET_LOCAL_NOT_FOUND", "Local no encontrado");
     if (locales[0].business_type !== "PET_GROOMING") {
@@ -295,6 +297,7 @@ export async function reprogramarTurnoPet(
       settings,
       petConcurrentCapacity,
       excludeTurnoId: turnoId,
+      rolloutLocal: locales[0],
     });
     const slot = slots.find(candidate => candidate.startMinutes === horaAMinutos(data.hora));
     if (!slot) throw new TurnoPetError(409, "PET_SLOT_UNAVAILABLE", "El horario ya no está disponible");
@@ -340,7 +343,7 @@ async function cambiarEstadoTurnoPet(
     await connection.beginTransaction();
     transactionStarted = true;
     const [locales] = await connection.query<LocalRow[]>(
-      "SELECT id, business_type FROM locales WHERE id = ? FOR UPDATE", [localId],
+      "SELECT id, business_type, slug FROM locales WHERE id = ? FOR UPDATE", [localId],
     );
     if (!locales.length) throw new TurnoPetError(404, "PET_LOCAL_NOT_FOUND", "Local no encontrado");
     if (locales[0].business_type !== "PET_GROOMING") {
@@ -354,7 +357,7 @@ async function cambiarEstadoTurnoPet(
       [turnoId, localId],
     );
     if (!turnos.length) throw new TurnoPetError(404, "PET_TURNO_NOT_FOUND", "Turno no encontrado");
-    if (nuevoEstado === "cancelado" && turnos[0].estado === "pendiente_pago") {
+    if (nuevoEstado === "cancelado" && turnos[0].estado === "pendiente_pago" && isPetRolloutLocal(locales[0])) {
       await cancelPendingPetHoldLocked(connection, localId, turnoId);
       await connection.commit();
       transactionStarted = false;

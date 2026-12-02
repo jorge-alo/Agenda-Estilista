@@ -807,7 +807,7 @@ describe("PET-07C GET disponibilidad admin", () => {
     assert.deepEqual(json<{ slots: unknown[] }>(full).slots, []);
   });
 
-  it("activo ocupa capacidad, históricos no y pendiente sin operación falla cerrado", async () => {
+  it("legacy: activo ocupa capacidad; pendiente sin operación e históricos no", async () => {
     await agregarHorario("09:00:00", "12:00:00");
     for (const state of ["activo"] as const) {
       await agregarTurno("09:00:00", "10:00:00", state, 0);
@@ -819,8 +819,8 @@ describe("PET-07C GET disponibilidad admin", () => {
     for (const state of ["pendiente_pago", "cancelado", "completado"] as const) {
       await agregarTurno("09:00:00", "10:00:00", state, 0);
       const response = await http(queryPath({ mascotaId, servicioId, fecha: fechaFutura }));
-      if (state === "pendiente_pago") assert.equal(response.status, 500);
-      else assert.deepEqual(json<{ slots: Array<{ horaInicio: string }> }>(response).slots.map(slot => slot.horaInicio), ["09:00", "09:30", "10:00", "10:30", "11:00"]);
+      assert.equal(response.status, 200);
+      assert.deepEqual(json<{ slots: Array<{ horaInicio: string }> }>(response).slots.map(slot => slot.horaInicio), ["09:00", "09:30", "10:00", "10:30", "11:00"]);
       await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localPet, mascotaId]);
     }
   });
@@ -834,7 +834,7 @@ describe("PET-07C GET disponibilidad admin", () => {
     assert.equal(json<{ code: string }>(result).code, "PET_HIGH_DEMAND_SETTINGS_REQUIRED");
   });
 
-  it("MIN_GAP conserva snapshots históricos e ignora cancelado; pendiente incoherente falla cerrado", async () => {
+  it("legacy: MIN_GAP conserva pendiente sin operación y completado; ignora cancelado", async () => {
     await pool.query("UPDATE mascotas SET alta_exigencia = 1 WHERE id = ? AND local_id = ?", [mascotaId, localPet]);
     await configurarRegla("MIN_GAP", 30);
     await agregarHorario("09:00:00", "10:30:00");
@@ -845,7 +845,8 @@ describe("PET-07C GET disponibilidad admin", () => {
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localPet, mascotaId]);
     await agregarTurno("08:00:00", "09:00:00", "pendiente_pago", 1);
     result = await http(queryPath({ mascotaId, servicioId, fecha: fechaFutura }));
-    assert.equal(result.status, 500);
+    assert.equal(result.status, 200);
+    assert.deepEqual(json<{ slots: Array<{ horaInicio: string }> }>(result).slots.map(slot => slot.horaInicio), ["09:30"]);
 
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localPet, mascotaId]);
     await agregarTurno("08:00:00", "09:00:00", "cancelado", 1);
@@ -863,7 +864,7 @@ describe("PET-07C GET disponibilidad admin", () => {
     assert.deepEqual(json<{ slots: Array<{ horaInicio: string }> }>(result).slots.map(slot => slot.horaInicio), ["09:00"]);
   });
 
-  it("MAX_PER_DAY conserva históricos y excluye cancelado; pendiente incoherente falla cerrado", async () => {
+  it("legacy: MAX_PER_DAY conserva pendiente sin operación e históricos; excluye cancelado", async () => {
     await pool.query("UPDATE mascotas SET alta_exigencia = 1 WHERE id = ? AND local_id = ?", [mascotaId, localPet]);
     await configurarRegla("MAX_PER_DAY", 1);
     await agregarHorario("09:00:00", "11:00:00");
@@ -879,7 +880,8 @@ describe("PET-07C GET disponibilidad admin", () => {
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localPet, mascotaId]);
     await agregarTurno("08:00:00", "08:30:00", "pendiente_pago", 1);
     result = await http(queryPath({ mascotaId, servicioId, fecha: fechaFutura }));
-    assert.equal(result.status, 500);
+    assert.equal(result.status, 200);
+    assert.deepEqual(json<{ slots: unknown[] }>(result).slots, []);
   });
 
   it("omite turnos BEAUTY y no mezcla su ocupación/high-demand con PET", async () => {

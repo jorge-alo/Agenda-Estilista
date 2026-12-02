@@ -1,20 +1,32 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import * as holds from "./holds";
 import { startPetHoldExpirationScheduler, PET_HOLD_EXPIRATION_CRON } from "./holds.scheduler";
-import { cancelarTurnoPet, completarTurnoPet } from "../turnos/turnos.service";
+import { cancelarTurnoPet, completarTurnoPet, obtenerDisponibilidadReprogramarTurnoPet } from "../turnos/turnos.service";
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import {
-  FECHA, admin, adminSlots, body, call, counts, deferred, existing, fixture, highDemand, instrument,
+  FECHA, admin, adminSlots, body, call, counts, deferred, existing, fixture as rawFixture, highDemand, instrument,
   logs, pool, post, publicSlots, q, record, rejected, reschedule, useBookingHarness, waitForLock,
   watchdog, type Fixture,
 } from "../publicBooking/publicBooking.turnos.test-support";
 
 useBookingHarness("pet-holds");
 const accountIds: number[] = [];
+let currentTest: TestContext;
+async function fixture() {
+  const f = await rawFixture();
+  selectPrivateRolloutFixture(currentTest, f.localId);
+  return f;
+}
 beforeEach(t => {
   if (!("mock" in t)) throw new Error("HOLD_MOCKS_UNAVAILABLE");
+  currentTest = t;
+  Object.assign(process.env, { NODE_ENV: 'test', PET_FINANCIAL_PROFILE: 'disabled', PET_BOOKING_MODE: 'pilot_compatible',
+    PET_FINANCIAL_LOCAL_EXECUTION_ENABLED: 'false', PET_FINANCIAL_LOCAL_QUERY_ENABLED: 'false',
+    PET_FINANCIAL_RECONCILIATION_ENABLED: 'false', PET_FINANCIAL_PILOT_CREATION_ENABLED: 'false' });
+  delete process.env.PET_FINANCIAL_PILOT_LOCAL_ID;
   const realFetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     assert.equal(new URL(input instanceof Request ? input.url : String(input)).hostname, "127.0.0.1");
@@ -315,8 +327,9 @@ test("barrido vs nueva alta sobre retención vencida serializan local y no dupli
   assert.equal(Number((await state(f, h)).version), 2);
 });
 
-test("lookup idempotente no fija snapshot antes del catálogo ni bloquea inserts de otro local", async () => {
+test("lookup idempotente no fija snapshot antes del catálogo ni bloquea inserts de otro local", async t => {
   const f = await fixture(), other = await fixture();
+  selectPrivateRolloutFixture(t, f.localId);
   const blocker = await pool.getConnection();
   try {
     await blocker.beginTransaction();
@@ -339,25 +352,25 @@ test("lookup idempotente no fija snapshot antes del catálogo ni bloquea inserts
   } finally { await blocker.rollback(); blocker.release(); }
 });
 
-test("barrido incluye PET inactivo, aísla errores de un local y nunca cancela BEAUTY", async () => {
+test("barrido incluye solo el PET seleccionado inactivo y nunca procesa otro PET corrupto ni BEAUTY", async t => {
   const a = await fixture(), b = await fixture(), beauty = await fixture();
   await existing(a, "10:00", "11:00", FECHA, "pendiente_pago"); // Explicit corrupt fixture, not real data.
   const h = await seedHold(b, { seconds: -1 });
   const untouched = await seedHold(beauty, { seconds: -1 });
   await q("UPDATE locales SET activo=0 WHERE id=?", [b.localId]);
   await q("UPDATE locales SET business_type='BEAUTY' WHERE id=?", [beauty.localId]);
+  selectPrivateRolloutFixture(t, b.localId);
   assert.equal(await holds.expirePetHoldsForLocal(beauty.localId), 0);
   assert.equal((await state(beauty, untouched)).estado, "pendiente_pago");
-  // Limit discovery to our fixtures; all row locks and mutations still run against Docker.
-  const scopedQuery = (async (sql: string, values: unknown[] = []) => pool.query(
-    sql.replace("AND t.local_id>?", "AND t.local_id IN (?,?) AND t.local_id>?"), [a.localId, b.localId, ...values],
-  )) as Pool["query"];
-  const result = await holds.runPetHoldExpirationCycle(0, { query: scopedQuery, getConnection: () => pool.getConnection() });
-  assert.equal(result.errors, 1); assert.equal(result.expired, 1); assert.equal(result.nextLocalId, b.localId);
+  const result = await holds.runPetHoldExpirationCycle();
+  assert.equal(result.errors, 0); assert.equal(result.expired, 1); assert.equal(result.nextLocalId, b.localId);
   assert.equal((await state(b, h)).estado, "cancelado");
+  const [foreign] = await q<RowDataPacket[]>("SELECT estado FROM turnos WHERE local_id=?", [a.localId]);
+  assert.equal(foreign.estado, 'pendiente_pago');
 });
 
 test("scheduler registra 30 s/UTC una vez, no ejecuta al arrancar, evita solape y no filtra errores", async () => {
+  const env = { PET_FINANCIAL_PILOT_LOCAL_ID: '7' };
   let callback!: () => Promise<void>, registrations = 0, runs = 0;
   const started = deferred(), finish = deferred();
   const schedule = (expression: string, task: () => Promise<void>, options: { timezone: string }) => {
@@ -365,15 +378,185 @@ test("scheduler registra 30 s/UTC una vez, no ejecuta al arrancar, evita solape 
     registrations++; callback = task; return { stop() {} };
   };
   const cycle = async () => { runs++; started.resolve(); await finish.promise; return { expired: 0, errors: 0, nextLocalId: 0 }; };
-  const job = startPetHoldExpirationScheduler(schedule, cycle);
+  const job = startPetHoldExpirationScheduler(schedule, cycle, env);
+  assert.ok(job);
   try {
-    assert.equal(startPetHoldExpirationScheduler(schedule, cycle), job);
+    assert.equal(startPetHoldExpirationScheduler(schedule, cycle, env), job);
     assert.equal(registrations, 1); assert.equal(runs, 0);
     const first = callback(); await started.promise;
     await callback(); assert.equal(runs, 1);
     finish.resolve(); await first;
   } finally { finish.resolve(); job.stop(); }
-  const failed = startPetHoldExpirationScheduler(schedule, async () => { throw new Error("PRIVATE_FIXTURE_SENTINEL"); });
+  const failed = startPetHoldExpirationScheduler(schedule, async () => { throw new Error("PRIVATE_FIXTURE_SENTINEL"); }, env);
+  assert.ok(failed);
   try { await callback(); assert.ok(!JSON.stringify(logs).includes("PRIVATE_FIXTURE_SENTINEL")); }
   finally { failed.stop(); }
+});
+
+test('scope: missing/invalid selector registers no scheduler and cycle does not touch the database', async () => {
+  const forbidden = () => { throw new Error('DATABASE_OR_CRON_FORBIDDEN'); };
+  const db = { query: forbidden, getConnection: forbidden } as unknown as Pool;
+  for (const id of [undefined, '', '0', '07', '2147483648', 'unknown']) {
+    const env = { PET_FINANCIAL_PILOT_LOCAL_ID: id };
+    assert.equal(startPetHoldExpirationScheduler(forbidden, forbidden, env), null);
+    assert.deepEqual(await holds.runPetHoldExpirationCycle(0, db, env), { expired: 0, errors: 0, nextLocalId: 0 });
+  }
+});
+
+test('scope: scheduler captures its selector without turning money gates on', async () => {
+  const env = { PET_FINANCIAL_PILOT_LOCAL_ID: '7', PET_FINANCIAL_PROFILE: 'disabled', PET_FINANCIAL_RECONCILIATION_ENABLED: 'false' };
+  let callback!: () => Promise<void>;
+  const seen: unknown[] = [];
+  const job = startPetHoldExpirationScheduler((_expression, task) => { callback = task; return { stop() {} }; },
+    async (_cursor, _db, scopeEnv) => { seen.push(scopeEnv); return { expired: 0, errors: 0, nextLocalId: 7 }; }, env);
+  assert.ok(job);
+  try { env.PET_FINANCIAL_PILOT_LOCAL_ID = '8'; await callback(); }
+  finally { job.stop(); }
+  assert.deepEqual(seen, [{ ...env, PET_FINANCIAL_PILOT_LOCAL_ID: '7' }]);
+});
+
+test('scope: direct foreign helpers do not read holds, open connections, invoke clock or write', async () => {
+  process.env.PET_FINANCIAL_PILOT_LOCAL_ID = '7';
+  const forbidden = () => { throw new Error('FOREIGN_HOLD_IO_FORBIDDEN'); };
+  const connection = { query: forbidden } as unknown as PoolConnection;
+  const db = { query: forbidden, getConnection: forbidden } as unknown as Pool;
+  assert.equal(await holds.expirePetHoldsForLocal(8, db, forbidden), 0);
+  assert.equal(await holds.expirePetHoldsLocked(connection, 8, forbidden), 0);
+  await holds.assertPetHoldIntegrity(connection, 8);
+  await assert.rejects(holds.cancelPendingPetHoldLocked(connection, 8, 1, forbidden), holds.PetHoldIntegrityError);
+});
+
+test('scope: persisted wrong slug or BEAUTY is a no-op even with a configured ID and expired financial rows', async () => {
+  const f = await rawFixture(), h = await seedHold(f, { seconds: -1, exposed: true, claim: true });
+  const before = await state(f, h);
+  process.env.PET_FINANCIAL_PILOT_LOCAL_ID = String(f.localId);
+  assert.deepEqual(await holds.runPetHoldExpirationCycle(), { expired: 0, errors: 0, nextLocalId: 0 });
+  assert.equal(await holds.expirePetHoldsForLocal(f.localId), 0);
+  await holds.assertPetHoldIntegrity(pool, f.localId);
+  assert.deepEqual(await state(f, h), before);
+  await q("UPDATE locales SET business_type='BEAUTY' WHERE id=?", [f.localId]);
+  assert.equal(await holds.expirePetHoldsForLocal(f.localId), 0);
+  assert.deepEqual(await state(f, h), before);
+});
+
+test('scope: one cycle expires only the selected local; exposed/paid foreign PET and BEAUTY rows stay byte-equivalent', async t => {
+  const target = await fixture(), other = await rawFixture(), beauty = await rawFixture();
+  const selected = await seedHold(target, { seconds: -1 });
+  const foreign = await seedHold(other, { seconds: -1, paid: true, claim: true });
+  const nonPet = await seedHold(beauty, { seconds: -1, exposed: true, claim: true });
+  await q("UPDATE locales SET business_type='BEAUTY' WHERE id=?", [beauty.localId]);
+  const foreignBefore = await state(other, foreign), beautyBefore = await state(beauty, nonPet);
+  const realQuery = pool.query.bind(pool), discoveries: unknown[][] = [];
+  const db = { getConnection: () => pool.getConnection(), query: (async (sql: string, values: unknown[] = []) => {
+    if (sql.includes('SELECT DISTINCT t.local_id')) discoveries.push(values);
+    return realQuery(sql, values);
+  }) as Pool['query'] };
+  const result = await holds.runPetHoldExpirationCycle(beauty.localId + 100, db);
+  assert.deepEqual(result, { expired: 1, errors: 0, nextLocalId: target.localId });
+  assert.deepEqual(discoveries, [[target.localId]]);
+  assert.equal((await state(target, selected)).estado, 'cancelado');
+  assert.deepEqual(await state(other, foreign), foreignBefore);
+  assert.deepEqual(await state(beauty, nonPet), beautyBefore);
+  selectPrivateRolloutFixture(t, beauty.localId);
+  assert.deepEqual(await holds.runPetHoldExpirationCycle(), { expired: 0, errors: 0, nextLocalId: 0 });
+});
+
+test('scope legacy: public/admin/reschedule snapshots and writes ignore financial integrity/expiry/physical occupancy', async t => {
+  await fixture(); // The only selected tenant; all subsequent raw fixtures remain outside rollout.
+  const f = await rawFixture();
+  const expired = await seedHold(f, { seconds: -1, exposed: true }), live = await seedHold(f);
+  await existing(f, '10:00', '11:00', FECHA, 'pendiente_pago');
+  const before = [await state(f, expired), await state(f, live)];
+  t.mock.method(holds, 'assertPetHoldIntegrity', async () => { throw new Error('LEGACY_INTEGRITY_FORBIDDEN'); });
+  t.mock.method(holds, 'readPetHoldClock', async () => { throw new Error('LEGACY_CLOCK_FORBIDDEN'); });
+  assert.equal(starts(await publicSlots(f)).includes('10:00'), true);
+  assert.equal(starts(await adminSlots(f)).includes('10:00'), true);
+  const created = record(await admin(f, body(f, { hora: '12:00' })));
+  const slots = await obtenerDisponibilidadReprogramarTurnoPet(f.localId, Number(created.id), FECHA);
+  assert.ok(slots.slots.some(slot => slot.horaInicio === '10:00'));
+  assert.equal((await reschedule(f, Number(created.id), '10:00')).status, 200);
+  assert.equal((await post(f, body(f, { hora: '11:00' }))).status, 201);
+  assert.deepEqual([await state(f, expired), await state(f, live)], before);
+  const [orphan] = await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM turnos WHERE local_id=? AND estado=\'pendiente_pago\'', [f.localId]);
+  assert.equal(Number(orphan.n), 3);
+});
+
+for (const rule of ['MIN_GAP', 'MAX_PER_DAY'] as const) {
+  test(`scope legacy: expired high-demand pending still participates in ${rule} without hold metadata requirements`, async () => {
+    await fixture();
+    const f = await rawFixture();
+    await highDemand(f, rule, rule === 'MIN_GAP' ? 30 : 1);
+    const h = await seedHold(f, { seconds: -1, hora: '08:00', fin: '09:00', high: 1 });
+    const before = await state(f, h), slots = starts(await publicSlots(f));
+    assert.equal(slots.includes('09:00'), false);
+    assert.equal(slots.includes('09:30'), rule === 'MIN_GAP');
+    assert.deepEqual(await state(f, h), before);
+  });
+}
+
+for (const side of ['anterior', 'posterior'] as const) {
+  test(`scope legacy: MIN_GAP ${side} retains nearest expired pending before LIMIT`, async () => {
+    await fixture();
+    const f = await rawFixture();
+    await highDemand(f, 'MIN_GAP', side === 'anterior' ? 2100 : 2220);
+    if (side === 'anterior') {
+      await seedHold(f, { fecha: '2099-10-18', hora: '22:00', fin: '23:00', high: 1 });
+      await seedHold(f, { fecha: '2099-10-19', hora: '23:00', fin: '23:30', high: 1, seconds: -1 });
+    } else {
+      await seedHold(f, { fecha: '2099-10-22', hora: '00:00', fin: '01:00', high: 1 });
+      await seedHold(f, { fecha: '2099-10-21', hora: '00:00', fin: '01:00', high: 1, seconds: -1 });
+    }
+    assert.deepEqual(starts(await publicSlots(f)), []);
+  });
+}
+
+test('scope legacy: pending cancellation stays 409 for coherent live/expired and orphan rows without financial mutations', async () => {
+  await fixture();
+  const f = await rawFixture(), live = await seedHold(f), expired = await seedHold(f, { seconds: -1, paid: true });
+  await existing(f, '12:00', '13:00', FECHA, 'pendiente_pago');
+  const [orphan] = await q<RowDataPacket[]>('SELECT id FROM turnos WHERE local_id=? AND pet_deposit_expires_at IS NULL', [f.localId]);
+  const before = [await state(f, live), await state(f, expired)];
+  for (const id of [live.turnoId, expired.turnoId, Number(orphan.id)]) {
+    await assert.rejects(cancelarTurnoPet(f.localId, id), { status: 409, code: 'PET_TURNO_STATE_NOT_CANCELLABLE' });
+    await assert.rejects(completarTurnoPet(f.localId, id), { code: 'PET_TURNO_STATE_NOT_COMPLETABLE' });
+    rejectedAdmin(await reschedule(f, id, '09:00'), 'PET_TURNO_STATE_NOT_REPROGRAMMABLE');
+  }
+  assert.deepEqual([await state(f, live), await state(f, expired)], before);
+});
+
+test('scope race: expiration and booking serialize selected local while another PET books without touching its expired hold', async () => {
+  const f = await fixture(), other = await rawFixture();
+  const selected = await seedHold(f, { seconds: -1 }), foreign = await seedHold(other, { seconds: -1, exposed: true });
+  const before = await state(other, foreign), blocker = await pool.getConnection();
+  let pending: Promise<unknown> | undefined;
+  try {
+    await blocker.beginTransaction();
+    const [[owner]] = await blocker.query<(RowDataPacket & { id: number })[]>('SELECT CONNECTION_ID() AS id');
+    await blocker.query('SELECT id FROM locales WHERE id=? FOR UPDATE', [f.localId]);
+    pending = Promise.all([holds.expirePetHoldsForLocal(f.localId), post(f)]);
+    await waitForLock(owner.id, null, 'locales');
+    assert.equal((await watchdog(post(other))).status, 201);
+    assert.deepEqual(await state(other, foreign), before);
+    await blocker.commit();
+    await pending;
+    assert.equal((await state(f, selected)).estado, 'cancelado');
+    assert.equal(Number((await state(f, selected)).version), 2);
+    assert.equal((await counts(f)).turnos, 2);
+  } finally { await blocker.rollback(); blocker.release(); if (pending) await pending; }
+});
+
+test('scope race: a candidate waiting on local X rechecks persisted vertical and never expires a newly excluded local', async () => {
+  const f = await fixture(), h = await seedHold(f, { seconds: -1 });
+  const before = await state(f, h), blocker = await pool.getConnection();
+  let pending: Promise<number> | undefined;
+  try {
+    await blocker.beginTransaction();
+    const [[owner]] = await blocker.query<(RowDataPacket & { id: number })[]>('SELECT CONNECTION_ID() AS id');
+    await blocker.query('SELECT id FROM locales WHERE id=? FOR UPDATE', [f.localId]);
+    pending = holds.expirePetHoldsForLocal(f.localId);
+    await waitForLock(owner.id, null, 'locales');
+    await blocker.query("UPDATE locales SET business_type='BEAUTY' WHERE id=?", [f.localId]);
+    await blocker.commit();
+    assert.equal(await pending, 0); assert.deepEqual(await state(f, h), before);
+  } finally { await blocker.rollback(); blocker.release(); if (pending) await pending; }
 });

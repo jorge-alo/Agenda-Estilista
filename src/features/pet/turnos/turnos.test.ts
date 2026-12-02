@@ -13,12 +13,14 @@ import type { TurnoPetCreado } from "./turnos.types";
 import { contextoTemporalArgentina } from "../disponibilidad/disponibilidad.service";
 import { horaAMinutos, minutosAHora } from "../disponibilidad/disponibilidad.engine";
 import { insertDepositBookingOperation, prepareDepositOperation } from '../payments/bookingOperation';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
 const secret = "PET08B1_TEST_ONLY";
 const fecha = "2099-10-20";
 const dia = new Date(Date.UTC(2099, 9, 20)).getUTCDay();
 const locales: number[] = [];
 const holdAccounts: number[] = [];
+let currentTest: TestContext;
 let localId = 0;
 let otroLocal = 0;
 let beautyLocal = 0;
@@ -195,6 +197,7 @@ async function turnoExistente(hora: string, horaFin: string, estado: string | nu
 
 /** Owned local fixtures only. Never resolve credentials, dispatch Orders or start schedulers. */
 async function turnoPendienteCoherente(hora: string, horaFin: string, alta: number, fechaTurno = fecha): Promise<number> {
+  selectPrivateRolloutFixture(currentTest, localId);
   const turnoId = await turnoExistente(hora, horaFin, 'pendiente_pago', alta, fechaTurno);
   const applicationId = `8${BigInt(`0x${randomBytes(10).toString('hex')}`).toString()}`;
   const [account] = await pool.query<ResultSetHeader>(`INSERT INTO mp_oauth_accounts
@@ -298,6 +301,7 @@ before(async () => {
 
 beforeEach(async t => {
   assert.ok("mock" in t);
+  currentTest = t;
   t.mock.property(process, "env", { JWT_SECRET: secret });
   await limpiarRetencionesFixture();
   await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id IS NOT NULL", [localId]);

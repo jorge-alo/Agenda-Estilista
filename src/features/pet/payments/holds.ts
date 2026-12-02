@@ -1,12 +1,13 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
+import { isPetRolloutLocal, readPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 
 type Reader = Pick<Pool, "query"> | Pick<PoolConnection, "query">;
 type Database = Pick<Pool, "query" | "getConnection">;
 export type PetHoldClock = (reader: Reader) => Promise<string>;
 const CLOCK = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/;
 export const PET_HOLD_BATCH = 100;
-const LOCAL_BATCH = 20;
+type Environment = Readonly<Record<string, string | undefined>>;
 
 export class PetHoldIntegrityError extends Error {
   constructor() { super("PET_HOLD_INTEGRITY_INVALID"); }
@@ -27,6 +28,7 @@ export async function readPetHoldClock(reader: Reader): Promise<string> {
 
 /** Read-only and tenant scoped, including neighbors outside the candidate date. */
 export async function assertPetHoldIntegrity(reader: Reader, localId: number): Promise<void> {
+  if (!isPetRolloutLocal(await readPetRolloutLocal(reader, localId))) return;
   const [invalid] = await reader.query<RowDataPacket[]>(
     `SELECT t.id FROM turnos t LEFT JOIN pet_booking_operations o ON o.turno_id=t.id AND o.local_id=t.local_id
      WHERE t.local_id=? AND t.mascota_id IS NOT NULL AND t.estado='pendiente_pago'
@@ -83,7 +85,10 @@ async function closeHold(
 /** Caller owns local X and a transaction. Materializes a bounded page, no HTTP. */
 export async function expirePetHoldsLocked(
   connection: PoolConnection, localId: number, clock: PetHoldClock = readPetHoldClock,
+  env: Environment = process.env,
 ): Promise<number> {
+  // A locking read does not pin a catalog snapshot; callers already own local X.
+  if (!isPetRolloutLocal(await readPetRolloutLocal(connection, localId, env, true), env)) return 0;
   const snapshot = await clock(connection);
   if (!CLOCK.test(snapshot)) throw new PetHoldIntegrityError();
   const [turnos] = await connection.query<(RowDataPacket & { id: number })[]>(
@@ -107,6 +112,7 @@ export async function expirePetHoldsLocked(
 export async function cancelPendingPetHoldLocked(
   connection: PoolConnection, localId: number, turnoId: number, clock: PetHoldClock = readPetHoldClock,
 ): Promise<void> {
+  if (!isPetRolloutLocal(await readPetRolloutLocal(connection, localId, process.env, true))) throw new PetHoldIntegrityError();
   const hold = await lockHold(connection, localId, turnoId);
   const now = await clock(connection);
   if (!CLOCK.test(now)) throw new PetHoldIntegrityError();
@@ -115,14 +121,15 @@ export async function cancelPendingPetHoldLocked(
 
 export async function expirePetHoldsForLocal(
   localId: number, db: Database = pool, clock: PetHoldClock = readPetHoldClock,
+  env: Environment = process.env,
 ): Promise<number> {
   if (!Number.isSafeInteger(localId) || localId < 1) throw new PetHoldIntegrityError();
+  if (localId !== resolvePetRolloutLocalId(env)) return 0;
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();
-    const [locals] = await connection.query<RowDataPacket[]>(
-      "SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE", [localId]);
-    const expired = locals.length ? await expirePetHoldsLocked(connection, localId, clock) : 0;
+    const local = await readPetRolloutLocal(connection, localId, env, true);
+    const expired = isPetRolloutLocal(local, env) ? await expirePetHoldsLocked(connection, localId, clock, env) : 0;
     await connection.commit();
     return expired;
   } catch (error) {
@@ -131,20 +138,22 @@ export async function expirePetHoldsForLocal(
   } finally { connection.release(); }
 }
 
-/** Bounded keyset round-robin: inactive PET locals are still eligible; BEAUTY never is. */
-export async function runPetHoldExpirationCycle(afterLocalId = 0, db: Database = pool) {
+/** One configured local only, including when inactive. Cursor/result kept for scheduler compatibility. */
+export async function runPetHoldExpirationCycle(afterLocalId = 0, db: Database = pool, env: Environment = process.env) {
   if (!Number.isSafeInteger(afterLocalId) || afterLocalId < 0) throw new PetHoldIntegrityError();
-  const select = async (after: number) => (await db.query<(RowDataPacket & { local_id: number })[]>(
-    `SELECT DISTINCT t.local_id FROM turnos t JOIN locales l ON l.id=t.local_id
-     WHERE l.business_type='PET_GROOMING' AND t.mascota_id IS NOT NULL AND t.estado='pendiente_pago'
-       AND (t.pet_deposit_expires_at IS NULL OR t.pet_deposit_expires_at<=UTC_TIMESTAMP(3))
-       AND t.local_id>? ORDER BY t.local_id LIMIT ${LOCAL_BATCH}`, [after]))[0];
-  let locals = await select(afterLocalId);
-  if (!locals.length && afterLocalId > 0) locals = await select(0);
+  const localId = resolvePetRolloutLocalId(env);
+  if (localId === null || !isPetRolloutLocal(await readPetRolloutLocal(db, localId, env), env)) {
+    return { expired: 0, errors: 0, nextLocalId: 0 };
+  }
+  const [locals] = await db.query<(RowDataPacket & { local_id: number })[]>(
+    `SELECT DISTINCT t.local_id FROM turnos t
+     WHERE t.local_id=? AND t.mascota_id IS NOT NULL AND t.estado='pendiente_pago'
+        AND (t.pet_deposit_expires_at IS NULL OR t.pet_deposit_expires_at<=UTC_TIMESTAMP(3))
+     LIMIT 1`, [localId]);
   let expired = 0, errors = 0, nextLocalId = 0;
   for (const local of locals) {
     nextLocalId = local.local_id;
-    try { expired += await expirePetHoldsForLocal(local.local_id, db); }
+    try { expired += await expirePetHoldsForLocal(local.local_id, db, readPetHoldClock, env); }
     catch { errors++; console.warn("PET hold expiration local failed", { localId: local.local_id, class: "LOCAL_EXPIRATION_FAILURE" }); }
   }
   return { expired, errors, nextLocalId };

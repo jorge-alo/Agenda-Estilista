@@ -20,9 +20,10 @@ export function isPetRolloutLocal(local: PetRolloutLocal | null | undefined, env
 /** For entry points without an existing local read; other tenants do not incur this query. */
 export async function readPetRolloutLocal(
   reader: Pick<PoolConnection, 'query'>, localId: number, env: Environment = process.env,
+  lockLocal = false,
 ): Promise<PetRolloutLocal | null> {
   if (localId !== resolvePetRolloutLocalId(env)) return null;
   const [rows] = await reader.query<(RowDataPacket & PetRolloutLocal)[]>(
-    'SELECT id, slug, business_type FROM locales WHERE id = ?', [localId]);
+    `SELECT id, slug, business_type FROM locales WHERE id = ?${lockLocal ? ' FOR UPDATE' : ''}`, [localId]);
   return rows.length === 1 ? rows[0]! : null;
 }

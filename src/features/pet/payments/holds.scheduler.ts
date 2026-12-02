@@ -1,5 +1,6 @@
 import cron from "node-cron";
 import { runPetHoldExpirationCycle } from "./holds";
+import { resolvePetRolloutLocalId } from '../shared/rolloutScope';
 
 export const PET_HOLD_EXPIRATION_CRON = "*/30 * * * * *";
 type Register = (expression: string, callback: () => Promise<void>, options: { timezone: string }) => { stop(): unknown };
@@ -9,13 +10,16 @@ let registered: { stop(): void } | null = null;
 export function startPetHoldExpirationScheduler(
   schedule: Register = cron.schedule,
   cycle: typeof runPetHoldExpirationCycle = runPetHoldExpirationCycle,
-): { stop(): void } {
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { stop(): void } | null {
+  const scopeEnv = { ...env };
+  if (resolvePetRolloutLocalId(scopeEnv) === null) return null;
   if (registered) return registered;
   let running = false, cursor = 0;
   const task = schedule(PET_HOLD_EXPIRATION_CRON, async () => {
     if (running) return;
     running = true;
-    try { cursor = (await cycle(cursor)).nextLocalId; }
+    try { cursor = (await cycle(cursor, undefined, scopeEnv)).nextLocalId; }
     catch { console.error("PET hold expiration cycle failed", { class: "EXPIRATION_FAILURE" }); }
     finally { running = false; }
   }, { timezone: "UTC" });
