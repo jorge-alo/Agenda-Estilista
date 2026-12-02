@@ -15,7 +15,7 @@ export interface PetOrderWebhookRuntime {
 }
 export function createPetOrderWebhookHandler(runtime: PetOrderWebhookRuntime) {
   return async (req: Request, res: Response): Promise<void> => {
-    if (!runtime.secret) { res.status(503).json({ error: 'PET_WEBHOOK_VERIFICATION_UNAVAILABLE' }); return; }
+    if (!runtime.secret || !runtime.scope?.local || !runtime.scope.pilot) { res.status(503).json({ error: 'PET_WEBHOOK_VERIFICATION_UNAVAILABLE' }); return; }
     const verified = verifyOrderWebhook({ secret: runtime.secret, signature: req.get('x-signature'),
       requestId: req.get('x-request-id'), queryDataId: req.query['data.id'], body: req.body, nowMs: runtime.now?.() });
     if (!verified.ok) { res.status(401).json({ error: 'PET_WEBHOOK_SIGNATURE_INVALID' }); return; }
@@ -43,13 +43,9 @@ export function petOrderWebhookRuntimeFromEnvironment(
   const applicationId = env.MP_DEPOSITS_CLIENT_ID, environment = env.MP_DEPOSITS_ENVIRONMENT;
   if (!applicationId || !/^[1-9][0-9]{0,31}$/.test(applicationId)
     || (environment !== 'test' && environment !== 'production')) return null;
-  let scope:FinancialOperationScope|undefined;
-  if(env.PET_FINANCIAL_PROFILE==='production_pilot'){
-    try{
-      const policy=resolvePetFinancialPolicy(env);
-      if(policy.profile!=='production_pilot')return null;
-      scope=policy.scope;
-    }catch{return null;}
-  }
-  return { applicationId, environment, secret: resolvePetWebhookSecret(env), queue,...(scope?{scope}:{}) };
+  try {
+    const policy=resolvePetFinancialPolicy(env);
+    if(policy.profile!=='production_pilot'||!policy.executionEnabled||!policy.scope.local||!policy.scope.pilot)return null;
+    return {applicationId,environment,secret:resolvePetWebhookSecret(env),queue,scope:policy.scope};
+  } catch {return null;}
 }

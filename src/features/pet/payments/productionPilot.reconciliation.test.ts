@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { test } from 'node:test';
+import { test,type TestContext } from 'node:test';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import type { Pool, PoolConnection, ResultSetHeader } from 'mysql2/promise';
 import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
@@ -10,11 +11,12 @@ import { resolvePetFinancialPolicy } from './financial.policy';
 import { createPetOrderWebhookQueue } from './webhook.service';
 
 harness();
-async function setup(){
+async function setup(t:TestContext){
   const base=await fixture(),key=randomBytes(32),cipher=new CredentialCipher('v1',new Map([['v1',key]]));
   const ctx={...base.ctx,environment:'production' as const};
   const binding=await createMpOAuthStore(pool,cipher).saveVerifiedGrant(ctx,{...base.grant,expectedRevision:0});
   const f={...base,ctx,accountId:binding.accountId,bindingId:binding.id,config:{...base.config,environment:ctx.environment}};
+  selectPrivateRolloutFixture(t,f.localId);
   const env={NODE_ENV:'production',PET_FINANCIAL_PROFILE:'production_pilot',PET_BOOKING_MODE:'pilot_compatible',
     MP_DEPOSITS_LOCAL_SANDBOX:'false',MP_DEPOSITS_CLIENT_ID:ctx.applicationId,MP_DEPOSITS_ENVIRONMENT:'production',
     MP_DEPOSITS_CLIENT_SECRET:'fixture-only',FRONTEND_URL:'https://fixture.test',
@@ -46,8 +48,8 @@ async function anotherCustomer(localId:number){
   return row.insertId;
 }
 
-test('production pilot recovery: only admitted original customer is reconciled; creation OFF/window expired/unlink do not abandon exposure',async()=>{
-  const {f,env,db}=await setup(),own=await operation(f),otherCustomer=await operation({...f,clienteId:await anotherCustomer(f.localId)});
+test('production pilot recovery: only admitted original customer is reconciled; creation OFF/window expired/unlink do not abandon exposure',async t=>{
+  const {f,env,db}=await setup(t),own=await operation(f),otherCustomer=await operation({...f,clienteId:await anotherCustomer(f.localId)});
   const prepared=await operation(f),foreignFixture=await fixture(f.ctx.applicationId,f.grant.sellerId),foreign=await operation(foreignFixture);
   await admitted(f.localId,own.id);await admitted(f.localId,otherCustomer.id);await admitted(foreignFixture.localId,foreign.id);
   await q('UPDATE mp_oauth_bindings SET disconnected_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
@@ -70,11 +72,11 @@ test('production pilot recovery: only admitted original customer is reconciled; 
   assert.equal(requests.length,1);
 });
 
-test('production pilot webhook queue: only the admitted pilot tuple can change durable generation',async()=>{
-  const {f,env,db}=await setup(),own=await operation(f),other=await operation({...f,clienteId:await anotherCustomer(f.localId)}),prepared=await operation(f);
+test('production pilot webhook queue: only the admitted pilot tuple can change durable generation',async t=>{
+  const {f,env,db}=await setup(t),own=await operation(f),other=await operation({...f,clienteId:await anotherCustomer(f.localId)}),prepared=await operation(f);
   await admitted(f.localId,own.id);await admitted(f.localId,other.id);
   const policy=resolvePetFinancialPolicy(env);assert.equal(policy.profile,'production_pilot');
-  const queue=createPetOrderWebhookQueue(db),before=await state(f,other),draft=await state(f,prepared);
+  const queue=createPetOrderWebhookQueue(db,env),before=await state(f,other),draft=await state(f,prepared);
   assert.equal(await queue.enqueue(f.ctx.applicationId,'production',`ORD_${other.id}`,policy.scope),false);
   assert.equal(await queue.enqueue(f.ctx.applicationId,'production',`ORD_${prepared.id}`,policy.scope),false);
   assert.equal(await queue.enqueue(f.ctx.applicationId,'production',`ORD_${own.id}`,policy.scope),true);

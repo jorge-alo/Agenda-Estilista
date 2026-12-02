@@ -1,13 +1,17 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { financialScopeFilter, type FinancialOperationScope } from './financial.policy';
+import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 export class PetWebhookQueueError extends Error { constructor() { super('PET_WEBHOOK_QUEUE_UNAVAILABLE'); } }
 
 /** Signed provider IDs locate persisted tuples; no tenant value is accepted from the event. */
-export function createPetOrderWebhookQueue(db: Database) {
+export function createPetOrderWebhookQueue(db: Database, env: Readonly<Record<string,string|undefined>> = process.env) {
+  const rolloutEnv = { ...env };
   return { async enqueue(applicationId: string, environment: 'test' | 'production', orderId: string,
     scope?:FinancialOperationScope): Promise<boolean> {
+    if (!scope?.local || !scope.pilot || scope.local.localId !== resolvePetRolloutLocalId(rolloutEnv)
+      || scope.applicationId !== applicationId || scope.environment !== environment) return false;
     const filter=financialScopeFilter(scope,'');
     let refs: RowDataPacket[];
     try {
@@ -22,8 +26,10 @@ export function createPetOrderWebhookQueue(db: Database) {
       await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
       const [locals] = await connection.query<RowDataPacket[]>(
-        "SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE", [localId]);
-      if (locals.length !== 1) { await connection.commit(); return false; }
+        "SELECT id,slug,business_type FROM locales WHERE id=? FOR UPDATE", [localId]);
+      if (locals.length !== 1 || !isPetRolloutLocal(locals[0] as RowDataPacket & {id:number;slug:string;business_type:string},rolloutEnv)) {
+        await connection.commit(); return false;
+      }
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE', [turnoId,localId]);
       const [rows] = await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
         WHERE id=? AND local_id=? AND turno_id=? AND deposit_required=1 AND application_id=? AND environment=? AND order_id=?

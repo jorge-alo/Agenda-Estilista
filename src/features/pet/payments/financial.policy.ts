@@ -102,10 +102,8 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
     return Object.freeze({ profile, executionEnabled: configuration.executionAuthorized, creationEnabled: configuration.creationAuthorized,
       scope: Object.freeze({ applicationId, environment, local }) });
   }
-  // A development runtime cannot use the production composition to bypass local seller restrictions.
-  if (profile !== 'reconciliation' || env.NODE_ENV !== 'production' || env.MP_DEPOSITS_LOCAL_SANDBOX === 'true'
-    || env.PET_FINANCIAL_RECONCILIATION_ENABLED !== 'true') throw new PetFinancialConfigurationError();
-  return Object.freeze({ profile, executionEnabled: true, creationEnabled: false, scope: Object.freeze({ applicationId, environment }) });
+  // No generic app/environment-only production worker: it would widen this single-local rollout.
+  throw new PetFinancialConfigurationError();
 }
 
 /** Only static aliases, values always parameterized. Used in discovery AND before claims. */

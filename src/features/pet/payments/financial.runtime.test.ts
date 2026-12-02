@@ -93,6 +93,15 @@ test('shared runtime: discovery excludes other locals, bindings, sellers, apps a
   }
 });
 
+test('review correction: local_test uses only its original tuple even if unrelated pilot configuration is present',async()=>{
+  const {f,env}=await localFixture(),op=await operation(f);await admitted(f,op);
+  const isolated={...env,PET_FINANCIAL_PILOT_LOCAL_ID:String(f.localId+1),PET_FINANCIAL_PILOT_SELLER_ID:'99887766'};
+  let calls=0;
+  const runtime=composed(isolated,async url=>{calls++;assert.ok(String(url).endsWith(`/ORD_${op.id}`));return Response.json(remoteOrder(f,op));});
+  assert.deepEqual(await runtime.reconcileLocalOperation(op.id),{status:'processed'});
+  assert.equal(calls,1);assert.ok((await state(f,op)).verified_at);
+});
+
 test('shared runtime: denied origin cannot read credentials or initiate refresh', async () => {
   const { f, env } = await localFixture(), op = await operation(f); await admitted(f, op);
   await q('UPDATE mp_oauth_accounts SET expires_at=TIMESTAMPADD(SECOND,299,UTC_TIMESTAMP(3)) WHERE id=?', [f.accountId]);
@@ -205,7 +214,7 @@ test('shared runtime: local composition refuses non-test identity without activa
   assert.equal(account.credential_revision, 1);
 });
 
-test('shared runtime: production reconciliation shares composition, scopes app/environment and keeps creation closed', async () => {
+test('shared runtime: generic production reconciliation is rejected before any discovery or HTTP', async () => {
   const { f, env, testFixture } = await localFixture(), op = await operation(f), foreign = await operation(testFixture);
   await admitted(f, op); await admitted(testFixture, foreign);
   const productionEnv: Record<string, string | undefined> = { ...env, NODE_ENV: 'production', PET_FINANCIAL_PROFILE: 'reconciliation',
@@ -213,10 +222,8 @@ test('shared runtime: production reconciliation shares composition, scopes app/e
     PET_FINANCIAL_RECONCILIATION_ENABLED: 'true', MP_DEPOSITS_LOCAL_SANDBOX: 'false', MP_DEPOSITS_REDIRECT_URI: undefined,
     FRONTEND_URL: 'https://fixture.test' };
   let requests = 0;
-  const runtime = composed(productionEnv, async () => { requests++; return Response.json(remoteOrder(f, op)); });
-  assert.deepEqual(await runtime.dispatcher.dispatchCreation(f.localId, op.id), { status: 'disabled' });
-  const result = await runtime.reconciler.runCycle();
-  assert.equal(result.processed, 1); assert.equal(requests, 1);
+  assert.throws(()=>composed(productionEnv, async () => { requests++; return Response.json(remoteOrder(f, op)); }),/PET_FINANCIAL_CONFIGURATION_UNAVAILABLE/);
+  assert.equal(requests,0);assert.equal((await state(f,op)).verified_at,null);
   assert.equal((await state(testFixture, foreign)).verified_at, null);
 });
 

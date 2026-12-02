@@ -38,11 +38,10 @@ test('financial policy: local rejects incomplete IDs, remote DB, non-sandbox cre
   for (const patch of invalid) assert.throws(() => resolvePetFinancialPolicy({ ...local(), ...patch }), PetFinancialConfigurationError);
 });
 
-test('financial policy: legacy production reconciliation opt-in is scoped and creation remains closed', () => {
+test('financial policy: generic production reconciliation cannot bypass single-local production_pilot scope', () => {
   const env = { NODE_ENV: 'production', PET_FINANCIAL_RECONCILIATION_ENABLED: 'true',
     MP_DEPOSITS_CLIENT_ID: '123', MP_DEPOSITS_ENVIRONMENT: 'production' };
-  assert.deepEqual(resolvePetFinancialPolicy(env), { profile: 'reconciliation', executionEnabled:true, creationEnabled: false,
-    scope: { applicationId: '123', environment: 'production' } });
+  assert.throws(()=>resolvePetFinancialPolicy(env),PetFinancialConfigurationError);
   for (const patch of [{ NODE_ENV: 'development' }, { MP_DEPOSITS_LOCAL_SANDBOX: 'true' }, { PET_FINANCIAL_PROFILE: 'disabled' }]) {
     assert.throws(() => resolvePetFinancialPolicy({ ...env, ...patch }), PetFinancialConfigurationError);
   }

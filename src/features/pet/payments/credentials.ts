@@ -5,6 +5,7 @@ import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service
 import { createFinancialOAuthStore } from '../../mercadopago/oauth/oauth.store';
 import { executeOAuthRefresh } from '../../mercadopago/oauth/oauth.refresh-flow';
 import { MpOAuthError, validId, validMpId, type FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
+import type { OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
 
 /** No secret-bearing enumerable field, JSON representation or refresh token crosses this boundary. */
 export class FinancialCredential {
@@ -23,13 +24,14 @@ export type CredentialResolution = { available: true; credential: FinancialCrede
 export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
   config: MpOAuthRuntimeConfig, provider: MpOAuthProvider | ((localId: number, operationId: string) => MpOAuthProvider),
   creationReady: () => boolean = () => false,
-  authorize: (localId: number, operationId: string) => Promise<boolean> = async () => true) {
+  authorize: (localId: number, operationId: string) => Promise<boolean> = async () => true,
+  rolloutEnv?: OAuthRolloutEnvironment) {
   async function resolve(localId: number, operationId: string, purpose: FinancialOAuthContext['purpose'],allowRefresh=true): Promise<CredentialResolution> {
     if (purpose === 'creation' && !creationReady()) return { available: false, code: 'PET_INTEGRATION_UNAVAILABLE' };
     try {
       if (!await authorize(localId, operationId)) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
       const store = createFinancialOAuthStore(db, cipher,
-        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose);
+        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose, rolloutEnv);
       let access = await store.readUsableAccess(allowRefresh?300:0);
       if (!access) {
         if(!allowRefresh)return {available:false,code:'PET_MP_CREDENTIAL_UNAVAILABLE'};

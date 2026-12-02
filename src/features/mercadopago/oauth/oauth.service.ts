@@ -168,7 +168,7 @@ export function createMpOAuthRuntime(pool: Parameters<typeof createMpOAuthStore>
   env: Readonly<Record<string, string | undefined>>, fetchImpl: typeof fetch = fetch): MpOAuthRuntime {
   const config = resolveMpOAuthRuntimeConfig(env);
   const cipher = credentialCipherFromEnvironment(env);
-  const store = createMpOAuthStore(pool, cipher);
+  const store = createMpOAuthStore(pool, cipher, env);
   const provider = createMpOAuthProvider(fetchImpl,5000,{redirectUri:config.redirectUri,sandboxOnly:config.localSandbox});
   return { service: createMpOAuthService(config, store, provider), cipher };
 }

@@ -2,6 +2,7 @@ import type { Request, Response } from 'express';
 import { pool } from '../../../config/db';
 import { createMpOAuthRuntime, MpOAuthConfigurationError } from './oauth.service';
 import { MpOAuthError, validId, type OAuthContext } from './oauth.types';
+import { isPetRolloutLocal, readPetRolloutLocal } from '../../pet/shared/rolloutScope';
 
 interface JwtContextRequest extends Request { user?: unknown; }
 type OAuthService = ReturnType<typeof createMpOAuthRuntime>['service'];
@@ -180,7 +181,14 @@ export function createRuntimeMpOAuthController() {
     return controller;
   };
   const forward = (name: keyof ReturnType<typeof createMpOAuthController>) => async (req: Request, res: Response) => {
-    try { return await getController()[name](req as JwtContextRequest, res); }
+    res.set('Cache-Control','no-store');
+    try {
+      if(name!=='callback'){
+        const ctx=contextFromRequest(req as JwtContextRequest);
+        if(!ctx||!isPetRolloutLocal(await readPetRolloutLocal(pool,ctx.localId)))throw new MpOAuthError('NOT_AUTHORIZED');
+      }
+      return await getController()[name](req as JwtContextRequest, res);
+    }
     catch (error: unknown) { return sendFailure(res, error); }
   };
   return { start: forward('start'), status: forward('status'), confirm: forward('confirm'),

@@ -7,29 +7,36 @@ import { createFinancialCredentialResolver, type FinancialCredential } from './c
 import { createPetOrderDispatcher } from './orders.dispatch';
 import { createOrdersGateway, OrdersGatewayError } from './orders.gateway';
 import { createPetOrderReconciler } from './orders.reconcile';
-import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, type FinancialOperationScope } from './financial.policy';
+import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, PetFinancialConfigurationError, type FinancialOperationScope } from './financial.policy';
+import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResult } from './orders.inspection';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
-function operationAuthorization(db: Database, scope: FinancialOperationScope) {
+function operationAuthorization(db: Database, scope: FinancialOperationScope, env: Readonly<Record<string,string|undefined>>) {
   const filter = financialScopeFilter(scope);
+  const columns=scope.pilot?'o.id,l.id AS rollout_id,l.slug,l.business_type':'o.id';
+  const exclusive=scope.pilot
+    ? 'AND NOT EXISTS(SELECT 1 FROM mp_oauth_bindings shared WHERE shared.account_id=o.account_id AND shared.local_id<>o.local_id)'
+    : '';
   return async (localId: number, operationId: string): Promise<boolean> => {
     if (!validId(localId) || !OPERATION_ID.test(operationId) || (scope.local && localId !== scope.local.localId)) return false;
     try {
       // No active-binding predicate: reconciliation retains the ORIGINAL receiver after unlink.
       // No token/envelope/scopes are selected here. Existing OAuth authority still validates usability.
-      const [rows] = await db.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+      const [rows] = await db.query<RowDataPacket[]>(`SELECT ${columns} FROM pet_booking_operations o
         JOIN locales l ON l.id=o.local_id AND l.business_type='PET_GROOMING'
         JOIN mp_oauth_bindings b ON b.id=o.binding_id AND b.local_id=o.local_id AND b.account_id=o.account_id
           AND b.application_id=o.application_id AND b.environment=o.environment
         JOIN mp_oauth_accounts a ON a.id=o.account_id AND a.application_id=o.application_id
           AND a.environment=o.environment AND a.seller_id=o.seller_id
-        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND ${filter.sql}`,
+        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND ${filter.sql}
+          ${exclusive}`,
       [operationId, localId, ...filter.values]);
-      return rows.length === 1;
+      return rows.length === 1 && (!scope.pilot || isPetRolloutLocal({ id:rows[0].rollout_id as number,
+        slug:rows[0].slug as string,business_type:rows[0].business_type as string },env));
     } catch { return false; }
   };
 }
@@ -41,13 +48,16 @@ export function createPetFinancialRuntime(input: {
   // Snapshot configuration so caller mutation cannot widen a running policy.
   const env = { ...input.env }, policy = resolvePetFinancialPolicy(env);
   if (policy.profile === 'disabled') return null;
+  if (!policy.scope.local || (policy.profile==='production_pilot'
+    && policy.scope.local.localId !== resolvePetRolloutLocalId(env))) throw new PetFinancialConfigurationError();
+  const rolloutEnv=policy.profile==='production_pilot'?env:undefined;
   const inspectLocalOperation=async(operationId:string):Promise<InspectionResult>=>{
     if(!localFinancialQueryAuthorized(env)||policy.profile!=='local_test'||!policy.scope.local)return {status:'disabled'};
-    const scope=policy.scope,authorize=operationAuthorization(input.db,scope);
+    const scope=policy.scope,authorize=operationAuthorization(input.db,scope,env);
     const config=resolveMpOAuthRuntimeConfig(env),cipher=credentialCipherFromEnvironment(env);
     const resolver=createFinancialCredentialResolver(input.db,cipher,config,{
       exchangeAuthorizationCode:async()=>{throw new Error('PET_INSPECTION_REFRESH_FORBIDDEN');},
-    },()=>false,authorize);
+    },()=>false,authorize,rolloutEnv);
     const transport:typeof fetch=async(url,init)=>{
       // Independent hard barrier even if a caller accidentally reaches a mutation method later.
       if(init?.method!=='GET'||new URL(String(url)).origin!=='https://api.mercadopago.com')throw new Error('PET_INSPECTION_METHOD_FORBIDDEN');
@@ -67,7 +77,7 @@ export function createPetFinancialRuntime(input: {
   const scope = policy.scope;
   const config = resolveMpOAuthRuntimeConfig(env), cipher = credentialCipherFromEnvironment(env);
   const transport = input.fetchImpl ?? fetch;
-  const scopedAuthorization = operationAuthorization(input.db, scope);
+  const scopedAuthorization = operationAuthorization(input.db, scope, env);
   const authorize = async (localId:number,operationId:string) => policy.executionEnabled && scopedAuthorization(localId,operationId);
   const provider = (localId: number, operationId: string) => createMpOAuthProvider(async (url, init) => {
     // A per-operation transport also guards /users/me after refresh retention; no shared mutable context.
@@ -75,7 +85,7 @@ export function createPetFinancialRuntime(input: {
     return transport(url, init);
   }, 5000, { redirectUri: config.redirectUri, sandboxOnly: config.localSandbox });
   const creationReady = () => policy.profile === 'local_test' && policy.creationEnabled;
-  const resolver = createFinancialCredentialResolver(input.db, cipher, config, provider, creationReady, authorize);
+  const resolver = createFinancialCredentialResolver(input.db, cipher, config, provider, creationReady, authorize, rolloutEnv);
   async function check(credential: FinancialCredential) {
     if ((credential.purpose === 'creation' && !creationReady())
        || !matchesFinancialScope({applicationId:scope.applicationId,environment:scope.environment,local:scope.local}, {
@@ -90,7 +100,7 @@ export function createPetFinancialRuntime(input: {
   // Existing exposure must remain recoverable with creation OFF; recovery must never create a prepared Order.
   const recoveryDispatcher=policy.profile==='production_pilot'
     ? {dispatchCreation:async()=>({status:'disabled'})}:dispatcher;
-  const reconciler = createPetOrderReconciler({ db: input.db, resolver, gateway, dispatcher:recoveryDispatcher, scope,diagnostics });
+  const reconciler = createPetOrderReconciler({ db: input.db, resolver, gateway, dispatcher:recoveryDispatcher, scope,diagnostics,rolloutEnv });
   // Do not expose credentials, the unguarded gateway or a readiness override.
   const reconcileLocalOperation = async (operationId:string) => {
     if(policy.profile!=='local_test'||!scope.local)return {status:'disabled' as const};

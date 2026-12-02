@@ -4,6 +4,8 @@ import type { FinancialCredentialResolver } from './credentials';
 import { amountInCents, orderSearchRange, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import { financialScopeFilter, matchesFinancialScope, type FinancialOperationScope } from './financial.policy';
 import type { FinancialDiagnostics } from './financial.diagnostics';
+import { isPetRolloutLocal, readPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
+type RolloutEnvironment = Readonly<Record<string,string|undefined>>;
 
 const PAGE_LOCALS = 20, PAGE_OPERATIONS = 10, CLAIM_SECONDS = 30;
 type Database = Pick<Pool, 'query' | 'getConnection'>;
@@ -161,15 +163,19 @@ export function createPetOrderReconciler(input: {
   db: Database; gateway: OrdersGateway; resolver: FinancialCredentialResolver; dispatcher: FinancialOrderDispatcher;
   scope?: FinancialOperationScope;
   diagnostics?:FinancialDiagnostics;
+  rolloutEnv?:RolloutEnvironment;
 }) {
   const { db,gateway,resolver,dispatcher } = input;
+  // Runtime composition always supplies this; protocol-only test factories retain their contract.
+  const transaction = <T>(localId:number,action:(connection:PoolConnection)=>Promise<T>) =>
+    withLocalTransaction(db,localId,action,input.rolloutEnv);
   const filter = financialScopeFilter(input.scope, '');
   const claimFilter=input.scope?.pilot?financialScopeFilter(input.scope,'o'):{sql:'1=1',values:[]};
   async function deferPrepared(localId:number,operationId:string):Promise<void> {
     await finishWithoutClaim(localId,operationId,'PET_INTEGRATION_UNAVAILABLE',15000);
   }
   async function finishWithoutClaim(localId:number,operationId:string,code:string,delayMs:number):Promise<void> {
-    await withLocalTransaction(db,localId,async(connection)=>{
+    await transaction(localId,async(connection)=>{
       const [rows]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
         AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared' AND ${filter.sql}`,
       [operationId,localId,...filter.values]);
@@ -187,7 +193,7 @@ export function createPetOrderReconciler(input: {
     });
   }
   async function claim(localId:number,operationId:string):Promise<Work|null|Claimed> {
-    return withLocalTransaction(db,localId,async(connection)=>{
+    return transaction(localId,async(connection)=>{
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[operationId,localId]);
       if(refs.length!==1)return null;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
@@ -229,7 +235,7 @@ export function createPetOrderReconciler(input: {
     });
   }
   async function fail(work:Work,code:string,retryAfterMs=0):Promise<void>{
-    await withLocalTransaction(db,work.local_id,async(connection)=>{
+    await transaction(work.local_id,async(connection)=>{
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
       if(refs.length!==1)return;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
@@ -260,7 +266,7 @@ export function createPetOrderReconciler(input: {
     });
   }
   async function apply(work:Work,snapshot:OrderSnapshot):Promise<'applied'|'stale'|'lost'>{
-    return withLocalTransaction(db,work.local_id,async(connection)=>{
+    return transaction(work.local_id,async(connection)=>{
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
       if(refs.length!==1)return 'lost';
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
@@ -416,6 +422,13 @@ export function createPetOrderReconciler(input: {
   }
   async function runCycle(afterLocalId=0):Promise<ReconcileCycleResult>{
     if(!Number.isSafeInteger(afterLocalId)||afterLocalId<0)throw new Error('PET_RECONCILE_CURSOR_INVALID');
+    if (input.rolloutEnv) {
+      const localId = resolvePetRolloutLocalId(input.rolloutEnv);
+      if (localId === null || input.scope?.local?.localId !== localId
+        || !isPetRolloutLocal(await readPetRolloutLocal(db,localId,input.rolloutEnv),input.rolloutEnv)) {
+        return {locals:0,processed:0,deferred:0,failures:0,nextLocalId:0};
+      }
+    }
     const locals=await dueLocals(db,afterLocalId,input.scope);
     let processed=0,deferred=0,failures=0,nextLocalId=0;
     for(const localId of locals){
@@ -440,12 +453,16 @@ export function createPetOrderReconciler(input: {
   return { runCycle, runOperation };
 }
 
-async function withLocalTransaction<T>(db:Database,localId:number,action:(connection:PoolConnection)=>Promise<T>):Promise<T>{
+async function withLocalTransaction<T>(db:Database,localId:number,action:(connection:PoolConnection)=>Promise<T>,env?:RolloutEnvironment):Promise<T>{
+  if(env && localId!==resolvePetRolloutLocalId(env))return undefined as T;
   const connection=await db.getConnection();
   try{
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
-    const [locals]=await connection.query<RowDataPacket[]>("SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE",[localId]);
+    const [locals]=await connection.query<RowDataPacket[]>("SELECT id,slug,business_type FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE",[localId]);
     if(locals.length!==1){await connection.commit();return undefined as T;}
+    if(env&&!isPetRolloutLocal(locals[0] as RowDataPacket & {id:number;slug:string;business_type:string},env)){
+      await connection.commit();return undefined as T;
+    }
     const result=await action(connection);await connection.commit();return result;
   }catch(error){try{await connection.rollback();}catch{/* safe rollback */}throw error;}
   finally{connection.release();}

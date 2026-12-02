@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { before,after,test } from 'node:test';
+import { before,after,beforeEach,test,type TestContext } from 'node:test';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
+import * as financialPolicy from './financial.policy';
 import { randomBytes,randomUUID } from 'node:crypto';
 import express from 'express';
 import type { Server } from 'node:http';
@@ -11,11 +13,15 @@ import operationsRouter from './operations.routes';
 import publicBookingRouter from '../publicBooking/publicBooking.routes';
 import { hashOpaqueSecret } from '../session/opaqueSecret';
 import { insertFreeBookingOperation } from './bookingOperation';
-import { fixture,harness,operation,pool,q,state,type Fixture } from './financial.test-support';
+import { fixture as rawFixture,harness,operation,pool,q,state,type Fixture } from './financial.test-support';
 
 const fetchLocal=globalThis.fetch,JWT_KEY='stage6-local-jwt-fixture';
 process.env.JWT_SECRET=JWT_KEY;
 harness();let server:Server,base='';
+let currentTest:TestContext;
+beforeEach(t=>{assert.ok('mock' in t);currentTest=t;t.mock.property(process,'env',{...process.env,
+  PET_FINANCIAL_PROFILE:'disabled',PET_FINANCIAL_RECONCILIATION_ENABLED:'false'});});
+async function fixture(...args:Parameters<typeof rawFixture>){const f=await rawFixture(...args);selectPrivateRolloutFixture(currentTest,f.localId);return f;}
 before(async()=>{
   const app=express();app.use(express.json());app.use('/api/pet/public',publicBookingRouter);
   app.use('/api/pet/admin',authMiddleware,requirePetBusiness,operationsRouter);
@@ -32,7 +38,7 @@ async function call(path:string,token?:string,method='GET',body?:object){
   return{status:response.status,data,cache:response.headers.get('Cache-Control'),retry:response.headers.get('Retry-After')};
 }
 function record(value:{data:unknown}):Record<string,unknown>{assert.ok(value.data&&typeof value.data==='object');return value.data as Record<string,unknown>;}
-function admin(f:Fixture,role='admin'){return jwt.sign({localId:f.localId,userId:f.ctx.userId,rol:role},JWT_KEY,{expiresIn:'5m'});}
+function admin(f:Fixture,role='admin'){selectPrivateRolloutFixture(currentTest,f.localId);return jwt.sign({localId:f.localId,userId:f.ctx.userId,rol:role},JWT_KEY,{expiresIn:'5m'});}
 async function session(f:Fixture,clienteId=f.clienteId){
   const token=randomBytes(32).toString('base64url');
   const row=await q<ResultSetHeader>(`INSERT INTO pet_client_sessions(local_id,cliente_id,token_hash,created_at,expires_at)
@@ -119,12 +125,18 @@ test('acknowledge CAS records only actor/time and a conflicting update returns c
   assert.equal((await call(path,admin(f),'POST',{expectedVersion:row.version,localId:f.localId})).status,400);
 });
 
-test('admin reconcile coalesces and respects provider backoff; no action changes receiver, key, money or creates Orders',async()=>{
-  const f=await fixture(),op=await operation(f),path=`/api/pet/admin/payments/operations/${op.id}/reconcile`,before=await state(f,op);
+test('admin reconcile coalesces and respects provider backoff when execution is authorized; no Orders are created',async t=>{
+  const f=await fixture(),op=await operation(f),path=`/api/pet/admin/payments/operations/${op.id}/reconcile`;
+  await q("UPDATE pet_booking_operations SET create_admitted_at=created_at,order_id=?,checkout_state='ready' WHERE id=? AND local_id=?",[`ORD_${op.id}`,op.id,f.localId]);
+  const before=await state(f,op);
+  // Pure policy double only: no process gate/scheduler/transport is enabled.
+  t.mock.method(financialPolicy,'resolvePetFinancialPolicy',()=>({profile:'production_pilot',executionEnabled:true,scope:{
+    applicationId:f.ctx.applicationId,environment:f.ctx.environment,local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},
+    pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}}));
   const results=await Promise.all([call(path,admin(f),'POST',{}),call(path,admin(f),'POST',{})]);
   assert.ok(results.every(result=>result.status===202&&Number(result.retry)>=2));
   let row=await state(f,op);assert.equal(row.reconcile_generation,before.reconcile_generation+1);assert.equal(row.mp_idempotency_key,before.mp_idempotency_key);
-  assert.equal(row.payment_state,'none');assert.equal(row.order_id,null);assert.equal(row.account_id,before.account_id);
+  assert.equal(row.payment_state,'none');assert.equal(row.order_id,before.order_id);assert.equal(row.account_id,before.account_id);
   await q("UPDATE pet_booking_operations SET next_reconcile_at=TIMESTAMPADD(SECOND,120,UTC_TIMESTAMP(3)),last_error_code='PET_ORDER_UNAVAILABLE' WHERE id=? AND local_id=?",[op.id,f.localId]);
   const generation=row.reconcile_generation,result=await call(path,admin(f),'POST',{});
   assert.equal(result.status,202);assert.ok(Number(result.retry)>=115);row=await state(f,op);assert.equal(row.reconcile_generation,generation);

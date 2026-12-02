@@ -10,6 +10,7 @@ import { createPetOrderWebhookHandler } from './webhook.routes';
 import { FinancialCredential } from './credentials';
 import { fixture, harness, operation, pool, q, state, type Fixture, type Operation, cipher } from './financial.test-support';
 import { createHmac } from 'node:crypto';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
 harness();
 const SECRET='local-reconcile-signing-secret';
@@ -66,11 +67,13 @@ test('periodic reconciler confirms full accredited payment only before deadline 
   assert.equal(row.next_reconcile_at,null);assert.ok(row.paid_at);assert.ok(row.financial_evidence);
 });
 
-test('periodic recovery gets paid Order when an old webhook is rejected; local policy rejects but durable polling continues',async()=>{
+test('periodic recovery gets paid Order when an old webhook is rejected; local policy rejects but durable polling continues',async t=>{
   const f=await fixture(),op=await operation(f);await admitted(f,op);
+  selectPrivateRolloutFixture(t,f.localId);
   const orderId=`ORD_${op.id}`,requestId='old-event-request',now=Date.now(),oldTs=String(Math.floor(now/1000)-301);
   const queue=createPetOrderWebhookQueue(pool),handler=createPetOrderWebhookHandler({applicationId:f.ctx.applicationId,
-    environment:'test',secret:SECRET,queue,now:()=>now});
+    environment:'test',secret:SECRET,queue,now:()=>now,scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,
+      local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}});
   let status=0;const response={status(value:number){status=value;return this;},json(){return this;},send(){return this;}} as any;
   const req={get:(name:string)=>name==='x-signature'?webhookSignature(orderId,requestId,oldTs):name==='x-request-id'?requestId:undefined,
     query:{'data.id':orderId},body:{type:'order',data:{id:orderId}}} as any;
@@ -104,15 +107,17 @@ test('creation uncertainty searches persisted reference, associates one match, a
   assert.ok(unresolved.next_reconcile_at);assert.equal(unresolved.checkout_state,'uncertain');assert.equal(emptyCreates,0);
 });
 
-test('webhook generation arriving during remote GET fences old result and leaves immediate recovery due',async()=>{
+test('webhook generation arriving during remote GET fences old result and leaves immediate recovery due',async t=>{
   const f=await fixture(),op=await operation(f);await admitted(f,op);
+  selectPrivateRolloutFixture(t,f.localId);
   let entered!:()=>void,release!:()=>void;const started=new Promise<void>(resolve=>{entered=resolve;}),wait=new Promise<void>(resolve=>{release=resolve;});
   const worker=reconciler(f,op,async()=>{entered();await wait;return snapshot(f,op);});
   const cycle=worker.runCycle(0);await started;
   const orderId=`ORD_${op.id}`,requestId='event-during-get',ts=String(Math.floor(Date.now()/1000));
   const response={status(value:number){assert.equal(value,200);return this;},json(){return this;},send(){return this;}} as any;
   const handler=createPetOrderWebhookHandler({applicationId:f.ctx.applicationId,environment:'test',secret:SECRET,
-    queue:createPetOrderWebhookQueue(pool)});
+    queue:createPetOrderWebhookQueue(pool),scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,
+      local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}});
   await handler({get:(name:string)=>name==='x-signature'?webhookSignature(orderId,requestId,ts):name==='x-request-id'?requestId:undefined,
     query:{'data.id':orderId},body:{type:'order',data:{id:orderId}}} as any,response);
   release();await cycle;

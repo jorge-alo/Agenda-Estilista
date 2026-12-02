@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHmac, randomUUID } from 'node:crypto';
 import { test } from 'node:test';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import type { Request, Response } from 'express';
 import { createPetOrderWebhookHandler } from './webhook.routes';
 import { createPetOrderWebhookQueue, PetWebhookQueueError } from './webhook.service';
@@ -57,12 +58,15 @@ test('invalid, duplicated, mismatched or stale signature inputs fail closed; whi
   assert.equal(resolvePetWebhookSecret({}),null);
 });
 
-test('signed Orders webhook queues only its persisted tenant tuple and increments durable generation',async()=>{
+test('signed Orders webhook queues only its selected tenant tuple and increments durable generation',async t=>{
   const f=await fixture(),op=await operation(f),orderId=`ORD_${op.id}`;
+  selectPrivateRolloutFixture(t,f.localId);
   await q(`UPDATE pet_booking_operations SET order_id=?,create_admitted_at=UTC_TIMESTAMP(3),checkout_state='ready',
     next_reconcile_at=NULL,reconcile_generation=7 WHERE id=? AND local_id=?`,[orderId,op.id,f.localId]);
   const queue=createPetOrderWebhookQueue(pool);
-  const runtime={applicationId:f.ctx.applicationId,environment:'test' as const,secret:SECRET,queue};
+  const runtime={applicationId:f.ctx.applicationId,environment:'test' as const,secret:SECRET,queue,
+    scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},
+      pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}};
   const event=request(orderId,orderId);
   assert.deepEqual(await invoke(runtime,event),{statusCode:200,body:'OK'});
   let row=await state(f,op);assert.equal(row.reconcile_generation,8);assert.ok(row.next_reconcile_at);
@@ -77,12 +81,15 @@ test('signed Orders webhook queues only its persisted tenant tuple and increment
       'x-request-id':event.requestId}};
   assert.deepEqual(await invoke(runtime,wrongTenant),{statusCode:200,body:'OK'});
   row=await state(f,op);assert.equal(row.reconcile_generation,9);
-  assert.equal((await state(foreign,other)).reconcile_generation,1);
+  assert.equal((await state(foreign,other)).reconcile_generation,0);
 });
 
-test('pre-association/unknown or non-order events ACK without deriving a tenant; missing secret is 503',async()=>{
-  const f=await fixture(),op=await operation(f),queue=createPetOrderWebhookQueue(pool),runtime={
-    applicationId:f.ctx.applicationId,environment:'test' as const,secret:SECRET,queue};
+test('pre-association/unknown or non-order events ACK without deriving a tenant; missing secret is 503',async t=>{
+  const f=await fixture(),op=await operation(f);selectPrivateRolloutFixture(t,f.localId);
+  const queue=createPetOrderWebhookQueue(pool),runtime={
+    applicationId:f.ctx.applicationId,environment:'test' as const,secret:SECRET,queue,
+    scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},
+      pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}};
   const unknown=randomUUID(),event=request(unknown,unknown);
   assert.deepEqual(await invoke(runtime,event),{statusCode:200,body:'OK'});
   const otherTopic=request(unknown,unknown,'payment');

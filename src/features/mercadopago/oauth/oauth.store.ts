@@ -5,6 +5,8 @@ import { createOAuthJournal, type OAuthOperation } from './oauth.journal';
 import { authorizeFinancialOrigin, validateFinancialContext } from './oauth.financial-authority';
 import type { OAuthExchangeDiagnostic } from './oauth.types';
 import { hasRequiredOAuthScopes,isOAuthScopeToken } from './oauth.scopes';
+import { assertExclusiveOAuthSeller, assertOAuthRolloutLocal, type OAuthRolloutEnvironment } from './oauth.rollout';
+import { readPetRolloutLocal } from '../../pet/shared/rolloutScope';
 import { MpOAuthError, validateContext as validateAdminContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
   type OAuthCallbackClaim, type OAuthActorContext as OAuthContext, type OAuthContext as AdminContext,
   type FinancialOAuthContext, type MpEnvironment, type OAuthStatus, type VerifiedGrant, type CredentialState,
@@ -107,18 +109,19 @@ function validateExchangedGrant(grant: ExchangedOAuthGrant): string {
 
 // No HTTP, DB singleton, dotenv or scheduler at import. The administrative facade retains
 // membership checks; the financial facade below exposes only origin-bound credential/refresh methods.
-export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher) {
-  return createStore(db, cipher);
+export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
+  rolloutEnv?: OAuthRolloutEnvironment) {
+  return createStore(db, cipher, undefined, rolloutEnv && Object.freeze({ ...rolloutEnv }));
 }
 
 // Only a bound, narrow facade escapes; no arbitrary account/binding/token-read methods.
 export function createFinancialOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
   config: { applicationId: string; environment: MpEnvironment }, localId: number, financialOperationId: string,
-  purpose: FinancialOAuthContext['purpose']) {
+  purpose: FinancialOAuthContext['purpose'], rolloutEnv?: OAuthRolloutEnvironment) {
   const ctx: FinancialOAuthContext = Object.freeze({ ...config, localId, financialOperationId, purpose,
     principal: 'pet_financial_operation', userId: null });
   validateFinancialContext(ctx);
-  const store = createStore(db, cipher, ctx);
+  const store = createStore(db, cipher, ctx, rolloutEnv && Object.freeze({ ...rolloutEnv }));
   return {
     readUsableAccess: (margin: 0 | 300) => store.readUsableAccess(ctx, margin),
     prepareRefresh: () => store.prepareRefresh(ctx),
@@ -131,7 +134,8 @@ export function createFinancialOAuthStore(db: Pick<Pool, 'getConnection'>, ciphe
   };
 }
 
-function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, principal?: FinancialOAuthContext) {
+function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, principal?: FinancialOAuthContext,
+  rolloutEnv?: OAuthRolloutEnvironment) {
   const journal = createOAuthJournal(cipher);
   function validateActor(ctx: OAuthContext) {
     if (!principal) return validateContext(ctx);
@@ -157,18 +161,25 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     let connection: PoolConnection | undefined;
     try {
       connection = await db.getConnection();
+      // Scoped fast reads need current committed exclusivity metadata, not an RR snapshot pinned
+      // by origin lookup. They never take the gate or foreign binding/journal locks.
+      if(rolloutEnv&&!write)await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
       // Same serialization point for binding admission/disconnection; no external I/O under locks.
       const [locals] = await connection.query<RowDataPacket[]>(
-        `SELECT id, (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
+        `SELECT id, slug, business_type, (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
          FROM locales WHERE id = ? ${write ? 'FOR UPDATE' : 'FOR SHARE'}`, [ctx.localId]);
       if (!locals.length) throw new MpOAuthError('NOT_AUTHORIZED');
+      if (rolloutEnv) assertOAuthRolloutLocal(locals[0] as RowDataPacket & { id:number; slug:string; business_type:string }, rolloutEnv);
       if (principal) await authorizeFinancialOrigin(connection, principal);
       else {
         const [actors] = await connection.query<RowDataPacket[]>(
           "SELECT id FROM usuarios WHERE id = ? AND local_id = ? AND rol = 'admin' AND activo = 1 FOR SHARE", [ctx.userId, ctx.localId]);
         if (!actors.length) throw new MpOAuthError('NOT_AUTHORIZED');
       }
+      // Scoped writes use the SAME gate before any account/binding lock; fast reads never touch it.
+      // Protocol/local_test consumers retain their contract; the pilot runtime supplies rollout scope.
+      if (rolloutEnv&&write) await lockGate(connection, ctx);
       const result = await action(connection, Number(locals[0].legacy_configured) === 1);
       if (principal) await authorizeFinancialOrigin(connection, principal);
       await connection.commit();
@@ -207,8 +218,21 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
        FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=? FOR UPDATE`,
       [ctx.applicationId, ctx.environment]);
     const gate = rows[0];
+    // Pilot admission must not recover/quarantine another tenant's historical exchange as a side
+    // effect of status/start/refresh. A stale foreign owner stays blocked for explicit recovery.
+    // Continuations still retain their OWN result and can never release this foreign fence.
+    if (rolloutEnv && gate.phase !== 'idle' && gate.owner_local_id !== ctx.localId) return gate;
     if (gate.phase !== 'idle' && (gate.phase === 'uncertain' || !gate.unexpired)) {
-      if (gate.operation_id) await journal.uncertain(connection, await journal.load(connection, ctx, gate.operation_id), 'mutex_window_elapsed');
+      if (gate.operation_id) {
+        const operation=await journal.load(connection,ctx,gate.operation_id);
+        if(rolloutEnv&&operation.kind==='refresh'){
+          // An old shared refresh is not a pilot admission. A status read must not mutate its
+          // shared account as incidental expiry cleanup; original in-flight evidence still retains.
+          try { await assertExclusiveOAuthSeller(connection,ctx,rolloutEnv,operation.seller_id??undefined); }
+          catch(error){if(error instanceof MpOAuthError&&error.code==='SELLER_CHANGE_UNAVAILABLE')return gate;throw error;}
+        }
+        await journal.uncertain(connection,operation,'mutex_window_elapsed');
+      }
       await releaseGate(connection, ctx, gate);
       return { ...gate, phase: 'idle', owner_local_id: null, owner_attempt_id: null, operation_id: null, unexpired: 0 };
     }
@@ -292,6 +316,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     legacyConfigured: boolean, clock?: { tokenExpiresAt: string; confirmationExpiresAt: string }): Promise<OAuthBinding> {
     const scopes = validateGrant(grant);
     if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
+    if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, grant.sellerId);
     const [history] = await connection.query<BindingRow[]>(`${bindingSelect} ORDER BY b.id DESC LIMIT 1`, scope(ctx));
     // 1B has not established financial closure; never replace a seller, even after local unlink.
     if (history.length && history[0].seller_id !== grant.sellerId) throw new MpOAuthError('SELLER_CHANGE_UNAVAILABLE');
@@ -517,6 +542,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
              AND a.expires_at>TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)) FOR SHARE`,
            [...scope(ctx), ...selected.args, marginSeconds]);
         if (!secrets.length) return null;
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, secrets[0].seller_id as string, false);
         if (principal) {
           const [valid] = await connection.query<RowDataPacket[]>(
             'SELECT CAST(? AS DATETIME(3))>TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)) AS valid',
@@ -542,12 +568,28 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       });
     },
 
-    prepareRefresh(ctx: OAuthContext): Promise<{ status: 'ready' } | { status: 'prepared'; operationId: string }> {
+    async prepareRefresh(ctx: OAuthContext): Promise<{ status: 'ready' } | { status: 'prepared'; operationId: string }> {
+      if(rolloutEnv){
+        // A fresh credential is a read, not refresh admission. Finish this transaction before
+        // acquiring gate X on the slow path: never promote account S -> gate X.
+        const ready=await run(ctx,false,async(connection,legacyConfigured)=>{
+          if(legacyConfigured)throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
+          const selected=target(ctx);
+          const [rows]=await connection.query<BindingRow[]>(`${bindingSelect}${selected.sql} FOR SHARE`,[...scope(ctx),...selected.args]);
+          if(!rows.length)throw new MpOAuthError('NOT_FOUND');
+          if(Number(rows[0].affected))throw new MpOAuthError(Number(rows[0].impact_review)?'EXCHANGE_REVIEW_REQUIRED':'AUTHORIZATION_BUSY');
+          if(statusOf(rows[0])!=='ready')return false;
+          await assertExclusiveOAuthSeller(connection,ctx,rolloutEnv,rows[0].seller_id,false);
+          return true;
+        });
+        if(ready)return {status:'ready'};
+      }
       return run(ctx, true, async (connection, legacyConfigured) => {
         if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
         const selected = target(ctx);
         const [snapshot] = await connection.query<BindingRow[]>(`${bindingSelect}${selected.sql}`, [...scope(ctx), ...selected.args]);
         if (!snapshot.length) throw new MpOAuthError('NOT_FOUND');
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, snapshot[0].seller_id);
         if (Number(snapshot[0].affected)) throw new MpOAuthError(Number(snapshot[0].impact_review) ? 'EXCHANGE_REVIEW_REQUIRED' : 'AUTHORIZATION_BUSY');
         if (statusOf(snapshot[0]) === 'ready') return { status: 'ready' as const }; // No gate, even when another seller is quarantined.
         const gate = await lockGate(connection, ctx);
@@ -590,6 +632,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
           [op.account_id, op.binding_id, ...scope(ctx)]);
         if (!accounts.length || accounts[0].credential_revision !== op.base_revision) throw new MpOAuthError('REVISION_CONFLICT');
         const row = accounts[0];
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, row.seller_id);
         let refreshToken: string | undefined;
         let failure: 'CREDENTIAL_UNAVAILABLE' | 'RECONNECT_REQUIRED' | undefined;
         try {
@@ -632,6 +675,10 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       return operationRun(ctx, operationId, async (connection, gate, op) => {
         if (op.kind !== 'refresh') throw new MpOAuthError('INVALID_INPUT');
         if (op.state === 'committed') return; // Lost commit acknowledgement: local replay is a no-op.
+        if (rolloutEnv) {
+          assertOAuthRolloutLocal(await readPetRolloutLocal(connection, ctx.localId, rolloutEnv, true), rolloutEnv);
+          await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, op.seller_id ?? undefined);
+        }
         checkOperationOwner(ctx, gate, op);
         if (op.state !== 'result_retained' || !op.verified_at || gate.phase !== 'exchanging' || !gate.unexpired) throw new MpOAuthError('EXCHANGE_REVIEW_REQUIRED');
         const retained = journal.readResult(op);
@@ -889,6 +936,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         const blocked = gateError(await lockGate(connection, ctx));
         if (blocked) throw new MpOAuthError(blocked);
         const binding = await bindingById(connection, ctx, bindingId);
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, binding.sellerId);
         await requireUnaffected(connection, ctx, binding.sellerId);
         const [rows] = await connection.query<AccountRow[]>(
           `SELECT a.id, a.credentials_ciphertext, a.credential_revision FROM mp_oauth_accounts a
@@ -912,6 +960,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     createAttempt(ctx: OAuthContext, redirectUri: string) {
       return run(ctx, true, async (connection, legacyConfigured) => {
         if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv);
         await expireLocalAttempts(connection, ctx);
         const [inProgress] = await connection.query<RowDataPacket[]>(
           `SELECT id FROM mp_oauth_attempts WHERE local_id = ? AND application_id = ? AND environment = ?
@@ -960,6 +1009,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
       } finally { lookup?.release(); }
       const result = await run(ctx, true, async connection => {
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv);
         const gate = await lockGate(connection, ctx);
         const [rows] = await connection.query<AttemptRow[]>(
           `SELECT id,state_hash,verifier_ciphertext,redirect_uri
@@ -1003,10 +1053,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       status: 'denied' | 'failed' = 'denied',expectedRedirectUri?:string): Promise<{ attemptId: number; context: OAuthContext }> {
       if (!validMpId(applicationId) || !['test', 'production'].includes(environment)) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
       const hash = stateHash(state);
-      let connection: PoolConnection | undefined;
-      try {
-        connection = await db.getConnection();
-        await connection.beginTransaction();
+      const reject = async (connection: PoolConnection) => {
         const [rows] = await connection.query<AttemptRow[]>(
           `SELECT id, local_id, actor_user_id,redirect_uri FROM mp_oauth_attempts
            WHERE application_id = ? AND environment = ? AND state_hash = ? AND callback_status = 'pending'
@@ -1022,9 +1069,25 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
            WHERE id = ? AND local_id = ? AND callback_status = 'pending' AND consumed_at IS NULL`,
           [status, row.id, row.local_id]);
         if (updated.affectedRows !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
-        await connection.commit();
         return { attemptId: row.id, context: { localId: row.local_id, userId: row.actor_user_id,
           applicationId, environment } };
+      };
+      let connection: PoolConnection | undefined;
+      try {
+        connection = await db.getConnection();
+        if (rolloutEnv) {
+          // Resolve state without locking an attempt before its local. Recheck the full state under local X.
+          const [refs] = await connection.query<AttemptRow[]>(`SELECT local_id,actor_user_id FROM mp_oauth_attempts
+            WHERE application_id=? AND environment=? AND state_hash=?`, [applicationId, environment, hash]);
+          if (refs.length !== 1) throw new MpOAuthError('ATTEMPT_UNAVAILABLE');
+          const ctx = { localId: refs[0].local_id, userId: refs[0].actor_user_id, applicationId, environment };
+          connection.release(); connection = undefined;
+          return await run(ctx, true, reject);
+        }
+        await connection.beginTransaction();
+        const result = await reject(connection);
+        await connection.commit();
+        return result;
       } catch (error: unknown) {
         try { await connection?.rollback(); } catch { /* Keep sanitized callback failure. */ }
         throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
@@ -1036,6 +1099,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         if (!validId(attemptId)) throw new MpOAuthError('INVALID_INPUT');
         const scopes = validateExchangedGrant(grant);
         if (legacyConfigured) throw new MpOAuthError('LEGACY_REQUIRES_REVIEW');
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, grant.sellerId);
         const gate = await lockGate(connection, ctx);
         const [rows] = await connection.query<AttemptRow[]>(
           `SELECT id,state_hash,callback_status,exchange_fence,
@@ -1115,6 +1179,8 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
         if (!rows.length) return { status: 'blocked' as const, code: 'ATTEMPT_UNAVAILABLE' };
         const row = rows[0];
         if(expectedRedirectUri!==undefined&&row.redirect_uri!==expectedRedirectUri)return{status:'blocked' as const,code:'ATTEMPT_UNAVAILABLE'};
+        // An exclusivity/scope rejection must NOT discard a retained pair via block()/journal.finish.
+        if (rolloutEnv) await assertExclusiveOAuthSeller(connection, ctx, rolloutEnv, row.pending_seller_id ?? undefined);
         const pendingCiphertext = row.pending_grant_ciphertext;
         const sellerId = row.pending_seller_id;
         const pendingScopes = row.pending_scopes;

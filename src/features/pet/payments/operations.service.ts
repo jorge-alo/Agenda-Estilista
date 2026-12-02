@@ -1,6 +1,8 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { pool } from '../../../config/db';
 import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt';
+import { isPetRolloutLocal } from '../shared/rolloutScope';
+import { resolvePetFinancialPolicy, financialScopeFilter, type FinancialOperationScope } from './financial.policy';
 
 export class PaymentOperationError extends Error {
   constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
@@ -80,7 +82,8 @@ async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:Poo
   const connection=await pool.getConnection();
   try{
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
-    const [local]=await connection.query<RowDataPacket[]>(`SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
+    const [local]=await connection.query<RowDataPacket[]>(`SELECT id,slug,business_type FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
+    if(local.length!==1||!isPetRolloutLocal(local[0] as RowDataPacket & {id:number;slug:string;business_type:string}))throw notFound();
     const [user]=await connection.query<RowDataPacket[]>("SELECT id FROM usuarios WHERE id=? AND local_id=? AND rol='admin' AND activo=1 FOR SHARE",[actor.userId,actor.localId]);
     if(local.length!==1||user.length!==1)throw new PaymentOperationError(403,'FORBIDDEN');
     const value=await fn(connection);await connection.commit();return value;
@@ -149,7 +152,16 @@ export async function requestPaymentReconciliation(actor:PaymentActor,value:unkn
   const operationId=id(value);
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==0)throw invalid();
   return authorized(actor,true,async connection=>{
+    let executionScope:FinancialOperationScope|undefined;
+    try { const policy=resolvePetFinancialPolicy(process.env);
+      if(policy.profile==='production_pilot'&&policy.executionEnabled&&policy.scope.local?.localId===actor.localId)executionScope=policy.scope;
+    } catch { /* Missing/invalid configuration never writes queue work. */ }
+    if(!executionScope?.pilot)throw new PaymentOperationError(409,'PET_INTEGRATION_UNAVAILABLE');
     const row=await locked(connection,actor.localId,operationId),clock=await receiptClock(connection);
+    const filter=financialScopeFilter(executionScope,'');
+    const [eligible]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+      AND deposit_required=1 AND ${filter.sql} FOR SHARE`,[operationId,actor.localId,...filter.values]);
+    if(eligible.length!==1)throw notFound();
     const next=iso(row.next),attempt=iso(row.last_attempt),claim=iso(row.claim),live=claim!==null&&claim>clock;
     const backoff=Boolean(row.last_error_code&&next&&next>clock),pending=next!==null&&next<=clock;
     if(!live&&!backoff&&!pending)await connection.query(`UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3),
