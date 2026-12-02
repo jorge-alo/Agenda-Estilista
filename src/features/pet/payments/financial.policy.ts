@@ -1,0 +1,138 @@
+import { localOAuthDatabaseConfigured } from '../../mercadopago/oauth/oauth.config';
+import { validId, validMpId, type MpEnvironment } from '../../mercadopago/oauth/oauth.types';
+import { inspectLocalFinancialConfiguration } from './financial.configuration';
+import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
+
+type Environment = Readonly<Record<string, string | undefined>>;
+export type PetBookingMode = 'pilot_compatible' | 'required';
+export function resolvePetBookingMode(env: Environment): PetBookingMode {
+  const mode = env.PET_BOOKING_MODE ?? 'pilot_compatible';
+  if (mode !== 'pilot_compatible' && mode !== 'required') throw new PetFinancialConfigurationError();
+  return mode;
+}
+export interface FinancialOperationScope {
+  readonly applicationId: string;
+  readonly environment: MpEnvironment;
+  readonly local?: Readonly<{ localId: number; bindingId: number; sellerId: string }>;
+  readonly pilot?: Readonly<{ clienteId: number; slug: 'pelu2'; amount: string }>;
+}
+export interface ProductionPilotContract {
+  readonly localId: number; readonly clienteId: number; readonly bindingId: number;
+  readonly sellerId: string; readonly applicationId: string; readonly slug: 'pelu2';
+  readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: 1;
+}
+export interface PilotBookingContext { localId: number; clienteId: number; slug: string }
+export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
+  | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>
+  | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: false;
+      scope: FinancialOperationScope; pilot: ProductionPilotContract; predeploy: 'blocked' }>
+  | Readonly<{ profile: 'reconciliation'; executionEnabled: true; creationEnabled: false; scope: FinancialOperationScope }>;
+
+export class PetFinancialConfigurationError extends Error {
+  constructor() { super('PET_FINANCIAL_CONFIGURATION_UNAVAILABLE'); }
+}
+
+function configuredId(value: string | undefined): number {
+  if (!value || !/^[1-9][0-9]*$/.test(value) || !validId(Number(value))) throw new PetFinancialConfigurationError();
+  return Number(value);
+}
+
+/** IDs are operator-supplied metadata, never inferred from OAuth test fixtures or a request body. */
+export function resolveProductionPilotContract(env: Environment): ProductionPilotContract {
+  const applicationId=env.MP_DEPOSITS_CLIENT_ID,sellerId=env.PET_FINANCIAL_PILOT_SELLER_ID;
+  const amount=env.PET_FINANCIAL_PILOT_AMOUNT,startsAt=env.PET_FINANCIAL_PILOT_STARTS_AT,endsAt=env.PET_FINANCIAL_PILOT_ENDS_AT;
+  const instant=(value:string|undefined):value is string=>typeof value==='string'
+    && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString()===value;
+  if(env.PET_FINANCIAL_PROFILE!=='production_pilot'||env.NODE_ENV!=='production'
+    ||(env.MP_DEPOSITS_LOCAL_SANDBOX!==undefined&&env.MP_DEPOSITS_LOCAL_SANDBOX!=='false')
+    ||env.MP_DEPOSITS_ENVIRONMENT!=='production'||resolvePetBookingMode(env)!=='pilot_compatible'
+    ||!validMpId(applicationId)||!validMpId(sellerId)||!amount||!/^(0|[1-9]\d{0,7})\.\d{2}$/.test(amount)||amount==='0.00'
+    ||!instant(startsAt)||!instant(endsAt)||endsAt<=startsAt)throw new PetFinancialConfigurationError();
+  const localId=resolvePetRolloutLocalId(env);
+  if(localId===null)throw new PetFinancialConfigurationError();
+  return Object.freeze({localId,
+    clienteId:configuredId(env.PET_FINANCIAL_PILOT_CLIENT_ID),bindingId:configuredId(env.PET_FINANCIAL_PILOT_BINDING_ID),
+    sellerId,applicationId,slug:'pelu2',amount,startsAt,endsAt,operationLimit:1});
+}
+
+/** Narrow contextual selection; no feature flag supplied by the customer and no global required mode. */
+export function isProductionPilotParticipant(env: Environment, context: PilotBookingContext | undefined): boolean {
+  return env.PET_FINANCIAL_PROFILE==='production_pilot'&&!!context
+    && isPetRolloutLocal({id:context.localId,slug:context.slug,business_type:'PET_GROOMING'},env)
+    && String(context.clienteId)===env.PET_FINANCIAL_PILOT_CLIENT_ID;
+}
+
+/** Pure process configuration. Local execution requires an explicit opt-in; production creation stays closed. */
+export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy {
+  const profile = env.PET_FINANCIAL_PROFILE ?? (env.PET_FINANCIAL_RECONCILIATION_ENABLED === 'true' ? 'reconciliation' : 'disabled');
+  const execution = env.PET_FINANCIAL_LOCAL_EXECUTION_ENABLED;
+  if ((execution !== undefined && !['true','false'].includes(execution)) || (execution === 'true' && profile !== 'local_test')) {
+    throw new PetFinancialConfigurationError();
+  }
+  if (profile === 'disabled') {
+    if (env.PET_FINANCIAL_RECONCILIATION_ENABLED === 'true') throw new PetFinancialConfigurationError();
+    return Object.freeze({ profile, executionEnabled: false, creationEnabled: false });
+  }
+  if(profile==='production_pilot'){
+    const pilot=resolveProductionPilotContract(env),reconciliation=env.PET_FINANCIAL_RECONCILIATION_ENABLED;
+    const creation=env.PET_FINANCIAL_PILOT_CREATION_ENABLED;
+    if((reconciliation!==undefined&&!['true','false'].includes(reconciliation))
+      ||(creation!==undefined&&creation!=='false'))throw new PetFinancialConfigurationError();
+    // Stage 1 intentionally cannot open production creation. A future predeploy decision is code-reviewed,
+    // not an environment bypass. Reconciliation is independent of dates, amount settings and creation OFF.
+    return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:false,predeploy:'blocked',pilot,
+      scope:Object.freeze({applicationId:pilot.applicationId,environment:'production' as const,
+        local:Object.freeze({localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId}),
+        pilot:Object.freeze({clienteId:pilot.clienteId,slug:pilot.slug,amount:pilot.amount})})});
+  }
+  const applicationId = env.MP_DEPOSITS_CLIENT_ID, environment = env.MP_DEPOSITS_ENVIRONMENT;
+  if (!validMpId(applicationId) || (environment !== 'production' && environment !== 'test')) throw new PetFinancialConfigurationError();
+  if (profile === 'local_test') {
+    const sellerId = env.PET_FINANCIAL_LOCAL_SELLER_ID;
+    if (env.MP_DEPOSITS_LOCAL_SANDBOX !== 'true' || !localOAuthDatabaseConfigured(env)
+      || environment !== 'production' || (env.PET_FINANCIAL_RECONCILIATION_ENABLED !== undefined && env.PET_FINANCIAL_RECONCILIATION_ENABLED !== 'false')
+      || !validMpId(sellerId)) {
+      throw new PetFinancialConfigurationError();
+    }
+    const local = Object.freeze({ localId: configuredId(env.PET_FINANCIAL_LOCAL_ID),
+      bindingId: configuredId(env.PET_FINANCIAL_LOCAL_BINDING_ID), sellerId });
+    const configuration = inspectLocalFinancialConfiguration(env);
+    if (execution === 'true' && !configuration.configurationReady) throw new PetFinancialConfigurationError();
+    return Object.freeze({ profile, executionEnabled: configuration.executionAuthorized, creationEnabled: configuration.creationAuthorized,
+      scope: Object.freeze({ applicationId, environment, local }) });
+  }
+  // A development runtime cannot use the production composition to bypass local seller restrictions.
+  if (profile !== 'reconciliation' || env.NODE_ENV !== 'production' || env.MP_DEPOSITS_LOCAL_SANDBOX === 'true'
+    || env.PET_FINANCIAL_RECONCILIATION_ENABLED !== 'true') throw new PetFinancialConfigurationError();
+  return Object.freeze({ profile, executionEnabled: true, creationEnabled: false, scope: Object.freeze({ applicationId, environment }) });
+}
+
+/** Only static aliases, values always parameterized. Used in discovery AND before claims. */
+export function financialScopeFilter(scope: FinancialOperationScope | undefined, alias: '' | 'o' = 'o') {
+  const prefix = alias ? `${alias}.` : '';
+  if (!scope) return { sql: '1=1', values: [] as (string | number)[] };
+  const values: (string | number)[] = [scope.applicationId, scope.environment];
+  let sql = `${prefix}application_id=? AND ${prefix}environment=?`;
+  if (scope.local) {
+    sql += ` AND ${prefix}local_id=? AND ${prefix}binding_id=? AND ${prefix}seller_id=?`;
+    values.push(scope.local.localId, scope.local.bindingId, scope.local.sellerId);
+  }
+  if(scope.pilot){
+    sql+=` AND ${prefix}cliente_original_id=? AND ${prefix}amount=? AND ${prefix}currency='ARS'
+      AND ${prefix}create_admitted_at IS NOT NULL
+      AND ${prefix}local_id IN (SELECT id FROM locales WHERE slug=? AND business_type='PET_GROOMING')`;
+    values.push(scope.pilot.clienteId,scope.pilot.amount,scope.pilot.slug);
+  }
+  return { sql, values };
+}
+
+export function matchesFinancialScope(scope: FinancialOperationScope, row: {
+  local_id: number; application_id: string; environment: string; binding_id: number; seller_id: string;
+  cliente_original_id?: number; amount?: string;
+}): boolean {
+  return row.application_id === scope.applicationId && row.environment === scope.environment
+    && (!scope.local || (row.local_id === scope.local.localId && row.binding_id === scope.local.bindingId
+       && row.seller_id === scope.local.sellerId))
+    && (!scope.pilot||(row.cliente_original_id===scope.pilot.clienteId&&row.amount===scope.pilot.amount));
+}

@@ -1,26 +1,28 @@
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { PetDepositSettingsError, type PetDepositSettings, type PetDepositSettingsWrite } from "./settings.types";
-import { oauthMetadataScope,readLocalOAuthMetadata } from '../../mercadopago/oauth/oauth.metadata';
+import { readDepositIntegration } from './booking.policy';
+import { isPetRolloutLocal } from '../shared/rolloutScope';
 
 interface LocalRow extends RowDataPacket {
+  id: number;
+  slug: string;
   business_type: string;
   pet_deposit_enabled: number;
   pet_deposit_amount: string | null;
+  legacy_configured: number;
 }
 
 async function estado(connection:PoolConnection,localId:number,row:LocalRow):Promise<PetDepositSettings> {
+  const saved={pet_deposit_enabled:row.pet_deposit_enabled===1,pet_deposit_amount:row.pet_deposit_amount,currency:'ARS' as const};
+  if(!isPetRolloutLocal(row))return {...saved,mpConfigured:row.legacy_configured===1};
   // Missing central scope is an operational/configuration blocker, not a request to fall back
   // to another application/environment or a manually stored token. Never claim money readiness here.
-  const scope=oauthMetadataScope(process.env);
-  const link=scope?await readLocalOAuthMetadata(connection,localId,scope):null;
+  const integration=await readDepositIntegration(connection,localId);
   return {
-    pet_deposit_enabled: row.pet_deposit_enabled === 1,
-    pet_deposit_amount: row.pet_deposit_amount,
-    currency: "ARS",
-    mpConfigured:link?.linked??false,
-    depositReadiness:!scope?'integration_unavailable':!link?.linked?'not_linked'
-      :!link.metadataAvailable?'credential_unavailable':'integration_unavailable',
+    ...saved,
+    mpConfigured:integration.mpConfigured,
+    depositReadiness:integration.readiness,
   };
 }
 
@@ -32,8 +34,9 @@ function localPet(rows: LocalRow[]): LocalRow {
   return rows[0];
 }
 
-const selectLocal = `SELECT business_type, pet_deposit_enabled, pet_deposit_amount
-                     FROM locales WHERE id = ?`;
+const selectLocal = `SELECT business_type, pet_deposit_enabled, pet_deposit_amount,
+                      id, slug, (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
+                      FROM locales WHERE id = ?`;
 
 export async function obtener(localId: number): Promise<PetDepositSettings> {
   const connection=await pool.getConnection();

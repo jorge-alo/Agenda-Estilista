@@ -53,8 +53,32 @@ ejecutar automáticamente todos los SQL de esta carpeta.
 - Aplicada solo Docker. Cambia coordinación en código: el gate es mutex corto de TODOS los token
   POST; unknown es advisory y seller conserva afectación en journal. Ver arquitectura §29.5 y DB §33.
   Los fences no cancelan HTTP ni garantizan exclusión remota frente a procesos pausados antes del envío.
-- **Pendiente antes de despliegue:** validar la cadena completa 002–008 desde esquema pre-OAuth limpio
-  y aislado, verificando DDL y preservación de datos. Esta aplicación local de 008 no sustituye esa prueba.
+- **Validación predeploy aislada (2026-11-30):** cadena completa 002–008 más `20261023_001`,
+  `20261127_001/002` y `20261129_001` aplicada y verificada desde un baseline pre-OAuth reconstruido
+  (26 tablas/7 triggers, sin objetos target) en `agenda_pet_predeploy_verify`, MySQL 8.4.11,
+  `--network none`. 11/11 migraciones aplicadas con fixtures de backfill; tablas, columnas, índices,
+  FKs, CHECKs y triggers comprobados. Contenedor eliminado. **No sustituye** el inventario ni la
+  validación sobre el esquema existente/productivo, y no autoriza Railway. Detalle: DB §39.
 
 Aplicadas solo en `agenda_mysql / agenda_db`. No aplicar en Railway sin aprobación separada.
 Detalle, precondiciones, evidencia y rollback no destructivo: `../../docs/database.md` §29.
+
+## 20261129 — diagnóstico durable de Orders (validado solo en contenedor aislado)
+
+- `20261129_001_pet_financial_diagnostics.sql` crea solo `pet_financial_attempt_events` y dos triggers
+  de inmutabilidad. Requiere `20261127_002` y su UNIQUE `(id,local_id)`; no hace ALTER/backfill de
+  operaciones ni escribe sus payloads/claves. FK tenant-aware con CASCADE solo desde la operación.
+- Un slot generado desde kind/phase impide dos eventos started de creación por operación. No depende
+  de columnas de la FK: MySQL 8.4 rechaza CASCADE con esa dependencia de una columna generada.
+- Validación: MySQL 8.4.11 en `agenda_pet_diag_verify`, puerto loopback 3308, clonado SOLO DDL de
+  `agenda_mysql`. No se aplicó a agenda_mysql/agenda_db ni a Railway. 5 CHECK, 1 FK, unicidad de
+  creación, triggers anti-UPDATE/DELETE y limpieza por cascada verificados con fixtures propios.
+- `npm run test:pet-financial-diagnostics` requiere ese contenedor aislado con esquema base sin esta
+  migración (no datos copiados). El preload verifica nombre/imagen/host/puerto antes de inyectar pool;
+  el test valida ese marcador antes de aplicar únicamente este SQL. No usar el preload general.
+- No volver a aplicar sobre estado completo/parcial. Aplicada solo a `agenda_mysql / agenda_db` local
+  el 2026-11-29 bajo autorización explícita. Instalación completa: tabla, 5 CHECK, 1 FK, 1 UNIQUE y
+  2 triggers; sin eventos iniciales ni backfill. Huella de la operación original inalterada.
+  Ejecución/consultas financieras y scheduler siguen OFF. No repetir. Ante rollback, conservar el
+  journal; no borrar evidencia para reintentar una creación.
+  Diseño/evidencia: `../../docs/database.md` §38 y arquitectura §28.19.

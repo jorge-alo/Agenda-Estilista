@@ -48,8 +48,8 @@ export interface OpcionesReservaExtra {
 export interface OpcionesReserva {
   servicios: OpcionesReservaServicio[];
   extras: OpcionesReservaExtra[];
-  bookingContract:{version:1;idempotencyRequired:false};
-  deposit:{required:false;amount:null;currency:'ARS';available:true};
+  bookingContract?:{version:1;idempotencyRequired:boolean};
+  deposit?:{required:boolean;amount:string|null;currency:'ARS';available:boolean};
 }
 
 function idBody(value: unknown): value is number {

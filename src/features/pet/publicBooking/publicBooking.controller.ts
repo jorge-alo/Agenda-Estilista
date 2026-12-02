@@ -4,6 +4,9 @@ import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreaci
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { PetSessionRequestError } from '../session/session.types';
+import { assertPublicBookingKey } from '../payments/booking.policy';
+import { pool } from '../../../config/db';
+import { isPetRolloutLocal, readPetRolloutLocal } from '../shared/rolloutScope';
 
 export async function recibo(req:Request,res:Response,next:NextFunction):Promise<void>{
   res.set('Cache-Control','no-store');
@@ -25,10 +28,11 @@ export async function obtener(req: Request, res: Response, next: NextFunction): 
       return;
     }
     const mascotaId = validarMascotaId(req.params.mascotaId);
-    const opciones = await obtenerOpcionesReserva(context.localId, context.clienteId, mascotaId);
+    const opciones = await obtenerOpcionesReserva(context.localId, context.clienteId, mascotaId,
+      typeof req.params.slug==='string'?req.params.slug:undefined);
     res.status(200).json(opciones);
   } catch (error: unknown) {
-    if (error instanceof PublicBookingError) {
+    if (error instanceof PublicBookingError || error instanceof BookingOperationError) {
       res.status(error.status).json({ error: error.code });
       return;
     }
@@ -65,7 +69,10 @@ export async function crear(req: Request, res: Response, next: NextFunction): Pr
       res.status(401).json({ error: "PET_SESSION_INVALID" });
       return;
     }
-    const requestKey = optionalBookingKey(req.headers["idempotency-key"]);
+    const rollout = isPetRolloutLocal(await readPetRolloutLocal(pool,context.localId));
+    // Legacy ignored this header, including malformed values. It must not opt another tenant in.
+    const requestKey = rollout ? optionalBookingKey(req.headers["idempotency-key"]) : undefined;
+    assertPublicBookingKey(requestKey,{...context,slug});
     const seleccion = validarCreacionPublica(req.body);
     if (requestKey) {
       const result = await crearReservaPublicaIdempotente(context, slug, seleccion, requestKey);

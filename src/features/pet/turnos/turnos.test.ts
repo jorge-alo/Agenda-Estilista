@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { request, type Server } from "node:http";
 import { after, before, beforeEach, test, type TestContext } from "node:test";
@@ -12,11 +12,13 @@ import { TurnosRouter } from "../../turnos/turnos.routes";
 import type { TurnoPetCreado } from "./turnos.types";
 import { contextoTemporalArgentina } from "../disponibilidad/disponibilidad.service";
 import { horaAMinutos, minutosAHora } from "../disponibilidad/disponibilidad.engine";
+import { insertDepositBookingOperation, prepareDepositOperation } from '../payments/bookingOperation';
 
 const secret = "PET08B1_TEST_ONLY";
 const fecha = "2099-10-20";
 const dia = new Date(Date.UTC(2099, 9, 20)).getUTCDay();
 const locales: number[] = [];
+const holdAccounts: number[] = [];
 let localId = 0;
 let otroLocal = 0;
 let beautyLocal = 0;
@@ -191,6 +193,45 @@ async function turnoExistente(hora: string, horaFin: string, estado: string | nu
   return result.insertId;
 }
 
+/** Owned local fixtures only. Never resolve credentials, dispatch Orders or start schedulers. */
+async function turnoPendienteCoherente(hora: string, horaFin: string, alta: number, fechaTurno = fecha): Promise<number> {
+  const turnoId = await turnoExistente(hora, horaFin, 'pendiente_pago', alta, fechaTurno);
+  const applicationId = `8${BigInt(`0x${randomBytes(10).toString('hex')}`).toString()}`;
+  const [account] = await pool.query<ResultSetHeader>(`INSERT INTO mp_oauth_accounts
+    (application_id,environment,seller_id,credentials_ciphertext,scopes,credential_revision,credential_updated_at,expires_at,created_at)
+    VALUES (?,'production','123','FIXTURE_NO_CREDENTIAL','read write offline_access',1,UTC_TIMESTAMP(3),
+      TIMESTAMPADD(DAY,1,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3))`, [applicationId]);
+  holdAccounts.push(account.insertId);
+  const [binding] = await pool.query<ResultSetHeader>(`INSERT INTO mp_oauth_bindings
+    (local_id,account_id,application_id,environment,connected_by,connected_at)
+    VALUES (?,?,?,'production',1,UTC_TIMESTAMP(3))`, [localId,account.insertId,applicationId]);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [locals] = await connection.query<(RowDataPacket & {slug:string})[]>('SELECT slug FROM locales WHERE id=? FOR UPDATE',[localId]);
+    await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[turnoId,localId]);
+    const prepared = await prepareDepositOperation(connection,locals[0].slug,'1.00',{
+      applicationId,environment:'production',accountId:account.insertId,bindingId:binding.insertId,sellerId:'123',
+    },'https://fixture.test','local_test');
+    await connection.query('UPDATE turnos SET pet_deposit_expires_at=? WHERE id=? AND local_id=?',[prepared.expires,turnoId,localId]);
+    const receipt = await insertDepositBookingOperation(connection,localId,clienteId,turnoId,randomUUID(),Buffer.alloc(32),prepared);
+    assert.equal(receipt.estado,'pendiente_pago');
+    assert.equal(receipt.deposit.expiresAt,prepared.expires.replace(' ','T').replace(/(\.\d{3})\d{3}$/,'$1Z'));
+    await connection.commit();
+    return turnoId;
+  } catch (error) { await connection.rollback(); throw error; }
+  finally { connection.release(); }
+}
+
+async function limpiarRetencionesFixture(): Promise<void> {
+  for (const accountId of holdAccounts) {
+    await pool.query('DELETE FROM pet_booking_operations WHERE local_id=? AND account_id=?',[localId,accountId]);
+    await pool.query('DELETE FROM mp_oauth_bindings WHERE local_id=? AND account_id=?',[localId,accountId]);
+    await pool.query('DELETE FROM mp_oauth_accounts WHERE id=?',[accountId]);
+  }
+  holdAccounts.length = 0;
+}
+
 async function crearTurnoLocal(
   targetLocal: number,
   pet: number,
@@ -258,6 +299,7 @@ before(async () => {
 beforeEach(async t => {
   assert.ok("mock" in t);
   t.mock.property(process, "env", { JWT_SECRET: secret });
+  await limpiarRetencionesFixture();
   await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id IS NOT NULL", [localId]);
   await pool.query("DELETE FROM turnos WHERE local_id IN (?, ?) AND cliente_nombre = 'PET08B.4 fixture'", [localId, beautyLocal]);
   await pool.query("DELETE FROM estilistas WHERE local_id IN (?, ?) AND nombre = 'PET08B.4 stylist'", [localId, beautyLocal]);
@@ -285,6 +327,7 @@ after(async () => {
   try { if (server) await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
   catch (error) { errors.push(error); }
   try {
+    await limpiarRetencionesFixture();
     for (const id of locales) {
       await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id IS NOT NULL", [id]);
       await pool.query("DELETE FROM turnos WHERE local_id = ? AND cliente_nombre = 'PET08B.4 fixture'", [id]);
@@ -420,11 +463,14 @@ test("bloqueo parcial y completo impiden reservar, sin filas parciales", async (
   assert.equal(await totalTurnos(), 0);
 });
 
-test("solo activo solapado bloquea capacidad física; otros estados no", async () => {
+test("activo y pendiente vigente solapados bloquean capacidad física; estados finales no", async () => {
   for (const estado of ["activo", "pendiente_pago", "cancelado", "completado"] as const) {
-    await turnoExistente("09:30", "10:30", estado, 0);
+    if (estado === 'pendiente_pago') await turnoPendienteCoherente('09:30','10:30',0);
+    else await turnoExistente("09:30", "10:30", estado, 0);
     const response = await post();
-    assert.equal(response.status, estado === "activo" ? 409 : 201, estado);
+    assert.equal(response.status, estado === "activo" || estado === 'pendiente_pago' ? 409 : 201, estado);
+    if (estado === 'activo' || estado === 'pendiente_pago') assert.equal(response.data.code,'PET_SLOT_UNAVAILABLE');
+    await limpiarRetencionesFixture();
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localId, mascotaId]);
   }
 });
@@ -574,9 +620,12 @@ test("MIN_GAP respeta completado y pendiente high-demand por snapshot y omite ca
   await pool.query("UPDATE mascotas SET alta_exigencia = 1 WHERE id = ?", [mascotaId]);
   await settings("MIN_GAP", 30);
   for (const estado of ["completado", "pendiente_pago", "cancelado"] as const) {
-    await turnoExistente("08:30", "09:00", estado, 1);
+    if (estado === 'pendiente_pago') await turnoPendienteCoherente('08:30','09:00',1);
+    else await turnoExistente("08:30", "09:00", estado, 1);
     const response = await post();
     assert.equal(response.status, estado === "cancelado" ? 201 : 409, estado);
+    if (estado !== 'cancelado') assert.equal(response.data.code,'PET_SLOT_UNAVAILABLE');
+    await limpiarRetencionesFixture();
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localId, mascotaId]);
   }
 });
@@ -588,9 +637,12 @@ test("MAX_PER_DAY cuenta completado y pendiente por snapshot y no cancelado; set
   assert.equal(noSettings.data.code, "PET_HIGH_DEMAND_SETTINGS_REQUIRED");
   await settings("MAX_PER_DAY", 1);
   for (const estado of ["completado", "pendiente_pago", "cancelado"] as const) {
-    await turnoExistente("08:30", "09:00", estado, 1);
+    if (estado === 'pendiente_pago') await turnoPendienteCoherente('08:30','09:00',1);
+    else await turnoExistente("08:30", "09:00", estado, 1);
     const response = await post();
     assert.equal(response.status, estado === "cancelado" ? 201 : 409, estado);
+    if (estado !== 'cancelado') assert.equal(response.data.code,'PET_SLOT_UNAVAILABLE');
+    await limpiarRetencionesFixture();
     await pool.query("DELETE FROM turnos WHERE local_id = ? AND mascota_id = ?", [localId, mascotaId]);
   }
   assert.equal(await totalTurnos(), 0);
@@ -971,10 +1023,14 @@ test("turno inexistente, BEAUTY o de otro local se oculta como 404", async () =>
 
 test("solo un turno activo se reprograma; pendiente, cancelado y completado devuelven 409", async () => {
   for (const state of ["pendiente_pago", "cancelado", "completado"] as const) {
-    const id = await turnoExistente("09:00", "10:00", state, 0);
+    const id = state === 'pendiente_pago' ? await turnoPendienteCoherente('09:00','10:00',0)
+      : await turnoExistente("09:00", "10:00", state, 0);
     const response = await patchTurno(id, { fecha, hora: "10:00" });
     assert.equal(response.status, 409, state);
     assert.equal(response.data.code, "PET_TURNO_STATE_NOT_REPROGRAMMABLE");
+    const [unchanged] = await pool.query<RowDataPacket[]>('SELECT estado,TIME_FORMAT(hora,\'%H:%i\') AS hora FROM turnos WHERE id=? AND local_id=?',[id,localId]);
+    assert.equal(unchanged[0].estado,state); assert.equal(unchanged[0].hora,'09:00');
+    await limpiarRetencionesFixture();
     await pool.query("DELETE FROM turnos WHERE id = ? AND local_id = ?", [id, localId]);
   }
   assert.equal((await patchTurno(await turnoExistente("09:00", "10:00", "activo", 0), { fecha, hora: "10:00" })).status, 200);
@@ -1402,7 +1458,7 @@ test("PET activo puede cancelarse/completarse y solo cambia estado, snapshots y 
   }
 });
 
-test("segunda cancelación/completado y transiciones desde pendiente o estado final devuelven 409", async () => {
+test("segunda cancelación/completado y estados finales devuelven 409; pendiente vigente solo admite cancelar", async () => {
   const cancelId = await turnoExistente("09:00", "10:00", "activo", 0);
   assert.equal((await patchEstadoPet("cancelar", cancelId)).status, 200);
   assert.equal((await patchEstadoPet("cancelar", cancelId)).data.code, "PET_TURNO_STATE_NOT_CANCELLABLE");
@@ -1413,7 +1469,27 @@ test("segunda cancelación/completado y transiciones desde pendiente o estado fi
   assert.equal((await patchEstadoPet("completar", completeId)).data.code, "PET_TURNO_STATE_NOT_COMPLETABLE");
   assert.equal((await patchEstadoPet("cancelar", completeId)).data.code, "PET_TURNO_STATE_NOT_CANCELLABLE");
 
-  for (const state of ["pendiente_pago", "cancelado", "completado"] as const) {
+  const pendingId = await turnoPendienteCoherente('11:00','12:00',0);
+  const readHold = async () => (await pool.query<RowDataPacket[]>(`SELECT t.estado,o.cancellation_reason,o.checkout_state,
+    o.payment_state,o.accredited_amount,o.refunded_amount,o.financial_evidence,o.order_id,o.mp_idempotency_key,
+    DATE_FORMAT(o.expires_at,'%Y-%m-%d %H:%i:%s.%f') AS expires,
+    (t.pet_deposit_expires_at=o.expires_at) AS coherent FROM turnos t
+    JOIN pet_booking_operations o ON o.turno_id=t.id AND o.local_id=t.local_id WHERE t.id=? AND t.local_id=?`,[pendingId,localId]))[0][0];
+  const before = await readHold();
+  assert.equal((await patchEstadoPet('completar',pendingId)).data.code,'PET_TURNO_STATE_NOT_COMPLETABLE');
+  assert.deepEqual(await readHold(),before);
+  const canceled = await patchEstadoPet('cancelar',pendingId);
+  assert.equal(canceled.status,200);
+  const after = await readHold();
+  assert.equal(after.estado,'cancelado'); assert.equal(after.cancellation_reason,'admin');
+  assert.equal(after.checkout_state,'rejected'); assert.equal(after.payment_state,'none');
+  assert.equal(after.accredited_amount,'0.00'); assert.equal(after.refunded_amount,'0.00');
+  assert.equal(after.financial_evidence,null); assert.equal(after.order_id,null);
+  assert.equal(after.mp_idempotency_key,before.mp_idempotency_key); assert.equal(after.expires,before.expires); assert.equal(after.coherent,1);
+  assert.equal((await patchEstadoPet('cancelar',pendingId)).data.code,'PET_TURNO_STATE_NOT_CANCELLABLE');
+  assert.equal((await patchEstadoPet('completar',pendingId)).data.code,'PET_TURNO_STATE_NOT_COMPLETABLE');
+
+  for (const state of ["cancelado", "completado"] as const) {
     const id = await turnoExistente("11:00", "12:00", state, 0);
     assert.equal((await patchEstadoPet("cancelar", id)).data.code, "PET_TURNO_STATE_NOT_CANCELLABLE", state);
     assert.equal((await patchEstadoPet("completar", id)).data.code, "PET_TURNO_STATE_NOT_COMPLETABLE", state);
@@ -1940,16 +2016,15 @@ test("PET-12B MIN_GAP interfecha cuenta activo/pendiente/completado y omite canc
   await altaExigencia(true);
   await settings("MIN_GAP", 300);
   await agregarHorarioFecha("2099-10-21", "00:00", "02:00");
-  await turnoExistente("18:00", "19:30", "activo", 1, fecha);
-
-  for (const estado of ["activo", "pendiente_pago", "completado"] as const) {
-    await pool.query("UPDATE turnos SET estado = ? WHERE local_id = ? AND mascota_id = ?", [estado, localId, mascotaId]);
+  for (const estado of ["activo", "pendiente_pago", "completado", "cancelado"] as const) {
+    if (estado === 'pendiente_pago') await turnoPendienteCoherente('18:00','19:30',1,fecha);
+    else await turnoExistente('18:00','19:30',estado,1,fecha);
     const blocked = await post(body({ fecha: "2099-10-21", hora: "00:00" }));
-    assert.deepEqual([blocked.status, blocked.data.code], [409, "PET_SLOT_UNAVAILABLE"], estado);
+    if (estado === 'cancelado') assert.equal(blocked.status,201,'cancelado no cuenta en MIN_GAP');
+    else assert.deepEqual([blocked.status, blocked.data.code], [409, "PET_SLOT_UNAVAILABLE"], estado);
+    await limpiarRetencionesFixture();
+    await pool.query('DELETE FROM turnos WHERE local_id=? AND mascota_id=?',[localId,mascotaId]);
   }
-
-  await pool.query("UPDATE turnos SET estado = 'cancelado' WHERE local_id = ? AND mascota_id = ?", [localId, mascotaId]);
-  assert.equal((await post(body({ fecha: "2099-10-21", hora: "00:00" }))).status, 201, "cancelado no cuenta en MIN_GAP");
 });
 
 test("PET-12B mascota normal no hereda el MIN_GAP interfecha", async () => {

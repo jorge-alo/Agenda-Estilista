@@ -246,7 +246,7 @@ test("PET /me devuelve solo nombre y mascotas elegibles con orden estable", asyn
   assert.equal(result.status, 200);
   assert.equal(result.noStore, true);
   assert.deepEqual(json(result), {
-    cliente: { id:client,nombre: "Ana" },
+    cliente: { nombre: "Ana" },
     mascotas: [{ id: alpha, nombre: "Alpha" }, { id: zeta, nombre: "Zeta" }],
     proximosTurnos: [],
   });
@@ -268,7 +268,7 @@ test("PET /me devuelve mascotas [] si no hay elegibles; conserva cliente y sesi�
   await link(local, offline, client);
   const result = await me(local, session.secret);
   assert.equal(result.status, 200);
-  assert.deepEqual(json(result), { cliente: { id:client,nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
+  assert.deepEqual(json(result), { cliente: { nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
   const [stored] = await q<(RowDataPacket & { revoked_at: unknown })[]>(
     "SELECT revoked_at FROM pet_client_sessions WHERE id = ? AND local_id = ?", [session.id, local.id]);
   assert.equal(stored.revoked_at, null);
@@ -280,14 +280,14 @@ test("PET /me refleja inmediatamente mascota deshabilitada, baja lógica y vínc
   const session = await createSession(local.id, client);
   const pet = await createPet(local, "Rocky");
   await link(local, pet, client);
-  assert.deepEqual(json(await me(local, session.secret)), { cliente: { id:client,nombre: "Ana" }, mascotas: [{ id: pet, nombre: "Rocky" }], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, session.secret)), { cliente: { nombre: "Ana" }, mascotas: [{ id: pet, nombre: "Rocky" }], proximosTurnos: [] });
   await q("UPDATE mascotas SET reserva_online_habilitada = 0 WHERE id = ? AND local_id = ?", [pet, local.id]);
-  assert.deepEqual(json(await me(local, session.secret)), { cliente: { id:client,nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, session.secret)), { cliente: { nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
   await q("UPDATE mascotas SET reserva_online_habilitada = 1, activo = 0 WHERE id = ? AND local_id = ?", [pet, local.id]);
-  assert.deepEqual(json(await me(local, session.secret)), { cliente: { id:client,nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, session.secret)), { cliente: { nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
   await q("UPDATE mascotas SET activo = 1, reserva_online_habilitada = 1 WHERE id = ? AND local_id = ?", [pet, local.id]);
   await q("DELETE FROM mascota_clientes WHERE mascota_id = ? AND cliente_id = ? AND local_id = ?", [pet, client, local.id]);
-  assert.deepEqual(json(await me(local, session.secret)), { cliente: { id:client,nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, session.secret)), { cliente: { nombre: "Ana" }, mascotas: [], proximosTurnos: [] });
 });
 
 test("PET /me mascota compartida aparece a cada responsable con vínculo M:N", async () => {
@@ -299,8 +299,8 @@ test("PET /me mascota compartida aparece a cada responsable con vínculo M:N", a
   const pet = await createPet(local, "Compartida");
   await link(local, pet, first);
   await link(local, pet, second);
-  assert.deepEqual(json(await me(local, firstSession.secret)), { cliente: { id:first,nombre: "Ana" }, mascotas: [{ id: pet, nombre: "Compartida" }], proximosTurnos: [] });
-  assert.deepEqual(json(await me(local, secondSession.secret)), { cliente: { id:second,nombre: "Bea" }, mascotas: [{ id: pet, nombre: "Compartida" }], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, firstSession.secret)), { cliente: { nombre: "Ana" }, mascotas: [{ id: pet, nombre: "Compartida" }], proximosTurnos: [] });
+  assert.deepEqual(json(await me(local, secondSession.secret)), { cliente: { nombre: "Bea" }, mascotas: [{ id: pet, nombre: "Compartida" }], proximosTurnos: [] });
 });
 
 test("PET /me rechaza expiración, revocación, slug distinto y tenant distinto", async () => {
@@ -419,7 +419,7 @@ test("PET me/logout no exponen Bearer, cliente ni mascotas en logs o respuestas 
   await link(local, pet, client);
   const meResult = await me(local, session.secret);
   assert.equal(meResult.noStore, true);
-  assert.deepEqual(json(meResult), { cliente: { id:client,nombre: "CLIENT_SENTINEL" }, mascotas: [{ id: pet, nombre: "PET_SENTINEL" }], proximosTurnos: [] });
+  assert.deepEqual(json(meResult), { cliente: { nombre: "CLIENT_SENTINEL" }, mascotas: [{ id: pet, nombre: "PET_SENTINEL" }], proximosTurnos: [] });
   const logoutResult = await logout(local.slug, session.secret);
   assert.equal(logoutResult.status, 204);
   const rendered = JSON.stringify(logs);

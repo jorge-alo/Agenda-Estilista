@@ -3,6 +3,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financial-authority';
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
 import { orderPayloadHash, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import type { FinancialDiagnostics } from './financial.diagnostics';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
@@ -42,12 +43,13 @@ function matches(row: Operation, credential: FinancialCredential) {
 
 /** No runtime registration: pilot_compatible stays unchanged. Only explicit injected readiness can admit. */
 export function createPetOrderDispatcher(db: Database, resolver: FinancialCredentialResolver, gateway: OrdersGateway,
-  creationReady: () => boolean = () => false) {
+  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics) {
   return { async dispatchCreation(localId: number, operationId: string): Promise<DispatchResult> {
     if (!creationReady()) return { status: 'disabled' };
     let credential: FinancialCredential;
     const claimId = randomUUID();
     let admitted: Operation;
+    let received:OrderSnapshot|undefined;
     try {
       const [existing] = await db.query<RowDataPacket[]>(`SELECT o.create_admitted_at FROM pet_booking_operations o
         JOIN locales l ON l.id=o.local_id WHERE o.id=? AND o.local_id=? AND o.deposit_required=1
@@ -104,9 +106,12 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       if (send.length !== 1) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
       const result = await gateway.create(credential, { externalReference: admitted.external_reference, amount: admitted.amount,
         payload: admitted.order_payload, payloadHash: admitted.order_payload_hash }, admitted.mp_idempotency_key);
+      received=result;
       const ready = await associate(db, localId, operationId, credential, claimId, result);
+      if(result.diagnosticAttemptId)await diagnostics?.association(credential,result.diagnosticAttemptId,'associated').catch(()=>undefined);
       return { status: ready ? 'ready' : 'uncertain' };
     } catch (error) {
+      if(received?.diagnosticAttemptId)await diagnostics?.association(credential,received.diagnosticAttemptId,'association_failed').catch(()=>undefined);
       const safe = error instanceof OrdersGatewayError ? error : new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
       try {
         await locked(db, localId, operationId, async (connection, row) => {

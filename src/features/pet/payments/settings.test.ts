@@ -107,7 +107,7 @@ test("GET defaults, no-store y sin datos MP sensibles", async () => {
   const result = await http("GET");
   assert.equal(result.status, 200);
   assert.equal(result.headers["cache-control"], "no-store");
-  assert.deepEqual(json(result), { ...disabled, currency: "ARS", mpConfigured: false,depositReadiness:'not_linked' });
+  assert.deepEqual(json(result), { ...disabled, currency: "ARS", mpConfigured: false });
   assert.ok(!result.body.includes("token"));
 });
 
@@ -116,8 +116,8 @@ test("GET usa el tenant del JWT y no expone el token", async () => {
   await pool.query("UPDATE locales SET pet_deposit_enabled = 1, pet_deposit_amount = '3000.50', mp_access_token = ? WHERE id = ?", [tokenA, locales[0]]);
   const a = await http("GET", `${base}?local_id=${locales[1]}`, undefined, locales[0]);
   const b = await http("GET", base, undefined, locales[1]);
-  assert.deepEqual(json(a), { ...enabled, pet_deposit_amount: "3000.50", currency: "ARS", mpConfigured: true,depositReadiness:'integration_unavailable' });
-  assert.deepEqual(json(b), { ...disabled, currency: "ARS", mpConfigured: false,depositReadiness:'not_linked' });
+  assert.deepEqual(json(a), { ...enabled, pet_deposit_amount: "3000.50", currency: "ARS", mpConfigured: true });
+  assert.deepEqual(json(b), { ...disabled, currency: "ARS", mpConfigured: false });
   assert.ok(!a.body.includes(tokenA));
   assert.ok(!a.body.includes("preview"));
 });
@@ -134,22 +134,22 @@ test("GET/PUT requieren auth, rol admin y local PET existente", async () => {
   }
 });
 
-test("PUT habilita con OAuth propio sin token manual, serializa monto exacto y es idempotente", async () => {
-  await linked(locales[0]);await linked(locales[1]);
+test("PUT legacy habilita con token manual, serializa monto exacto y es idempotente", async () => {
+  await pool.query('UPDATE locales SET mp_access_token=? WHERE id=?',[tokenA,locales[0]]);
   const first = await http("PUT", base, enabled);
   assert.equal(first.status, 200);
   assert.equal(first.headers["cache-control"], "no-store");
-  assert.deepEqual(json(first), { ...enabled, currency: "ARS", mpConfigured: true,depositReadiness:'integration_unavailable' });
+  assert.deepEqual(json(first), { ...enabled, currency: "ARS", mpConfigured: true });
   assert.deepEqual(json(await http("PUT", base, enabled)), json(first));
   assert.deepEqual(json(await http("GET")), json(first));
   assert.equal((await row(locales[0])).pet_deposit_amount, "5000.00");
   assert.equal((await row(locales[1])).pet_deposit_enabled, 0);
-  assert.equal((await row(locales[0])).mp_access_token,null);
+  assert.equal((await row(locales[0])).mp_access_token,tokenA);
   assert.ok(!first.body.includes(tokenA));
 });
 
 test("montos límite y desactivar conservando o limpiando el monto", async () => {
-  await linked(locales[0]);
+  await pool.query('UPDATE locales SET mp_access_token=? WHERE id=?',[tokenA,locales[0]]);
   for (const amount of ["0.01", "99999999.99"]) {
     assert.equal((await http("PUT", base, { ...enabled, pet_deposit_amount: amount })).status, 200);
     assert.equal(json(await http("GET")).pet_deposit_amount, amount);
@@ -163,7 +163,7 @@ test("montos límite y desactivar conservando o limpiando el monto", async () =>
 test("desactivada permite configurar monto sin credencial MP", async () => {
   const result = await http("PUT", base, { ...disabled, pet_deposit_amount: "5000.00" });
   assert.equal(result.status, 200);
-  assert.deepEqual(json(result), { ...disabled, pet_deposit_amount: "5000.00", currency: "ARS", mpConfigured: false,depositReadiness:'not_linked' });
+  assert.deepEqual(json(result), { ...disabled, pet_deposit_amount: "5000.00", currency: "ARS", mpConfigured: false });
 });
 
 const invalidos: Array<[string, unknown]> = [
@@ -205,9 +205,8 @@ test("PUT body JSON null rechazado antes del controller", async () => {
   assert.equal((await row(locales[0])).pet_deposit_enabled, 0);
 });
 
-test("habilitar sin OAuth propio da 409 sin fallback a token manual, otro local o global", async () => {
-  await linked(locales[1]);
-  await pool.query('UPDATE locales SET mp_access_token=? WHERE id=?',[tokenA,locales[0]]);
+test("habilitar legacy sin token manual da 409 sin fallback a OAuth, otro local o global", async () => {
+  await linked(locales[0]);await linked(locales[1]);
   await pool.query("UPDATE locales SET mp_access_token = ? WHERE id = ?", [tokenB, locales[1]]);
   const result = await http("PUT", base, enabled);
   assert.equal(result.status, 409);
@@ -250,14 +249,14 @@ test("MP HTTP 200 /users/me con JSON e id esperado guarda y conserva la seña al
   const first = await http("POST", mpBase, { mp_access_token: replacement });
   assert.equal(first.status, 200);
   assert.equal((await row(locales[0])).mp_access_token, replacement);
-  assert.equal((await http("PUT", base, enabled)).status, 409);
+  assert.equal((await http("PUT", base, enabled)).status, 200);
   await pool.query("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='5000.00' WHERE id=?",[locales[0]]);
   await pool.query("UPDATE locales SET mp_access_token = ? WHERE id = ?", [tokenA, locales[0]]);
   const second = await http("POST", mpBase, { mp_access_token: replacement });
   assert.equal(second.status, 200);
   assert.equal((await row(locales[0])).mp_access_token, replacement);
   assert.equal((await row(locales[0])).pet_deposit_enabled, 1);
-  assert.equal(json(await http("GET")).mpConfigured, false);
+  assert.equal(json(await http("GET")).mpConfigured, true);
   assert.deepEqual(timeouts, [8000, 8000]);
   assert.deepEqual(logs, []);
   for (const result of [first, second]) {

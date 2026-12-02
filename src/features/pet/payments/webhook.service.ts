@@ -1,15 +1,19 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import { financialScopeFilter, type FinancialOperationScope } from './financial.policy';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 export class PetWebhookQueueError extends Error { constructor() { super('PET_WEBHOOK_QUEUE_UNAVAILABLE'); } }
 
 /** Signed provider IDs locate persisted tuples; no tenant value is accepted from the event. */
 export function createPetOrderWebhookQueue(db: Database) {
-  return { async enqueue(applicationId: string, environment: 'test' | 'production', orderId: string): Promise<boolean> {
+  return { async enqueue(applicationId: string, environment: 'test' | 'production', orderId: string,
+    scope?:FinancialOperationScope): Promise<boolean> {
+    const filter=financialScopeFilter(scope,'');
     let refs: RowDataPacket[];
     try {
       [refs] = await db.query<RowDataPacket[]>(`SELECT id,local_id,turno_id FROM pet_booking_operations
-        WHERE deposit_required=1 AND application_id=? AND environment=? AND order_id=?`, [applicationId,environment,orderId]);
+        WHERE deposit_required=1 AND application_id=? AND environment=? AND order_id=? AND ${filter.sql}`,
+      [applicationId,environment,orderId,...filter.values]);
     } catch { throw new PetWebhookQueueError(); }
     if (refs.length !== 1 || !Number.isSafeInteger(refs[0].local_id) || !Number.isSafeInteger(refs[0].turno_id)) return false;
     const localId = Number(refs[0].local_id), operationId = String(refs[0].id), turnoId = Number(refs[0].turno_id);
@@ -22,8 +26,9 @@ export function createPetOrderWebhookQueue(db: Database) {
       if (locals.length !== 1) { await connection.commit(); return false; }
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE', [turnoId,localId]);
       const [rows] = await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
-        WHERE id=? AND local_id=? AND turno_id=? AND deposit_required=1 AND application_id=? AND environment=? AND order_id=? FOR UPDATE`,
-        [operationId,localId,turnoId,applicationId,environment,orderId]);
+        WHERE id=? AND local_id=? AND turno_id=? AND deposit_required=1 AND application_id=? AND environment=? AND order_id=?
+          AND ${filter.sql} FOR UPDATE`,
+        [operationId,localId,turnoId,applicationId,environment,orderId,...filter.values]);
       if (rows.length !== 1) { await connection.commit(); return false; }
       const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
         next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,

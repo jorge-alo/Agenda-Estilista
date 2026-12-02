@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type { FinancialCredentialResolver } from './credentials';
-import { amountInCents, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import { amountInCents, orderSearchRange, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import { financialScopeFilter, matchesFinancialScope, type FinancialOperationScope } from './financial.policy';
+import type { FinancialDiagnostics } from './financial.diagnostics';
 
 const PAGE_LOCALS = 20, PAGE_OPERATIONS = 10, CLAIM_SECONDS = 30;
 type Database = Pick<Pool, 'query' | 'getConnection'>;
@@ -10,6 +12,7 @@ type ReviewCode = 'FINANCIAL_MISMATCH' | 'UNKNOWN_PROVIDER_STATE' | 'DISPUTED' |
   | 'PAYMENT_LATE' | 'PAYMENT_WITHOUT_ACTIVE_RESERVATION' | 'REMOTE_UNCERTAIN' | 'CREDENTIAL_UNAVAILABLE';
 interface Candidate extends RowDataPacket { local_id: number; id: string; }
 interface Claimed extends RowDataPacket {
+  cliente_original_id: number;
   id: string; local_id: number; turno_id: number; amount: string; created_at: string; expires_at: string;
   created_iso: string; create_admitted_iso: string | null;
   application_id: string; environment: 'test' | 'production'; seller_id: string; account_id: number; binding_id: number;
@@ -156,21 +159,27 @@ function dbDateToIso(value: string): string {
 /** Locks always local -> turno -> operation; discovery is read-only and bounded. */
 export function createPetOrderReconciler(input: {
   db: Database; gateway: OrdersGateway; resolver: FinancialCredentialResolver; dispatcher: FinancialOrderDispatcher;
+  scope?: FinancialOperationScope;
+  diagnostics?:FinancialDiagnostics;
 }) {
   const { db,gateway,resolver,dispatcher } = input;
+  const filter = financialScopeFilter(input.scope, '');
+  const claimFilter=input.scope?.pilot?financialScopeFilter(input.scope,'o'):{sql:'1=1',values:[]};
   async function deferPrepared(localId:number,operationId:string):Promise<void> {
     await finishWithoutClaim(localId,operationId,'PET_INTEGRATION_UNAVAILABLE',15000);
   }
   async function finishWithoutClaim(localId:number,operationId:string,code:string,delayMs:number):Promise<void> {
     await withLocalTransaction(db,localId,async(connection)=>{
       const [rows]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
-        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared'`,[operationId,localId]);
+        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared' AND ${filter.sql}`,
+      [operationId,localId,...filter.values]);
       if (!rows.length) return;
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[operationId,localId]);
       if(refs.length!==1)return;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
       const [locked]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
-        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared' FOR UPDATE`,[operationId,localId]);
+        AND deposit_required=1 AND create_admitted_at IS NULL AND checkout_state='prepared' AND ${filter.sql} FOR UPDATE`,
+      [operationId,localId,...filter.values]);
       if(!locked.length)return;
       await connection.query(`UPDATE pet_booking_operations SET last_error_code=?,last_attempt_at=UTC_TIMESTAMP(3),
         next_reconcile_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)),updated_at=UTC_TIMESTAMP(3),version=version+1
@@ -187,9 +196,11 @@ export function createPetOrderReconciler(input: {
         DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso,
         IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
-        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 FOR UPDATE`,[operationId,localId]);
+        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND ${claimFilter.sql} FOR UPDATE`,
+      [operationId,localId,...claimFilter.values]);
       if(rows.length!==1)return null;
       const row=rows[0];
+      if(input.scope && !matchesFinancialScope(input.scope,row))return null;
       const [due]=await connection.query<RowDataPacket[]>(`SELECT (
         ((o.next_reconcile_at IS NOT NULL AND o.next_reconcile_at<=UTC_TIMESTAMP(3))
           OR (o.next_reconcile_at IS NULL AND (o.checkout_state='prepared'
@@ -363,11 +374,10 @@ export function createPetOrderReconciler(input: {
     const credentialResult=await resolver.resolveForReconciliation(work.local_id,work.id);
     if(!credentialResult.available){await fail(work,credentialResult.code);return;}
     const credential=credentialResult.credential,expected={externalReference:work.external_reference,amount:work.amount};
+    let snapshot:OrderSnapshot|undefined;
     try{
-      let snapshot:OrderSnapshot;
       if(work.claim_action==='search'){
-        const begin=new Date(Date.parse(dbDateToIso(work.created_iso))-10*60_000).toISOString();
-        const end=new Date().toISOString();
+        const {begin,end}=orderSearchRange(dbDateToIso(work.created_iso));
         const search=await gateway.search(credential,expected,begin,end);
         if(search.kind!=='found'){await fail(work,search.kind==='ambiguous'?'PET_ORDER_AMBIGUOUS':'PET_ORDER_NOT_FOUND');return;}
         snapshot=search.order;
@@ -378,16 +388,35 @@ export function createPetOrderReconciler(input: {
         if(!work.order_id){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return;}
         snapshot=await gateway.get(credential,expected,work.order_id);
       }
-      await apply(work,snapshot);
+      const applied=await apply(work,snapshot);
+      if(snapshot.diagnosticAttemptId)await input.diagnostics?.application?.(credential,snapshot.diagnosticAttemptId,applied).catch(()=>undefined);
     }catch(error){
+      if(snapshot?.diagnosticAttemptId)await input.diagnostics?.application?.(credential,snapshot.diagnosticAttemptId,'application_failed').catch(()=>undefined);
       const code=error instanceof OrdersGatewayError?error.code:'PET_ORDER_UNAVAILABLE';
       const retry=error instanceof OrdersGatewayError?error.retryAfterMs??0:0;
       await fail(work,code,retry);
     }
   }
+  async function processOperation(localId:number,operationId:string):Promise<'processed'|'deferred'>{
+    const claimed=await claim(localId,operationId);
+    if(!claimed)return 'deferred';
+    if(!claimed.claim_id){
+      const result=await dispatcher.dispatchCreation(localId,claimed.id);
+      if(result.status==='disabled'||result.status==='not_admitted')await deferPrepared(localId,claimed.id);
+    }else await process(claimed as Work);
+    return 'processed';
+  }
+  /** One UUID, same scope/due/backoff/claims/CAS; no queue discovery or scheduler. */
+  async function runOperation(localId:number,operationId:string):Promise<{status:'processed'|'deferred'|'failed'}>{
+    if(!Number.isSafeInteger(localId)||localId<=0||!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(operationId)){
+      throw new Error('PET_RECONCILE_OPERATION_INVALID');
+    }
+    if(input.scope?.local&&input.scope.local.localId!==localId)return {status:'deferred'};
+    try{return {status:await processOperation(localId,operationId)};}catch{return {status:'failed'};}
+  }
   async function runCycle(afterLocalId=0):Promise<ReconcileCycleResult>{
     if(!Number.isSafeInteger(afterLocalId)||afterLocalId<0)throw new Error('PET_RECONCILE_CURSOR_INVALID');
-    const locals=await dueLocals(db,afterLocalId);
+    const locals=await dueLocals(db,afterLocalId,input.scope);
     let processed=0,deferred=0,failures=0,nextLocalId=0;
     for(const localId of locals){
       nextLocalId=localId;
@@ -396,25 +425,19 @@ export function createPetOrderReconciler(input: {
         WHERE local_id=? AND deposit_required=1 AND ((next_reconcile_at IS NOT NULL AND next_reconcile_at<=UTC_TIMESTAMP(3))
           OR (next_reconcile_at IS NULL AND (checkout_state='prepared'
             OR (create_admitted_at IS NOT NULL AND payment_state IN ('none','pending','processing','disputed')))))
-          AND (claim_id IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3))
-        ORDER BY next_reconcile_at,id LIMIT ${PAGE_OPERATIONS}`,[localId]);}
+          AND (claim_id IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3)) AND ${filter.sql}
+        ORDER BY next_reconcile_at,id LIMIT ${PAGE_OPERATIONS}`,[localId,...filter.values]);}
       catch{failures++;continue;}
       for(const candidate of candidates){
         try{
-          const claimed=await claim(localId,candidate.id);
-          if(!claimed){deferred++;continue;}
-          if(!claimed.claim_id){
-            const result=await dispatcher.dispatchCreation(localId,claimed.id);
-            if(result.status==='disabled'||result.status==='not_admitted')await deferPrepared(localId,claimed.id);
-            processed++;continue;
-          }
-          await process(claimed as Work);processed++;
+          if(await processOperation(localId,candidate.id)==='deferred')deferred++;
+          else processed++;
         }catch{failures++;}
       }
     }
     return {locals:locals.length,processed,deferred,failures,nextLocalId};
   }
-  return { runCycle };
+  return { runCycle, runOperation };
 }
 
 async function withLocalTransaction<T>(db:Database,localId:number,action:(connection:PoolConnection)=>Promise<T>):Promise<T>{
@@ -435,15 +458,16 @@ async function readClock(connection:PoolConnection):Promise<string>{
   const [rows]=await connection.query<RowDataPacket[]>("SELECT DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now");
   if(typeof rows[0]?.now!=='string')throw new Error('PET_RECONCILE_CLOCK_UNAVAILABLE');return rows[0].now;
 }
-async function dueLocals(db:Database,after:number):Promise<number[]>{
+async function dueLocals(db:Database,after:number,scope?:FinancialOperationScope):Promise<number[]>{
+  const filter=financialScopeFilter(scope);
   const select=async(cursor:number)=> (await db.query<(RowDataPacket&{local_id:number})[]>(`SELECT DISTINCT o.local_id
     FROM pet_booking_operations o JOIN locales l ON l.id=o.local_id
     WHERE o.deposit_required=1 AND l.business_type='PET_GROOMING'
       AND ((o.next_reconcile_at IS NOT NULL AND o.next_reconcile_at<=UTC_TIMESTAMP(3))
         OR (o.next_reconcile_at IS NULL AND (o.checkout_state='prepared'
           OR (o.create_admitted_at IS NOT NULL AND o.payment_state IN ('none','pending','processing','disputed')))))
-      AND (o.claim_id IS NULL OR o.claim_expires_at<=UTC_TIMESTAMP(3)) AND o.local_id>?
-    ORDER BY o.local_id LIMIT ${PAGE_LOCALS}`,[cursor]))[0].map(row=>Number(row.local_id));
+      AND (o.claim_id IS NULL OR o.claim_expires_at<=UTC_TIMESTAMP(3)) AND o.local_id>? AND ${filter.sql}
+    ORDER BY o.local_id LIMIT ${PAGE_LOCALS}`,[cursor,...filter.values]))[0].map(row=>Number(row.local_id));
   const locals=await select(after);return !locals.length&&after>0?select(0):locals;
 }
 async function nextPollSeconds(connection:PoolConnection,id:string,localId:number):Promise<number>{

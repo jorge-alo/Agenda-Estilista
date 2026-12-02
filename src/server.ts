@@ -28,17 +28,13 @@ import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./feat
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
 import { startPetHoldExpirationScheduler } from "./features/pet/payments/holds.scheduler";
 import { pool } from "./config/db";
-import { resolveMpOAuthRuntimeConfig } from "./features/mercadopago/oauth/oauth.service";
-import { credentialCipherFromEnvironment } from "./features/mercadopago/oauth/credentialCipher";
-import { createMpOAuthProvider } from "./features/mercadopago/oauth/oauth.provider";
-import { createFinancialCredentialResolver } from "./features/pet/payments/credentials";
-import { createOrdersGateway } from "./features/pet/payments/orders.gateway";
-import { createPetOrderDispatcher } from "./features/pet/payments/orders.dispatch";
-import { createPetOrderReconciler } from "./features/pet/payments/orders.reconcile";
+import { createPetFinancialRuntime } from "./features/pet/payments/financial.runtime";
 import { isPetFinancialReconciliationEnabled, startPetFinancialReconciliationScheduler } from "./features/pet/payments/orders.reconcile.scheduler";
 import { createPetOrderWebhookQueue } from "./features/pet/payments/webhook.service";
 import { createPetOrderWebhookRouter, petOrderWebhookRuntimeFromEnvironment } from "./features/pet/payments/webhook.routes";
 import { inspectLocalOAuthConfiguration,shouldReportLocalOAuth } from './features/mercadopago/oauth/oauth.config';
+import { configuredCors } from './config/cors';
+import { inspectLocalFinancialConfiguration } from './features/pet/payments/financial.configuration';
 
 if (!process.env.JWT_SECRET) {
   console.error("❌ FALTA JWT_SECRET en variables de entorno");
@@ -54,26 +50,14 @@ const app = express();
 if(shouldReportLocalOAuth(process.env)){
   console.info('MP OAuth local configuration',{source:'backend_process_environment',...inspectLocalOAuthConfiguration(process.env)});
 }
+if(process.env.NODE_ENV!=='production'&&(process.env.PET_FINANCIAL_PROFILE==='local_test'
+  ||process.env.PET_FINANCIAL_LOCAL_EXECUTION_ENABLED!==undefined)){
+  console.info('PET financial local configuration',inspectLocalFinancialConfiguration(process.env));
+}
 app.set('trust proxy', 1);
 app.use(helmet());
 
-const allowedOrigins = (process.env.CORS_ORIGINS || "")
-  .split(",")
-  .map((origin) => origin.trim()); // saca espacios de más, por si acaso
-
-app.use(cors({
-  origin: (origin, callback) => {
-    // 'origin' es undefined cuando el pedido no viene de un navegador
-    // (por ejemplo, Postman, o un curl, o un servidor llamando a otro servidor)
-    if (!origin || allowedOrigins.includes(origin)) {
-      callback(null, true); // ✅ permitido
-    } else {
-      callback(new Error("No permitido por CORS")); // ❌ bloqueado
-    }
-  },
-  credentials: true, // si en algún momento usás cookies, esto es necesario
-  exposedHeaders: ['Retry-After'],
-}));
+app.use(cors(configuredCors(process.env.CORS_ORIGINS)));
 
 app.use(express.json({ limit: "1mb" }));
 
@@ -120,15 +104,8 @@ app.listen(PORT, () => {
     startPetHoldExpirationScheduler();
     if (isPetFinancialReconciliationEnabled(process.env)) {
       try {
-        const config = resolveMpOAuthRuntimeConfig(process.env);
-        const cipher = credentialCipherFromEnvironment(process.env);
-        const provider = createMpOAuthProvider();
-        const resolver = createFinancialCredentialResolver(pool, cipher, config, provider);
-        const gateway = createOrdersGateway(fetch);
-        // Periodic reconciliation never admits new checkout Orders. Stage 5 keeps creation readiness closed.
-        const dispatcher = createPetOrderDispatcher(pool, resolver, gateway, () => false);
-        const reconciler = createPetOrderReconciler({ db: pool, gateway, resolver, dispatcher });
-        startPetFinancialReconciliationScheduler(undefined, reconciler.runCycle);
+        const financial = createPetFinancialRuntime({ db: pool, env: process.env });
+        if (financial) startPetFinancialReconciliationScheduler(undefined, financial.reconciler.runCycle);
       } catch {
         console.error("PET financial reconciliation unavailable", { class: "RECONCILIATION_CONFIGURATION_UNAVAILABLE" });
       }

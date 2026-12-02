@@ -1,0 +1,100 @@
+import type { Pool, RowDataPacket } from 'mysql2/promise';
+import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credentialCipher';
+import { resolveMpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.config';
+import { createMpOAuthProvider } from '../../mercadopago/oauth/oauth.provider';
+import { validId } from '../../mercadopago/oauth/oauth.types';
+import { createFinancialCredentialResolver, type FinancialCredential } from './credentials';
+import { createPetOrderDispatcher } from './orders.dispatch';
+import { createOrdersGateway, OrdersGatewayError } from './orders.gateway';
+import { createPetOrderReconciler } from './orders.reconcile';
+import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, type FinancialOperationScope } from './financial.policy';
+import { createFinancialDiagnostics } from './financial.diagnostics';
+import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResult } from './orders.inspection';
+
+type Database = Pick<Pool, 'query' | 'getConnection'>;
+const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+function operationAuthorization(db: Database, scope: FinancialOperationScope) {
+  const filter = financialScopeFilter(scope);
+  return async (localId: number, operationId: string): Promise<boolean> => {
+    if (!validId(localId) || !OPERATION_ID.test(operationId) || (scope.local && localId !== scope.local.localId)) return false;
+    try {
+      // No active-binding predicate: reconciliation retains the ORIGINAL receiver after unlink.
+      // No token/envelope/scopes are selected here. Existing OAuth authority still validates usability.
+      const [rows] = await db.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+        JOIN locales l ON l.id=o.local_id AND l.business_type='PET_GROOMING'
+        JOIN mp_oauth_bindings b ON b.id=o.binding_id AND b.local_id=o.local_id AND b.account_id=o.account_id
+          AND b.application_id=o.application_id AND b.environment=o.environment
+        JOIN mp_oauth_accounts a ON a.id=o.account_id AND a.application_id=o.application_id
+          AND a.environment=o.environment AND a.seller_id=o.seller_id
+        WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND ${filter.sql}`,
+      [operationId, localId, ...filter.values]);
+      return rows.length === 1;
+    } catch { return false; }
+  };
+}
+
+/** Shared composition only: no listener, scheduler, public admission, import-time I/O or activation. */
+export function createPetFinancialRuntime(input: {
+  db: Database; env: Readonly<Record<string, string | undefined>>; fetchImpl?: typeof fetch;
+}) {
+  // Snapshot configuration so caller mutation cannot widen a running policy.
+  const env = { ...input.env }, policy = resolvePetFinancialPolicy(env);
+  if (policy.profile === 'disabled') return null;
+  const inspectLocalOperation=async(operationId:string):Promise<InspectionResult>=>{
+    if(!localFinancialQueryAuthorized(env)||policy.profile!=='local_test'||!policy.scope.local)return {status:'disabled'};
+    const scope=policy.scope,authorize=operationAuthorization(input.db,scope);
+    const config=resolveMpOAuthRuntimeConfig(env),cipher=credentialCipherFromEnvironment(env);
+    const resolver=createFinancialCredentialResolver(input.db,cipher,config,{
+      exchangeAuthorizationCode:async()=>{throw new Error('PET_INSPECTION_REFRESH_FORBIDDEN');},
+    },()=>false,authorize);
+    const transport:typeof fetch=async(url,init)=>{
+      // Independent hard barrier even if a caller accidentally reaches a mutation method later.
+      if(init?.method!=='GET'||new URL(String(url)).origin!=='https://api.mercadopago.com')throw new Error('PET_INSPECTION_METHOD_FORBIDDEN');
+      return (input.fetchImpl??fetch)(url,init);
+    };
+    const gateway=createOrdersGateway(transport,5000,async credential=>{
+      if(!await authorize(credential.localId,credential.operationId))throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+    },createFinancialDiagnostics(input.db));
+    return createOrderInspection({db:input.db,scope,resolver,gateway})(scope.local!.localId,operationId);
+  };
+  if (!policy.executionEnabled) {
+    const dispatcher: ReturnType<typeof createPetOrderDispatcher> = {dispatchCreation:async () => ({status:'disabled'})};
+    const reconciler = {runCycle:async (_afterLocalId=0) => ({locals:0,processed:0,deferred:0,failures:0,nextLocalId:0}),
+      runOperation:async (_localId:number,_operationId:string) => ({status:'disabled' as const})};
+    return {dispatcher,reconciler,reconcileLocalOperation:async (_operationId:string) => ({status:'disabled' as const}),inspectLocalOperation};
+  }
+  const scope = policy.scope;
+  const config = resolveMpOAuthRuntimeConfig(env), cipher = credentialCipherFromEnvironment(env);
+  const transport = input.fetchImpl ?? fetch;
+  const scopedAuthorization = operationAuthorization(input.db, scope);
+  const authorize = async (localId:number,operationId:string) => policy.executionEnabled && scopedAuthorization(localId,operationId);
+  const provider = (localId: number, operationId: string) => createMpOAuthProvider(async (url, init) => {
+    // A per-operation transport also guards /users/me after refresh retention; no shared mutable context.
+    if (!await authorize(localId, operationId)) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+    return transport(url, init);
+  }, 5000, { redirectUri: config.redirectUri, sandboxOnly: config.localSandbox });
+  const creationReady = () => policy.profile === 'local_test' && policy.creationEnabled;
+  const resolver = createFinancialCredentialResolver(input.db, cipher, config, provider, creationReady, authorize);
+  async function check(credential: FinancialCredential) {
+    if ((credential.purpose === 'creation' && !creationReady())
+       || !matchesFinancialScope({applicationId:scope.applicationId,environment:scope.environment,local:scope.local}, {
+       local_id: credential.localId, application_id: credential.applicationId,
+      environment: credential.environment, binding_id: credential.bindingId, seller_id: credential.sellerId })
+      || !await authorize(credential.localId, credential.operationId)) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+  }
+  const diagnostics=createFinancialDiagnostics(input.db);
+  const gateway = createOrdersGateway(transport, 5000, check, diagnostics,
+    { allowLocalTestPayload: policy.profile === 'local_test' && policy.creationEnabled });
+  const dispatcher = createPetOrderDispatcher(input.db, resolver, gateway, creationReady,diagnostics);
+  // Existing exposure must remain recoverable with creation OFF; recovery must never create a prepared Order.
+  const recoveryDispatcher=policy.profile==='production_pilot'
+    ? {dispatchCreation:async()=>({status:'disabled'})}:dispatcher;
+  const reconciler = createPetOrderReconciler({ db: input.db, resolver, gateway, dispatcher:recoveryDispatcher, scope,diagnostics });
+  // Do not expose credentials, the unguarded gateway or a readiness override.
+  const reconcileLocalOperation = async (operationId:string) => {
+    if(policy.profile!=='local_test'||!scope.local)return {status:'disabled' as const};
+    return reconciler.runOperation(scope.local.localId,operationId);
+  };
+  return { dispatcher, reconciler, reconcileLocalOperation,inspectLocalOperation };
+}

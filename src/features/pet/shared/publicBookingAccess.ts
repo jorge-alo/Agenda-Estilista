@@ -46,7 +46,7 @@ export function fechaArgentinaDesdeUtcDb(value: unknown): string {
 
 type SqlReader = Pool | PoolConnection;
 interface ClockRow extends RowDataPacket { ahoraUtc: string }
-interface LocalRow extends RowDataPacket, PetPublicBookingLocal {}
+interface LocalRow extends RowDataPacket, PetPublicBookingLocal { id: number; slug: string }
 
 export async function fechaArgentinaDb(reader: SqlReader): Promise<string> {
   // No FROM/table read: this cannot establish an InnoDB consistent snapshot.
@@ -64,9 +64,9 @@ export async function requirePetPublicBookingEnabled(reader: SqlReader, local: P
 }
 
 /** C/D are non-durable snapshots. E and first visit use the locked-row entry above. */
-export async function requirePetPublicBookingForLocal(reader: SqlReader, localId: number): Promise<void> {
+export async function requirePetPublicBookingForLocal(reader: SqlReader, localId: number): Promise<LocalRow> {
   const [rows] = await reader.query<LocalRow[]>(
-    `SELECT activo, business_type, suscripcion_estado,
+    `SELECT activo, business_type, suscripcion_estado, id, slug,
        DATE_FORMAT(suscripcion_vencimiento, '%Y-%m-%d') AS suscripcion_vencimiento
      FROM locales WHERE id = ?`, [localId],
   );
@@ -74,4 +74,5 @@ export async function requirePetPublicBookingForLocal(reader: SqlReader, localId
     throw new PetPublicLocalUnavailableError();
   }
   await requirePetPublicBookingEnabled(reader, rows[0]);
+  return rows[0];
 }

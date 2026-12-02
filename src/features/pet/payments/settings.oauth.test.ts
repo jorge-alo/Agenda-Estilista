@@ -7,6 +7,7 @@ import type { Server } from 'node:http';
 import type { RowDataPacket } from 'mysql2/promise';
 import petRouter from '../pet.routes';
 import { fixture,harness,operation,pool,q,state,type Fixture } from './financial.test-support';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
 const localFetch=globalThis.fetch,JWT_KEY='DEPOSIT_OAUTH_LOCAL_FIXTURE';
 harness();let server:Server,origin='';
@@ -22,6 +23,7 @@ function env(t:TestContext,f:Fixture,patch:Record<string,string|undefined>={}){
   if(!values){values={};environments.set(t,values);assert.ok('mock'in t);t.mock.property(process,'env',values);}
   for(const key of Object.keys(values))delete values[key];
   Object.assign(values,{JWT_SECRET:JWT_KEY,MP_DEPOSITS_CLIENT_ID:f.ctx.applicationId,MP_DEPOSITS_ENVIRONMENT:'test',...patch});
+  selectPrivateRolloutFixture(t,f.localId);
 }
 async function call(f:Fixture,body?:object){
   const token=jwt.sign({localId:f.localId,userId:f.ctx.userId,rol:'admin'},JWT_KEY,{expiresIn:'5m'});
@@ -45,7 +47,7 @@ test('OAuth settings: tenant/app/environment and historical links cannot authori
   await q("UPDATE locales SET mp_access_token='FIXTURE_MANUAL_IGNORED' WHERE id=?",[a.localId]);
   let result=await call(a,{pet_deposit_enabled:true,pet_deposit_amount:'1.00'});
   assert.equal(result.status,409);assert.deepEqual(result.data,{error:'PET_DEPOSIT_MP_REQUIRED'});
-  assert.equal((await call(b)).data.mpConfigured,true);
+  env(t,b);assert.equal((await call(b)).data.mpConfigured,true);
   env(t,b,{MP_DEPOSITS_ENVIRONMENT:'production'});assert.equal((await call(b)).data.mpConfigured,false);
   env(t,b,{MP_DEPOSITS_CLIENT_ID:`9${b.ctx.applicationId}`});assert.equal((await call(b)).data.mpConfigured,false);
   env(t,a);result=await call(a,{pet_deposit_enabled:false,pet_deposit_amount:'1750.00'});

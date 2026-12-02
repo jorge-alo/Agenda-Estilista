@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { afterEach, beforeEach, test } from "node:test";
+import { afterEach, beforeEach, test, type TestContext } from "node:test";
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { bookingPayloadHash } from "../payments/bookingOperation";
 import {
@@ -10,9 +11,11 @@ import {
 
 useBookingHarness("pet-operations");
 const accounts: number[] = [];
+let currentTest: TestContext;
 
 beforeEach(t => {
   if (!("mock" in t)) throw new Error("PET_OPERATION_MOCKS_UNAVAILABLE");
+  currentTest=t;
   const localFetch = globalThis.fetch;
   t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(input instanceof Request ? input.url : input.toString());
@@ -29,6 +32,7 @@ afterEach(async () => {
 });
 
 function keyed(f: Fixture, key: string, payload = body(f)) {
+  selectPrivateRolloutFixture(currentTest,f.localId);
   return call(`/api/pet/public/${f.slug}/turnos`, { method: "POST", headers: {
     "Content-Type": "application/json", Authorization: `Bearer ${f.secret}`, "Idempotency-Key": key,
   }, body: JSON.stringify(payload) });

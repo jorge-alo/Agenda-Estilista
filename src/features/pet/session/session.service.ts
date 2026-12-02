@@ -4,6 +4,7 @@ import { InvalidClientPhoneError, normalizeClientPhone } from "../../../shared/p
 import { generateOpaqueSecret, hashOpaqueSecret } from "./opaqueSecret";
 import { validatePetFrontendUrl } from "./session.link";
 import { startPetAccessDelivery, type PetAccessDelivery } from "./session.notification";
+import { isPetRolloutLocal } from '../shared/rolloutScope';
 import {
   PET_LOGIN_PURPOSE, PetSessionRequestError, validateConsumeToken, validateSessionPhone,
   type ConsumedPetAccess, type PetSessionContext,
@@ -206,7 +207,7 @@ export async function consumePetAccess(slug: string, body: unknown): Promise<Con
 interface SessionContextRow extends RowDataPacket, PetSessionContext {}
 
 export interface PetSessionMe {
-  cliente: { id:number; nombre: string };
+  cliente: { id?:number; nombre: string };
   mascotas: Array<{ id: number; nombre: string }>;
   proximosTurnos: Array<{
     id: number;
@@ -219,6 +220,8 @@ export interface PetSessionMe {
 }
 
 interface PetSessionMeRow extends RowDataPacket {
+  localSlug: string;
+  business_type: string;
   clienteNombre: string;
   mascotaId: number | null;
   mascotaNombre: string | null;
@@ -242,8 +245,10 @@ export async function findPetPublicSession(slug: string, secret: string): Promis
 
 export async function getPetSessionMe(context: PetSessionContext): Promise<PetSessionMe | null> {
   const [rows] = await pool.query<PetSessionMeRow[]>(
-    `SELECT c.nombre AS clienteNombre, m.id AS mascotaId, m.nombre AS mascotaNombre
+    `SELECT c.nombre AS clienteNombre, m.id AS mascotaId, m.nombre AS mascotaNombre,
+       l.slug AS localSlug, l.business_type
      FROM clientes c
+     JOIN locales l ON l.id = c.local_id
      LEFT JOIN mascota_clientes mc
        ON mc.cliente_id = c.id AND mc.local_id = c.local_id
      LEFT JOIN mascotas m
@@ -279,7 +284,8 @@ export async function getPetSessionMe(context: PetSessionContext): Promise<PetSe
     [context.localId, context.clienteId],
   );
   return {
-    cliente: { id:context.clienteId,nombre: rows[0].clienteNombre }, mascotas,
+    cliente: { nombre:rows[0].clienteNombre,...(isPetRolloutLocal({id:context.localId,slug:rows[0].localSlug,
+      business_type:rows[0].business_type})?{id:context.clienteId}:{}) }, mascotas,
     proximosTurnos: turnos.map(turno => ({
       id: turno.id, mascota: { id: turno.mascotaId, nombre: turno.mascotaNombre },
       fecha: turno.fecha, hora: turno.hora, servicio: turno.servicio, estado: turno.estado,

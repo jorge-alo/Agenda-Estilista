@@ -7,11 +7,15 @@ import { bloquearSesionParaReserva, comprobarVigenciaSesion } from "../session/s
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
 import { bloquearConfiguracionCreacion } from "./turnos.creation-locks";
 import { requirePetPublicBookingEnabled, type PetPublicBookingLocal } from "../shared/publicBookingAccess";
-import { bookingPayloadHash, insertFreeBookingOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
+import { BookingOperationError, optionalBookingKey, bookingPayloadHash, insertFreeBookingOperation, insertDepositBookingOperation,
+  prepareDepositOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
+import { assertPublicBookingKey, effectiveDeposit, publicBookingMode, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
 import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
+import { isProductionPilotParticipant, resolveProductionPilotContract } from '../payments/financial.policy';
+import { isPetRolloutLocal } from '../shared/rolloutScope';
 
 interface LocalRow extends RowDataPacket { business_type: string; pet_concurrent_capacity: number }
-interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal { slug: string }
+interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal, DepositPolicyRow { slug: string }
 interface ClienteRow extends RowDataPacket { nombre: string; telefono: string }
 interface MascotaRow extends RowDataPacket { activo: number; reserva_online_habilitada?: number }
 interface TurnoPetSnapshotRow extends RowDataPacket {
@@ -92,6 +96,14 @@ async function crearTurnoPetTransaccional(
 ): Promise<TurnoPetCreado | BookingOperationResult> {
   const session = autoridad.tipo === "PUBLIC" ? autoridad.session : null;
   const requestKey = autoridad.tipo === "PUBLIC" ? autoridad.requestKey : undefined;
+  const bookingContext=autoridad.tipo==='PUBLIC'?{...autoridad.session,slug:autoridad.slugEsperado}:undefined;
+  if(requestKey!==undefined&&(!bookingContext||!isPetRolloutLocal({id:bookingContext.localId,slug:bookingContext.slug,business_type:'PET_GROOMING'}))){
+    throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
+  }
+  if(requestKey!==undefined)optionalBookingKey(requestKey);
+  const mode = session ? publicBookingMode(process.env,bookingContext) : 'pilot_compatible';
+  if (session) assertPublicBookingKey(requestKey,bookingContext);
+  const pilot=isProductionPilotParticipant(process.env,bookingContext)?resolveProductionPilotContract(process.env):undefined;
   const payloadHash = requestKey ? bookingPayloadHash(data) : null;
   const localId = autoridad.tipo === "PUBLIC" ? autoridad.session.localId : autoridad.localId;
   const clienteId = autoridad.tipo === "PUBLIC" ? autoridad.session.clienteId : autoridad.clienteId;
@@ -105,7 +117,7 @@ async function crearTurnoPetTransaccional(
     // Lock even when there are no turns: all PET reservations of this local serialize here.
     const [locales] = await connection.query<LocalCreacionRow[]>(
       session
-        ? "SELECT id, business_type, pet_concurrent_capacity, activo, slug, suscripcion_estado, DATE_FORMAT(suscripcion_vencimiento, '%Y-%m-%d') AS suscripcion_vencimiento FROM locales WHERE id = ? FOR UPDATE"
+        ? "SELECT id, business_type, pet_concurrent_capacity, activo, slug, pet_deposit_enabled, pet_deposit_amount, suscripcion_estado, DATE_FORMAT(suscripcion_vencimiento, '%Y-%m-%d') AS suscripcion_vencimiento FROM locales WHERE id = ? FOR UPDATE"
         : "SELECT id, business_type, pet_concurrent_capacity FROM locales WHERE id = ? FOR UPDATE", [localId],
     );
     if (autoridad.tipo === "PUBLIC" && (!locales.length || locales[0].activo !== 1
@@ -116,6 +128,7 @@ async function crearTurnoPetTransaccional(
     if (locales[0].business_type !== "PET_GROOMING") {
       throw new TurnoPetError(403, "PET_LOCAL_REQUIRED", "Funcionalidad solo para PET_GROOMING");
     }
+    if(requestKey&&!isPetRolloutLocal({...locales[0],id:localId}))throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
     if (session) await bloquearSesionParaReserva(connection, session);
     if (session && requestKey && payloadHash) {
       const receipt = await readBookingOperation(connection, localId, clienteId, requestKey, payloadHash);
@@ -163,15 +176,28 @@ async function crearTurnoPetTransaccional(
     if (!slot) throw new TurnoPetError(409, "PET_SLOT_UNAVAILABLE", "El horario ya no está disponible");
     const horaFin = minutosAHora(slot.endMinutes);
 
+    const deposit = session ? effectiveDeposit(mode, locales[0],bookingContext) : { required: false, amount: null };
+    let prepared = null;
+    if (deposit.required) {
+      const integration = await readDepositIntegration(connection, localId);
+      if (!requestKey || !deposit.amount || integration.readiness !== 'ready' || !integration.receiver
+        || integration.payloadProfile !== 'local_test') {
+        throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
+      }
+      prepared = await prepareDepositOperation(connection, locales[0].slug, deposit.amount, integration.receiver,
+        process.env.FRONTEND_URL, integration.payloadProfile);
+    }
+
     const [turno] = await connection.query<ResultSetHeader>(
       `INSERT INTO turnos (
         local_id, fecha, hora, hora_fin, estilista_id, mascota_id, cliente_id,
         cliente_nombre, cliente_telefono, servicio_id, servicio_nombre_snapshot,
-        duracion_servicio_snapshot, alta_exigencia_snapshot, estado, pago_id
-      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'activo', NULL)`,
+        duracion_servicio_snapshot, alta_exigencia_snapshot, estado, pago_id, pet_deposit_expires_at
+      ) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
       [localId, data.fecha, data.hora, horaFin, data.mascotaId, clienteId,
         clientes[0].nombre, clientes[0].telefono, data.servicioId,
-        context.servicioNombre, context.duracionServicio, context.altaExigencia],
+        context.servicioNombre, context.duracionServicio, context.altaExigencia,
+        prepared ? 'pendiente_pago' : 'activo', prepared?.expires ?? null],
     );
     for (const extra of context.extras) {
       await connection.query(
@@ -180,12 +206,17 @@ async function crearTurnoPetTransaccional(
         [turno.insertId, extra.id, extra.nombre, extra.duracionMinutos],
       );
     }
-    // pilot_compatible only: never read a token, admit a payment or create a pending hold.
     const receipt = requestKey && payloadHash
-      ? await insertFreeBookingOperation(connection, localId, clienteId, turno.insertId, requestKey, payloadHash)
+      ? prepared
+        ? await insertDepositBookingOperation(connection, localId, clienteId, turno.insertId, requestKey, payloadHash, prepared,pilot)
+        : await insertFreeBookingOperation(connection, localId, clienteId, turno.insertId, requestKey, payloadHash)
       : null;
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
     if (session) await comprobarVigenciaSesion(connection, session);
+    if (prepared) {
+      const [deadline] = await connection.query<RowDataPacket[]>('SELECT CAST(? AS DATETIME(3))>UTC_TIMESTAMP(3) AS live', [prepared.expires]);
+      if (deadline[0]?.live !== 1) throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
+    }
     await connection.commit();
     if (receipt) return { receipt, replay: false };
     return {

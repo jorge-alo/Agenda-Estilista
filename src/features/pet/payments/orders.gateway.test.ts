@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import { FinancialCredential } from './credentials';
-import { buildOrderPayload, createOrdersGateway, orderPayloadHash, OrdersGatewayError } from './orders.gateway';
+import { buildLocalTestOrderPayload, buildOrderPayload, createOrdersGateway, orderPayloadHash, OrdersGatewayError } from './orders.gateway';
 
 beforeEach(t => {
   if (!('mock' in t)) throw new Error('FINANCIAL_MOCK_UNAVAILABLE');
@@ -28,6 +28,7 @@ test('Orders: exact canonical bytes/key, URLs without identity and deferred-meth
     assert.equal(payload.marketplace_fee,undefined); assert.equal(payload.expiration_time,'PT15M');
     assert.ok(payload.config.payment_method.not_allowed_types.includes('ticket'));
     assert.ok(payload.config.payment_method.not_allowed_types.includes('bank_transfer'));
+    assert.equal(payload.config.payment_method.not_allowed_types.length,6);
     assert.equal(payload.config.online.retries.allowed,false);
     for(const kind of ['success_url','failure_url','pending_url']){
       const url=new URL(payload.config.online[kind]); assert.equal(url.origin,'https://fixture.test');
@@ -37,6 +38,21 @@ test('Orders: exact canonical bytes/key, URLs without identity and deferred-meth
   });
   const result=await gateway.create(f.credential,f.expected,key);
   assert.equal(calls,1); assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
+});
+
+test('Orders: E2 ticket-only payload is canonical only with local-test gateway capability',async()=>{
+  const f=sample(),payload=buildLocalTestOrderPayload({operationId:f.id,amount:'12.34',frontendOrigin:'https://fixture.test',slug:'local-pet'});
+  const expected={...f.expected,payload,payloadHash:orderPayloadHash(payload)};
+  assert.deepEqual(JSON.parse(payload).config.payment_method.not_allowed_types,['ticket']);
+  let calls=0;
+  const denied=createOrdersGateway(async()=>{calls++;return Response.json(f.row);});
+  await assert.rejects(denied.create(f.credential,expected,randomUUID()),code('PET_ORDER_INVALID_PAYLOAD'));
+  assert.equal(calls,0);
+  const allowed=createOrdersGateway(async(_input,init)=>{
+    calls++; assert.equal(init?.body,payload); return Response.json(f.row);
+  },5000,undefined,undefined,{allowLocalTestPayload:true});
+  await allowed.create(f.credential,expected,randomUUID());
+  assert.equal(calls,1);
 });
 
 test('Orders: tampered payload/hash, fee or different origin operation rejected before HTTP',async()=>{
@@ -83,7 +99,8 @@ test('Orders: bounded search treats zero as inconclusive and multiple as ambiguo
   const f=sample();
   for(const [total,data,kind] of [['0',[],'inconclusive_empty'],['2',[f.row,f.row],'ambiguous'],['1',[f.row],'found']] as const){
     const gateway=createOrdersGateway(async input=>{
-      const url=new URL(String(input)); assert.equal(url.searchParams.get('page_size'),'2');
+      const url=new URL(String(input)); assert.equal(url.searchParams.get('limit'),'2');assert.equal(url.searchParams.get('offset'),'0');
+      assert.equal(url.searchParams.has('page'),false);assert.equal(url.searchParams.has('page_size'),false);
       assert.equal(url.searchParams.get('external_reference'),f.id); return Response.json({data,paging:{total}});
     });
     assert.equal((await gateway.search(f.credential,f.expected,'2026-11-27T00:00:00.000Z','2026-11-28T00:00:00.000Z')).kind,kind);
@@ -97,7 +114,8 @@ test('Orders: cancellation validates original Order BEFORE POST and preserves it
     if(init?.method==='POST'){assert.ok(String(input).endsWith('/cancel'));assert.equal(new Headers(init.headers).get('X-Idempotency-Key'),key);}
     return Response.json(f.row);
   });
-  await gateway.cancel(f.credential,f.expected,f.row.id,key); assert.deepEqual(calls,['GET','POST']);
+  const cancel=gateway.cancel;
+  await cancel(f.credential,f.expected,f.row.id,key); assert.deepEqual(calls,['GET','POST']);
   let foreignPosts=0;
   const foreign=createOrdersGateway(async(_input,init)=>{
     if(init?.method==='POST')foreignPosts++;

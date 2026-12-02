@@ -1,7 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { PoolConnection } from "mysql2/promise";
+import type { PoolConnection, RowDataPacket } from "mysql2/promise";
+import type { OAuthMetadataReceiver } from '../../mercadopago/oauth/oauth.metadata';
+import { buildLocalTestOrderPayload, orderPayloadHash } from './orders.gateway';
 import type { SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { projectReceipt, readReceiptRow, receiptClock, type BookingOperationReceipt } from './receipt';
+import { resolveProductionPilotContract, type ProductionPilotContract } from './financial.policy';
+import { assertProductionPilotSlot } from './productionPilot.admission';
 export type { BookingOperationReceipt } from './receipt';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -10,7 +14,7 @@ export class BookingOperationError extends Error {
   constructor(public readonly status: number, public readonly code: string) { super(code); }
 }
 
-/** Stage 2 deliberately has no financial runtime or configurable payment activation. */
+/** Header syntax is independent of rollout mode and administrative policy. */
 export function optionalBookingKey(value: unknown): string | undefined {
   if (value === undefined) return undefined;
   if (typeof value !== "string" || !UUID_V4.test(value)) {
@@ -49,5 +53,54 @@ export async function insertFreeBookingOperation(
      VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, [randomUUID(), localId, turnoId, clienteId, key, hash]);
   const receipt = await readBookingOperation(connection, localId, clienteId, key, hash);
   if (!receipt) throw new Error("PET_OPERATION_NOT_PERSISTED");
+  return receipt;
+}
+
+export interface PreparedDepositOperation {
+  id: string; amount: string; receiver: OAuthMetadataReceiver; created: string; expires: string;
+  mpKey: string; payload: string; payloadHash: Buffer;
+}
+
+/** No credentials or remote calls. Capture the DB instant once, only after slot/config locks. */
+export async function prepareDepositOperation(connection: PoolConnection, slug: string, amount: string,
+  receiver: OAuthMetadataReceiver, frontendOrigin: string | undefined,
+  payloadProfile: 'local_test'): Promise<PreparedDepositOperation> {
+  const id = randomUUID(), mpKey = randomUUID();
+  let payload: string;
+  try {
+    if (payloadProfile !== 'local_test') throw new Error('PET_ORDER_PAYLOAD_PROFILE_UNSUPPORTED');
+    payload = buildLocalTestOrderPayload({ operationId: id, amount, slug, frontendOrigin: frontendOrigin ?? '' });
+  }
+  catch { throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY'); }
+  const [times] = await connection.query<RowDataPacket[]>(`SELECT
+    DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%d %H:%i:%s.%f') AS created,
+    DATE_FORMAT(TIMESTAMPADD(SECOND,900,UTC_TIMESTAMP(3)),'%Y-%m-%d %H:%i:%s.%f') AS expires`);
+  if (!times[0] || ![times[0].created, times[0].expires].every(value => typeof value === 'string'
+    && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(value))) throw new Error('PET_OPERATION_CLOCK_INVALID');
+  return { id, amount, receiver, created: times[0].created, expires: times[0].expires,
+    mpKey, payload, payloadHash: orderPayloadHash(payload) };
+}
+
+export async function insertDepositBookingOperation(connection: PoolConnection, localId: number, clienteId: number,
+  turnoId: number, key: string, hash: Buffer, prepared: PreparedDepositOperation,
+  pilot?:ProductionPilotContract): Promise<BookingOperationReceipt> {
+  const { receiver } = prepared;
+  if(pilot||process.env.PET_FINANCIAL_PROFILE==='production_pilot'){
+    try{
+      const contract=process.env.PET_FINANCIAL_PROFILE==='production_pilot'?resolveProductionPilotContract(process.env):pilot!;
+      await assertProductionPilotSlot(connection,contract,{localId,clienteId,amount:prepared.amount,receiver});
+    }
+    catch{throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');}
+  }
+  await connection.query(`INSERT INTO pet_booking_operations
+    (id,local_id,turno_id,cliente_original_id,request_key,request_payload_hash,deposit_required,amount,currency,
+      created_at,updated_at,expires_at,application_id,environment,account_id,binding_id,seller_id,
+      external_reference,mp_idempotency_key,order_payload,order_payload_hash,checkout_state,next_reconcile_at)
+    VALUES (?,?,?,?,?,?,1,?,'ARS',?,?,?,?,?,?,?,?,?,?,?,?,'prepared',?)`,
+  [prepared.id,localId,turnoId,clienteId,key,hash,prepared.amount,prepared.created,prepared.created,prepared.expires,
+    receiver.applicationId,receiver.environment,receiver.accountId,receiver.bindingId,receiver.sellerId,
+    prepared.id,prepared.mpKey,prepared.payload,prepared.payloadHash,prepared.created]);
+  const receipt = await readBookingOperation(connection,localId,clienteId,key,hash);
+  if (!receipt) throw new Error('PET_OPERATION_NOT_PERSISTED');
   return receipt;
 }

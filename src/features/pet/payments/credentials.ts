@@ -21,19 +21,28 @@ export type CredentialResolution = { available: true; credential: FinancialCrede
 
 /** Dormant factory: no import-time env/network effects; readiness defaults closed. */
 export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
-  config: MpOAuthRuntimeConfig, provider: MpOAuthProvider, creationReady: () => boolean = () => false) {
-  async function resolve(localId: number, operationId: string, purpose: FinancialOAuthContext['purpose']): Promise<CredentialResolution> {
+  config: MpOAuthRuntimeConfig, provider: MpOAuthProvider | ((localId: number, operationId: string) => MpOAuthProvider),
+  creationReady: () => boolean = () => false,
+  authorize: (localId: number, operationId: string) => Promise<boolean> = async () => true) {
+  async function resolve(localId: number, operationId: string, purpose: FinancialOAuthContext['purpose'],allowRefresh=true): Promise<CredentialResolution> {
     if (purpose === 'creation' && !creationReady()) return { available: false, code: 'PET_INTEGRATION_UNAVAILABLE' };
     try {
+      if (!await authorize(localId, operationId)) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
       const store = createFinancialOAuthStore(db, cipher,
         { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose);
-      let access = await store.readUsableAccess(300);
+      let access = await store.readUsableAccess(allowRefresh?300:0);
       if (!access) {
-        if (!provider.refreshCredentials) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
-        await executeOAuthRefresh(store, (dispatch, retain) => provider.refreshCredentials!({
-          clientId: config.clientId, clientSecret: config.clientSecret, environment: config.environment,
-          sellerId: dispatch.sellerId, refreshToken: dispatch.refreshToken,
-        }, retain));
+        if(!allowRefresh)return {available:false,code:'PET_MP_CREDENTIAL_UNAVAILABLE'};
+        const scopedProvider = typeof provider === 'function' ? provider(localId, operationId) : provider;
+        if (!scopedProvider.refreshCredentials) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+        await executeOAuthRefresh(store, async (dispatch, retain) => {
+          // Recheck at the remote boundary, after OAuth's durable dispatch/locks, before token rotation.
+          if (!await authorize(localId, operationId)) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
+          return scopedProvider.refreshCredentials!({
+            clientId: config.clientId, clientSecret: config.clientSecret, environment: config.environment,
+            sellerId: dispatch.sellerId, refreshToken: dispatch.refreshToken,
+          }, retain);
+        });
         access = await store.readUsableAccess(0);
       }
       if (!access || !validId(access.accountId) || !validId(access.bindingId) || !validMpId(access.sellerId)) {
@@ -46,6 +55,7 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
     } catch { return { available: false, code: 'PET_MP_CREDENTIAL_UNAVAILABLE' }; }
   }
   return { resolveForCreation: (localId: number, operationId: string) => resolve(localId, operationId, 'creation'),
-    resolveForReconciliation: (localId: number, operationId: string) => resolve(localId, operationId, 'reconciliation') };
+    resolveForReconciliation: (localId: number, operationId: string) => resolve(localId, operationId, 'reconciliation'),
+    resolveForInspection:(localId:number,operationId:string)=>resolve(localId,operationId,'reconciliation',false) };
 }
 export type FinancialCredentialResolver = ReturnType<typeof createFinancialCredentialResolver>;

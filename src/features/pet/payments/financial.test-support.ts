@@ -38,7 +38,7 @@ export async function fixture(applicationId = `6${BigInt(`0x${randomBytes(10).to
   const binding = await adminStore.saveVerifiedGrant(ctx, { ...grant, expectedRevision: Number(existing?.credential_revision ?? 0) });
   return { ctx, slug, localId: local.insertId, clienteId: client.insertId, mascotaId: pet.insertId, servicioId: service.insertId,
     accountId: binding.accountId, bindingId: binding.id, grant, config: { clientId: applicationId, clientSecret: 'fixture-only',
-      environment: 'test' as const, frontendUrl: 'https://fixture.test' } };
+      environment: ctx.environment, frontendUrl: 'https://fixture.test' } };
 }
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 export async function operation(f: Fixture, seconds = 900) {
@@ -56,7 +56,7 @@ export async function operation(f: Fixture, seconds = 900) {
     seller_id,external_reference,mp_idempotency_key,order_payload,order_payload_hash,checkout_state)
     VALUES (?,?,?,?,?,?,1,'1.00','ARS',?,?,?,?,?,?,?,?,?,?,?,?,'prepared')`,
     [id,f.localId,turno.insertId,f.clienteId,randomUUID(),Buffer.alloc(32),time.created,time.created,time.expires,
-      f.ctx.applicationId,'test',f.accountId,f.bindingId,f.grant.sellerId,id,key,payload,orderPayloadHash(payload)]);
+      f.ctx.applicationId,f.ctx.environment,f.accountId,f.bindingId,f.grant.sellerId,id,key,payload,orderPayloadHash(payload)]);
   return { id, turnoId: turno.insertId, payload, key };
 }
 export type Operation = Awaited<ReturnType<typeof operation>>;

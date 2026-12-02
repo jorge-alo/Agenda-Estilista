@@ -11,6 +11,10 @@ import { autorizarMascota } from "./publicBooking.authorization";
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from "../turnos/turnos.service";
 import { BookingOperationError, type BookingOperationResult } from "../payments/bookingOperation";
+import { effectiveDeposit, publicBookingMode, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
+import { createPetFinancialRuntime } from '../payments/financial.runtime';
+import { getOwnBookingReceipt } from '../payments/receipt.service';
+import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { TurnoPetError, type SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { PetPublicBookingUnavailableError, PetPublicLocalUnavailableError, requirePetPublicBookingForLocal } from "../shared/publicBookingAccess";
 import {
@@ -72,16 +76,27 @@ async function listarExtrasPublicos(localId: number, mascotaId: number): Promise
  * Read-only, non-durable snapshot: availability and booking will revalidate.
  * Servicios and extras are fetched separately to avoid a cartesian product.
  */
-export async function obtenerOpcionesReserva(localId: number, clienteId: number, mascotaId: number): Promise<OpcionesReserva> {
+export async function obtenerOpcionesReserva(localId: number, clienteId: number, mascotaId: number,_slug?:string): Promise<OpcionesReserva> {
   try {
-    await requirePetPublicBookingForLocal(pool, localId);
+    const local = await requirePetPublicBookingForLocal(pool, localId);
     await autorizarMascota(localId, clienteId, mascotaId);
     const [servicios, extras] = await Promise.all([
       listarServiciosPublicos(localId, mascotaId),
       listarExtrasPublicos(localId, mascotaId),
     ]);
-    return { servicios, extras,bookingContract:{version:1,idempotencyRequired:false},
-      deposit:{required:false,amount:null,currency:'ARS',available:true} };
+    if(!isPetRolloutLocal(local))return {servicios,extras};
+    const bookingContext={localId,clienteId,slug:local.slug};
+    const mode = publicBookingMode(process.env,bookingContext);
+    let deposit: OpcionesReserva['deposit'] = {required:false,amount:null,currency:'ARS',available:true};
+    if (mode === 'required') {
+      const [rows] = await pool.query<(RowDataPacket & DepositPolicyRow)[]>(
+        'SELECT pet_deposit_enabled,pet_deposit_amount FROM locales WHERE id=?', [localId]);
+      if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
+      const effective = effectiveDeposit(mode, rows[0],bookingContext);
+      const available = !effective.required || (await readDepositIntegration(pool,localId)).readiness === 'ready';
+      deposit = {...effective,currency:'ARS',available};
+    }
+    return { servicios, extras,bookingContract:{version:1,idempotencyRequired:mode === 'required'}, deposit };
   } catch (error: unknown) {
     mapearErrorPublicBooking(error);
   }
@@ -177,13 +192,35 @@ export async function crearReservaPublica(
 export async function crearReservaPublicaIdempotente(
   context: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string,
 ): Promise<BookingOperationResult> {
+  let result: BookingOperationResult;
   try {
-    return await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey);
+    result = await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey);
   } catch (error: unknown) {
     if (error && typeof error === "object" && "code" in error
       && (error.code === "ER_LOCK_WAIT_TIMEOUT" || error.code === "ER_LOCK_DEADLOCK")) {
       throw new PublicBookingError(409, "PET_REQUEST_IN_PROGRESS", "Reintentar la misma operación");
     }
     mapearErrorPublicBooking(error);
+  }
+  // The creation transaction has committed AND released its connection. Replays never dispatch.
+  if (result.replay || !result.receipt.deposit.required) return result;
+  let dispatchFailed = false;
+  try {
+    const financial = createPetFinancialRuntime({db:pool,env:process.env});
+    if (!financial) dispatchFailed = true;
+    else {
+      const dispatched = await financial.dispatcher.dispatchCreation(context.localId,result.receipt.operationId);
+      dispatchFailed = dispatched.status === 'disabled' || dispatched.status === 'not_admitted';
+    }
+  } catch { dispatchFailed = true; /* The durable operation survives post-commit uncertainty. */ }
+  try {
+    const receipt = await getOwnBookingReceipt(context,slugEsperado,result.receipt.operationId);
+    if (dispatchFailed && receipt.checkout.status === 'generating' && receipt.checkout.code === null) {
+      receipt.checkout.code = 'PET_CHECKOUT_UNAVAILABLE';
+    }
+    return {...result,receipt};
+  } catch {
+    // A post-commit read/session failure cannot turn a known reservation into an unknown creation.
+    return {...result,receipt:{...result.receipt,checkout:{status:'generating',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'}}};
   }
 }

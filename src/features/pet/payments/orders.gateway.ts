@@ -1,17 +1,20 @@
 import { createHash } from 'node:crypto';
 import type { CreateOrderRequest } from 'mercadopago/dist/clients/order/create/types';
 import { FinancialCredential } from './credentials';
+import { providerDiagnostic, type FinancialAttempt, type FinancialDiagnostics, type AttemptKind } from './financial.diagnostics';
 
 const API = 'https://api.mercadopago.com/v1/orders';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const ORDER_ID = /^[A-Za-z0-9_-]{1,64}$/;
-const MAX_BYTES = 65536;
-const BLOCKED_TYPES = ['ticket','atm','bank_transfer','digital_currency','voucher','consumer_credits'];
+export const ORDERS_MAX_BYTES = 65536, ORDERS_TIMEOUT_MS = 5000;
+const LEGACY_BLOCKED_TYPES = ['ticket','atm','bank_transfer','digital_currency','voucher','consumer_credits'] as const;
+const LOCAL_TEST_BLOCKED_TYPES = ['ticket'] as const;
 
 export class OrdersGatewayError extends Error {
   constructor(readonly code: 'PET_ORDER_UNAVAILABLE' | 'PET_ORDER_TIMEOUT' | 'PET_ORDER_NOT_FOUND'
     | 'PET_ORDER_CONFLICT' | 'PET_ORDER_INVALID_RESPONSE' | 'PET_ORDER_IDENTITY_MISMATCH'
-    | 'PET_ORDER_INVALID_PAYLOAD', readonly retryAfterMs: number | null = null) { super(code); }
+    | 'PET_ORDER_INVALID_PAYLOAD' | 'PET_ORDER_DIAGNOSTIC_UNAVAILABLE', readonly retryAfterMs: number | null = null,
+    readonly field?:string, public diagnosticAttemptId?:string) { super(code); }
 }
 export function amountInCents(value: unknown): bigint {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$/.test(value)) {
@@ -21,7 +24,8 @@ export function amountInCents(value: unknown): bigint {
   return BigInt(whole) * 100n + BigInt(cents.padEnd(2, '0'));
 }
 export function orderPayloadHash(payload: string): Buffer { return createHash('sha256').update(payload, 'utf8').digest(); }
-export function buildOrderPayload(input: { operationId: string; amount: string; frontendOrigin: string; slug: string }): string {
+type OrderPayloadInput = { operationId: string; amount: string; frontendOrigin: string; slug: string };
+function buildOrderPayloadForTypes(input: OrderPayloadInput, blockedTypes: readonly string[]): string {
   if (!UUID.test(input.operationId) || !/^[a-z0-9-]{1,160}$/.test(input.slug) || amountInCents(input.amount) <= 0n
     || !/^(0|[1-9][0-9]{0,7})\.[0-9]{2}$/.test(input.amount)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
   let origin: URL;
@@ -37,94 +41,144 @@ export function buildOrderPayload(input: { operationId: string; amount: string; 
     total_amount: input.amount, external_reference: input.operationId, expiration_time: 'PT15M',
     items: [{ title: 'Seña de reserva PET', quantity: 1, unit_price: input.amount }],
     config: { online: { success_url: back.toString(), failure_url: back.toString(), pending_url: back.toString(),
-      retries: { allowed: false } }, payment_method: { max_installments: 1, not_allowed_types: [...BLOCKED_TYPES] } },
+      retries: { allowed: false } }, payment_method: { max_installments: 1, not_allowed_types: [...blockedTypes] } },
   } satisfies CreateOrderRequest;
   return JSON.stringify(payload);
 }
+/** Historical canonical payload retained for persisted operations. */
+export function buildOrderPayload(input: OrderPayloadInput): string {
+  return buildOrderPayloadForTypes(input, LEGACY_BLOCKED_TYPES);
+}
+/** E2-validated payload shape; only the explicitly authorized local-test runtime may dispatch it. */
+export function buildLocalTestOrderPayload(input: OrderPayloadInput): string {
+  return buildOrderPayloadForTypes(input, LOCAL_TEST_BLOCKED_TYPES);
+}
 
 export interface OrderExpectation { externalReference: string; amount: string; payload?: string; payloadHash?: Buffer }
+export type OrderSearchResult=({kind:'inconclusive_empty'|'ambiguous'}|{kind:'found';order:OrderSnapshot})&{diagnosticAttemptId?:string};
 export interface OrderSnapshot {
+  diagnosticAttemptId?: string;
   id: string; sellerId: string; applicationId: string; externalReference: string; amount: string; currency: 'ARS';
   status: string; statusDetail: string | null; checkoutUrl: string | null; updatedAt: string | null;
   transactions: { payments: Record<string, string>[]; refunds: Record<string, string>[]; chargebacks: Record<string, string>[] };
 }
-function object(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+export interface InspectionDiagnosticOptions { includeOrderSummary?: boolean }
+const MAX_INSPECTION_TRANSACTION_STATES=20;
+function inspectionDiagnosticFacts(order:OrderSnapshot):Record<string,unknown>{
+  const states=(rows:Record<string,string>[])=>rows.slice(0,MAX_INSPECTION_TRANSACTION_STATES).map(row=>({
+    ...(row.status?{status:row.status}:{}),...(row.status_detail?{status_detail:row.status_detail}:{})}));
+  const payments=order.transactions.payments,refunds=order.transactions.refunds,chargebacks=order.transactions.chargebacks;
+  return {providerOrder:{status:order.status,...(order.statusDetail?{status_detail:order.statusDetail}:{})},
+    providerTransactions:{paymentCount:payments.length,payments:states(payments),refundCount:refunds.length,refunds:states(refunds),
+      chargebackCount:chargebacks.length,chargebacks:states(chargebacks),
+      truncated:payments.length>MAX_INSPECTION_TRANSACTION_STATES||refunds.length>MAX_INSPECTION_TRANSACTION_STATES
+        ||chargebacks.length>MAX_INSPECTION_TRANSACTION_STATES}};
+}
+function object(value: unknown,field='body'): Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,field);
   return value as Record<string, unknown>;
 }
-function providerId(value: unknown): string {
+function providerId(value: unknown,field:string): string {
   const text = typeof value === 'number' && Number.isSafeInteger(value) ? String(value) : value;
-  if (typeof text !== 'string' || !/^[1-9][0-9]{0,31}$/.test(text)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+  if (typeof text !== 'string' || !/^[1-9][0-9]{0,31}$/.test(text)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,field);
   return text;
 }
-function tag(value: unknown, max: number): string {
+function tag(value: unknown, max: number,field='body'): string {
   if (typeof value !== 'string' || value.length > max || !/^[a-zA-Z0-9_.:-]+$/.test(value)) {
-    throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+    throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,field);
   }
   return value;
 }
 function checkoutUrl(value: unknown): string | null {
   if (value == null) return null;
-  if (typeof value !== 'string' || value.length > 4096) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+  if (typeof value !== 'string' || value.length > 4096) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'checkout_url');
   let url: URL;
-  try { url = new URL(value); } catch { throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE'); }
+  try { url = new URL(value); } catch { throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'checkout_url'); }
   if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash
     || !['www.mercadopago.com.ar','sandbox.mercadopago.com.ar'].includes(url.hostname)) {
-    throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+    throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'checkout_url.host');
   }
   return value;
 }
-function evidence(value: unknown): Record<string, string>[] {
+function evidence(value: unknown,field:string): Record<string, string>[] {
   if (value === undefined) return [];
-  if (!Array.isArray(value) || value.length > 100) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+  if (!Array.isArray(value) || value.length > 100) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,field);
   return value.map(item => {
-    const record = object(item), result: Record<string, string> = {};
+    const record = object(item,field), result: Record<string, string> = {};
     for (const key of ['id','payment_id','transaction_id','case_id','reference_id','status','status_detail',
       'amount','paid_amount','refunded_amount','currency']) {
       if (record[key] !== undefined) {
         const text = typeof record[key] === 'number' && Number.isSafeInteger(record[key]) ? String(record[key]) : record[key];
-        result[key] = tag(text, 64);
+        result[key] = tag(text, 64,field);
       }
     }
     return result;
   });
 }
 function parseOrder(value: unknown, credential: FinancialCredential, expected: OrderExpectation, id?: string): OrderSnapshot {
-  const row = object(value), integration = object(row.integration_data);
-  const sellerId = providerId(row.user_id), applicationId = providerId(integration.application_id);
-  if (typeof row.id !== 'string' || !ORDER_ID.test(row.id)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
-  if ((id !== undefined && row.id !== id) || sellerId !== credential.sellerId || applicationId !== credential.applicationId
-    || row.external_reference !== expected.externalReference || row.currency !== 'ARS'
-    || amountInCents(row.total_amount) !== amountInCents(expected.amount) || row.type !== 'online') {
-    throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
+  const row = object(value), integration = object(row.integration_data,'integration_data');
+  const sellerId = providerId(row.user_id,'user_id'), applicationId = providerId(integration.application_id,'integration_data.application_id');
+  if (typeof row.id !== 'string' || !ORDER_ID.test(row.id)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'id');
+  for(const [field,valid] of [['id',id===undefined||row.id===id],['user_id',sellerId===credential.sellerId],
+    ['integration_data.application_id',applicationId===credential.applicationId],['external_reference',row.external_reference===expected.externalReference],
+    ['currency',row.currency==='ARS'],['type',row.type==='online']] as const){
+    if(!valid)throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH',null,field);
   }
-  const transactions = row.transactions === undefined ? {} : object(row.transactions);
+  let amount:bigint;
+  // Preserve the prior financial-mismatch classification for malformed money, as well as rejection.
+  try{amount=amountInCents(row.total_amount);}catch{throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD',null,'total_amount');}
+  if(amount!==amountInCents(expected.amount))throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH',null,'total_amount');
+  const transactions = row.transactions === undefined ? {} : object(row.transactions,'transactions');
   const updatedAt = row.last_updated_date;
   if (updatedAt !== undefined && (typeof updatedAt !== 'string' || updatedAt.length > 40
-    || !Number.isFinite(Date.parse(updatedAt)))) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+    || !Number.isFinite(Date.parse(updatedAt)))) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'last_updated_date');
   return { id: row.id, sellerId, applicationId, externalReference: expected.externalReference, amount: expected.amount,
-    currency: 'ARS', status: tag(row.status, 32), statusDetail: row.status_detail == null ? null : tag(row.status_detail, 64),
+    currency: 'ARS', status: tag(row.status, 32,'status'), statusDetail: row.status_detail == null ? null : tag(row.status_detail, 64,'status_detail'),
     checkoutUrl: checkoutUrl(row.checkout_url), updatedAt: typeof updatedAt === 'string' ? updatedAt : null,
-    transactions: { payments: evidence(transactions.payments), refunds: evidence(transactions.refunds), chargebacks: evidence(transactions.chargebacks) } };
+    transactions: { payments: evidence(transactions.payments,'transactions.payments'), refunds: evidence(transactions.refunds,'transactions.refunds'), chargebacks: evidence(transactions.chargebacks,'transactions.chargebacks') } };
 }
-function validatePayload(expected: OrderExpectation): string {
+function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean): string {
   try {
     if (!expected.payload || !Buffer.isBuffer(expected.payloadHash)
       || !orderPayloadHash(expected.payload).equals(expected.payloadHash)) throw new Error();
     const payload = object(JSON.parse(expected.payload)), config = object(payload.config), online = object(config.online);
     const url = new URL(String(online.success_url));
-    const canonical = buildOrderPayload({ operationId: expected.externalReference, amount: expected.amount,
-      frontendOrigin: url.origin, slug: url.pathname.slice(1) });
-    if (canonical !== expected.payload) throw new Error();
+    const input = { operationId: expected.externalReference, amount: expected.amount,
+      frontendOrigin: url.origin, slug: url.pathname.slice(1) };
+    const historicalCanonical = buildOrderPayload(input);
+    const localTestCanonical = allowLocalTestPayload ? buildLocalTestOrderPayload(input) : null;
+    if (historicalCanonical !== expected.payload && localTestCanonical !== expected.payload) throw new Error();
     return expected.payload;
-  } catch { throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD'); }
+  } catch { throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD',null,'payload'); }
 }
 
 /** Explicit injected transport, fixed API origin, no import-time calls and no retry loop. */
-export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = 5000) {
-  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 5000) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-  async function request(path: string, credential: FinancialCredential, method = 'GET', body?: string, key?: string): Promise<unknown> {
+export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_TIMEOUT_MS,
+  beforeRequest?: (credential: FinancialCredential) => Promise<void>, diagnostics?:FinancialDiagnostics,
+  options: { allowLocalTestPayload?: boolean } = {}) {
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ORDERS_TIMEOUT_MS) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+  async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>):Promise<T>{
+    await beforeRequest?.(credential);
+    let attempt:FinancialAttempt|undefined;
+    if(diagnostics){try{attempt=await diagnostics.start(credential,kind);}catch{throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');}}
+    const facts:Record<string,unknown>={outcome:'blocked'},start=Date.now();
+    try{
+      const result=await work(attempt,facts);
+      await attempt?.record('result',{...facts,elapsedMs:Date.now()-start}).catch(()=>undefined);
+      return result;
+    }catch(error){
+      const safe=error instanceof OrdersGatewayError?error:new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+      if(safe.code==='PET_ORDER_TIMEOUT')facts.outcome='timeout';
+      else if(safe.field&&facts.outcome!=='body_limit'&&facts.outcome!=='invalid_json')facts.outcome='parser_rejected';
+      await attempt?.record('result',{...facts,code:safe.code,field:safe.field,elapsedMs:Date.now()-start}).catch(()=>undefined);
+      safe.diagnosticAttemptId=attempt?.id;throw safe;
+    }
+  }
+  async function request(path: string, credential: FinancialCredential, facts:Record<string,unknown>,attempt:FinancialAttempt|undefined,
+    method = 'GET', body?: string, key?: string): Promise<unknown> {
     if (!(credential instanceof FinancialCredential)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+    // Also runs between cancel's identity GET and its POST; no remote request bypasses runtime scope.
+    await beforeRequest?.(credential);
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
     function limited<T>(promise: Promise<T>): Promise<T> {
       return new Promise((resolve, reject) => {
@@ -138,20 +192,22 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = 5000) {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let response: Response | undefined;
     try {
+      facts.outcome='transport_error';
       response = await limited(fetchImpl(`${API}${path}`, { method, body, signal: controller.signal,
         redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { Accept: 'application/json',
           Authorization: credential.authorization(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(key ? { 'X-Idempotency-Key': key } : {}) } }));
-      if (!response.ok) {
-        const retry = response.headers.get('retry-after');
-        const milliseconds = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : retry ? Math.max(0, Date.parse(retry) - Date.now()) : NaN;
-        throw new OrdersGatewayError(response.status === 404 ? 'PET_ORDER_NOT_FOUND'
-          : response.status === 409 ? 'PET_ORDER_CONFLICT' : 'PET_ORDER_UNAVAILABLE',
-          Number.isSafeInteger(milliseconds) ? milliseconds : null);
-      }
+      const retry=response.headers.get('retry-after');
+      const milliseconds=retry&&/^\d+$/.test(retry)?Number(retry)*1000:retry?Math.max(0,Date.parse(retry)-Date.now()):NaN;
+      Object.assign(facts,{outcome:'headers',httpStatus:response.status,contentType:response.headers.get('content-type')?.split(';')[0]??'unknown',
+        requestId:response.headers.get('x-request-id'),correlationId:response.headers.get('x-correlation-id'),
+        retryAfterMs:Number.isSafeInteger(milliseconds)?milliseconds:undefined});
+      await attempt?.record('headers',facts).catch(()=>undefined);
+      const httpError=()=>new OrdersGatewayError(response!.status===404?'PET_ORDER_NOT_FOUND':response!.status===409?'PET_ORDER_CONFLICT':'PET_ORDER_UNAVAILABLE',
+        Number.isSafeInteger(milliseconds)?milliseconds:null);
       const length = response.headers.get('content-length');
-      if (length && (!/^\d+$/.test(length) || Number(length) > MAX_BYTES)) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
-      if (!response.body) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+      if (length && (!/^\d+$/.test(length) || Number(length) > ORDERS_MAX_BYTES)) {facts.outcome='body_limit';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
+      if (!response.body) {facts.outcome=response.ok?'parser_rejected':'http_error';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
       reader = response.body.getReader();
       const chunks: Buffer[] = [];
       let bytes = 0;
@@ -159,10 +215,16 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = 5000) {
         const chunk = await limited(reader.read());
         if (chunk.done) break;
         bytes += chunk.value.byteLength;
-        if (bytes > MAX_BYTES) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+        facts.bodyBytes=bytes;
+        if (bytes > ORDERS_MAX_BYTES) {facts.outcome='body_limit';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
         chunks.push(Buffer.from(chunk.value));
       }
-      return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown;
+      let parsed:unknown;
+      try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{facts.outcome='invalid_json';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
+      if(!response.ok){Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});throw httpError();}
+      // Quarantined hint only. It is NOT used for association or money unless the complete parser succeeds.
+      if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))facts.candidateOrderId=(parsed as Record<string,unknown>).id;
+      return parsed;
     } catch (error) { throw error instanceof OrdersGatewayError ? error : new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE'); }
     finally {
       clearTimeout(timer);
@@ -176,41 +238,69 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = 5000) {
       throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     }
   }
+  async function get(credential:FinancialCredential,expected:OrderExpectation,id:string,options:InspectionDiagnosticOptions={}){
+    validateReference(credential,expected);
+    if(!ORDER_ID.test(id))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+    return execute(credential,'get',async(attempt,facts)=>{
+      const result=parseOrder(await request(`/${encodeURIComponent(id)}`,credential,facts,attempt),credential,expected,id);
+      Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},
+        options.includeOrderSummary?inspectionDiagnosticFacts(result):{});
+      result.diagnosticAttemptId=attempt?.id;return result;
+    });
+  }
   return {
     async create(credential: FinancialCredential, expected: OrderExpectation, key: string) {
       validateReference(credential, expected);
       if (credential.purpose !== 'creation' || !UUID.test(key)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-      return parseOrder(await request('', credential, 'POST', validatePayload(expected), key), credential, expected);
+      return execute(credential,'create',async(attempt,facts)=>{
+        const result=parseOrder(await request('',credential,facts,attempt,'POST',
+          validatePayload(expected, options.allowLocalTestPayload === true),key),credential,expected);
+        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id});result.diagnosticAttemptId=attempt?.id;return result;
+      });
     },
-    async get(credential: FinancialCredential, expected: OrderExpectation, id: string) {
-      validateReference(credential, expected);
-      if (!ORDER_ID.test(id)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-      return parseOrder(await request(`/${encodeURIComponent(id)}`, credential), credential, expected, id);
-    },
-    async search(credential: FinancialCredential, expected: OrderExpectation, begin: string, end: string) {
+    get,
+    async search(credential: FinancialCredential, expected: OrderExpectation, begin: string, end: string,
+      options:InspectionDiagnosticOptions={}):Promise<OrderSearchResult> {
       validateReference(credential, expected);
       if (![begin,end].every(value => /^\d{4}-\d\d-\d\dT.*Z$/.test(value) && Number.isFinite(Date.parse(value)))
-        || Date.parse(begin) > Date.parse(end)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+        || Date.parse(begin) > Date.parse(end)||Date.parse(end)-Date.parse(begin)>30*86400000) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       const params = new URLSearchParams({ external_reference: expected.externalReference, begin_date: begin,
-        end_date: end, page: '1', page_size: '2' });
-      const result = object(await request(`?${params.toString()}`, credential)), paging = object(result.paging);
+        end_date: end, offset: '0', limit: '2' });
+      return execute(credential,'search',async(attempt,facts)=>{
+      const result = object(await request(`?${params.toString()}`,credential,facts,attempt)), paging = object(result.paging,'search.paging');
       if (!Array.isArray(result.data) || result.data.length > 2 || !/^\d+$/.test(String(paging.total))) {
-        throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE');
+        throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'search.data');
       }
       const total = Number(paging.total);
-      if (total === 0 && result.data.length === 0) return { kind: 'inconclusive_empty' as const };
-      if (total !== 1 || result.data.length !== 1) return { kind: 'ambiguous' as const };
-      return { kind: 'found' as const, order: parseOrder(result.data[0], credential, expected) };
+      if(!Number.isSafeInteger(total))throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'search.paging');
+      Object.assign(facts,{matches:result.data.length,total});
+      if (total === 0 && result.data.length === 0) {facts.outcome='empty';return { kind: 'inconclusive_empty' as const,diagnosticAttemptId:attempt?.id };}
+      if (total !== 1 || result.data.length !== 1) {facts.outcome='ambiguous';return { kind: 'ambiguous' as const,diagnosticAttemptId:attempt?.id };}
+      const order=parseOrder(result.data[0],credential,expected);order.diagnosticAttemptId=attempt?.id;
+      Object.assign(facts,{outcome:'parsed',verifiedOrderId:order.id},
+        options.includeOrderSummary?inspectionDiagnosticFacts(order):{});
+      return { kind: 'found' as const, order,diagnosticAttemptId:attempt?.id };
+      });
     },
     async cancel(credential: FinancialCredential, expected: OrderExpectation, id: string, persistedKey: string) {
       validateReference(credential, expected);
       if (!ORDER_ID.test(id) || !UUID.test(persistedKey)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       // Check immutable receiver/reference BEFORE a destructive call, not only in its response.
-      const before = parseOrder(await request(`/${encodeURIComponent(id)}`, credential), credential, expected, id);
+      const before = await get(credential,expected,id);
       if (before.status !== 'created' || before.transactions.payments.some(payment =>
         ['approved','processed','processing','accredited','in_process'].includes(payment.status ?? ''))) return before;
-      return parseOrder(await request(`/${encodeURIComponent(id)}/cancel`, credential, 'POST', undefined, persistedKey), credential, expected, id);
+      return execute(credential,'cancel',async(attempt,facts)=>{
+        const result=parseOrder(await request(`/${encodeURIComponent(id)}/cancel`,credential,facts,attempt,'POST',undefined,persistedKey),credential,expected,id);
+        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id});result.diagnosticAttemptId=attempt?.id;return result;
+      });
     },
   };
 }
 export type OrdersGateway = ReturnType<typeof createOrdersGateway>;
+
+/** Orders search has a maximum fixed interval of 30 days; admission itself is bounded by the hold. */
+export function orderSearchRange(created:string,now=Date.now()){
+  const begin=Date.parse(created)-600000,end=Math.min(now,begin+30*86400000);
+  if(!Number.isFinite(begin)||!Number.isFinite(end)||begin>end)throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+  return {begin:new Date(begin).toISOString(),end:new Date(end).toISOString()};
+}

@@ -32,7 +32,9 @@ function reconciler(f:Fixture,op:Operation,remote:(credential:FinancialCredentia
   const injected:OrdersGateway={create:async()=>{throw new Error('CREATE_FORBIDDEN');},
     get:async (credential:FinancialCredential)=>remote(credential),search,
     cancel:async (credential:FinancialCredential,_expected:OrderExpectation,_id:string)=>cancel(credential)} as unknown as OrdersGateway;
-  return createPetOrderReconciler({db,gateway:injected,resolver,dispatcher:{dispatchCreation:dispatch}});
+  return createPetOrderReconciler({db,gateway:injected,resolver,dispatcher:{dispatchCreation:dispatch},
+    scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,
+      local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId}}});
 }
 function webhookSignature(dataId:string,requestId:string,ts:string){
   const manifest=`id:${dataId.toLowerCase()};request-id:${requestId};ts:${ts};`;
