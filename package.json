@@ -8,6 +8,7 @@
     "oauth:local:check": "node --require ts-node/register/transpile-only src/scripts/check-local-oauth.ts",
     "oauth:local:relay": "node --require ts-node/register/transpile-only src/scripts/local-oauth-callback-relay.ts",
     "oauth:local:inspect-retained": "node --require ts-node/register/transpile-only src/scripts/inspect-retained-oauth-local.ts",
+    "test:pet-session-notification": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 src/features/pet/session/session.notification.test.ts",
     "test:oauth-local": "node --require ts-node/register/transpile-only --require ./src/features/pagos/pagos.test.setup.ts --test --test-concurrency=1 --test-timeout=20000 src/features/mercadopago/oauth/oauth.local.test.ts src/features/mercadopago/oauth/oauth.local-relay.test.ts src/features/mercadopago/oauth/oauth.local.store.test.ts src/features/mercadopago/oauth/oauth.retained-inspection.test.ts",
     "build": "tsc",
     "start": "node dist/server.js",
