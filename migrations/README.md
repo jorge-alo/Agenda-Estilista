@@ -3,6 +3,15 @@
 Las migraciones se aplican por destino autorizado, con preflight; no hay autorización para
 ejecutar automáticamente todos los SQL de esta carpeta.
 
+## Estado productivo reportado — 2026-12-01
+
+El operador informó la aplicación manual en Railway de las diez migraciones listadas en
+`../../docs/progress/production-pilot-migration-close-2026-12-01.md`, con verificación estructural PASS,
+35 tablas/13 triggers y las nueve tablas nuevas vacías. Ese CLOSE posterior supersede, como estado
+actual del destino, las notas históricas “solo Docker” de las etapas locales que siguen abajo. OpenCode
+no accedió a Railway ni ejecutó SQL. No reejecutar ni usar los runners locales contra Railway. Este
+cierre estructural no autoriza despliegue de código, predeploy financiero ni apertura de gates.
+
 ## 20261125 — OAuth
 
 - `20261125_002_mp_oauth_complete.sql`: **única migración inicial/canónica** para esquema sin
@@ -60,7 +69,9 @@ ejecutar automáticamente todos los SQL de esta carpeta.
   FKs, CHECKs y triggers comprobados. Contenedor eliminado. **No sustituye** el inventario ni la
   validación sobre el esquema existente/productivo, y no autoriza Railway. Detalle: DB §39.
 
-Aplicadas solo en `agenda_mysql / agenda_db`. No aplicar en Railway sin aprobación separada.
+Los runners descritos arriba son Docker/local-only y no deben usarse en Railway. El estado productivo
+posterior es el reportado en el CLOSE del operador arriba; no inferir de estas instrucciones locales que
+falte DDL ni volver a aplicarlo.
 Detalle, precondiciones, evidencia y rollback no destructivo: `../../docs/database.md` §29.
 
 ## 20261129 — diagnóstico durable de Orders (validado solo en contenedor aislado)
