@@ -28,7 +28,8 @@ test('production pilot: immutable fixed contract, creation hard-blocked, indepen
 test('production pilot: no flag, malformed scope or global required mode can bypass pending predeploy',()=>{
   for(const patch of [{NODE_ENV:'test'},{MP_DEPOSITS_LOCAL_SANDBOX:'true'},{MP_DEPOSITS_LOCAL_SANDBOX:'FALSE'},{MP_DEPOSITS_ENVIRONMENT:'test'},
     {PET_BOOKING_MODE:'required'},{PET_FINANCIAL_PILOT_LOCAL_ID:undefined},{PET_FINANCIAL_PILOT_CLIENT_ID:'0'},
-    {PET_FINANCIAL_PILOT_BINDING_ID:'01'},{PET_FINANCIAL_PILOT_SELLER_ID:'test-user'},{PET_FINANCIAL_PILOT_AMOUNT:'0.00'},
+    {PET_FINANCIAL_PILOT_BINDING_ID:'01'},{PET_FINANCIAL_PILOT_SELLER_ID:undefined},
+    {PET_FINANCIAL_PILOT_SELLER_ID:'test-user'},{PET_FINANCIAL_PILOT_AMOUNT:'0.00'},
     {PET_FINANCIAL_PILOT_AMOUNT:'1'},{PET_FINANCIAL_PILOT_ENDS_AT:'2026-11-30T10:00:00.000Z'},
     {PET_FINANCIAL_PILOT_STARTS_AT:'2026-02-30T10:00:00.000Z'},
     {PET_FINANCIAL_PILOT_CREATION_ENABLED:'true'},{PET_FINANCIAL_RECONCILIATION_ENABLED:'TRUE'},

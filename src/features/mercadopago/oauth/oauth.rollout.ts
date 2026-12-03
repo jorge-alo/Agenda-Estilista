@@ -11,16 +11,19 @@ export function assertOAuthRolloutLocal(local: PetRolloutLocal | null | undefine
 /** Admissions own local -> actor/origin -> gate, acquired before account locks.
  * Gate-free readers use READ COMMITTED with their own account S-locked and no foreign-row locks.
  * History counts too: unlink does not make a remotely shared rotating credential exclusive.
- * OAuth authorization is independent of financial execution/creation flags. */
+ * OAuth authorization is independent of the financial manifest and money flags.
+ * Only pre-exchange admission may discover a seller; credential consumers require one. */
 export async function assertExclusiveOAuthSeller(connection: PoolConnection, ctx: OAuthActorContext,
-  env: OAuthRolloutEnvironment, sellerId?: string, locking=true): Promise<string> {
+  sellerId?: string, locking=true, allowDiscovery=false): Promise<string|undefined> {
   const lock=locking?'FOR SHARE':'';
   const [history] = await connection.query<RowDataPacket[]>(`SELECT a.seller_id FROM mp_oauth_bindings b
     JOIN mp_oauth_accounts a ON a.id=b.account_id AND a.application_id=b.application_id AND a.environment=b.environment
     WHERE b.local_id=? AND b.application_id=? AND b.environment=? ORDER BY b.id DESC LIMIT 1 ${lock}`,
     [ctx.localId, ctx.applicationId, ctx.environment]);
-  const configured = env.PET_FINANCIAL_PILOT_SELLER_ID;
-  const expected = configured === undefined ? history[0]?.seller_id : configured;
+  const expected = history.length ? history[0].seller_id : sellerId;
+  // No identity exists before the first code exchange. This does not assert exclusivity;
+  // staging and confirmation must check the concrete, provider-verified seller.
+  if (!history.length && sellerId === undefined && allowDiscovery) return undefined;
   if (!validMpId(expected) || (sellerId !== undefined && sellerId !== expected)
     || (history.length && history[0].seller_id !== expected)) throw new MpOAuthError('SELLER_CHANGE_UNAVAILABLE');
   const [foreign] = await connection.query<RowDataPacket[]>(`SELECT b.id FROM mp_oauth_bindings b

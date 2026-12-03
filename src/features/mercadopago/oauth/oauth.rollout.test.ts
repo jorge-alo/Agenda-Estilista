@@ -19,7 +19,8 @@ beforeEach(t => {
 });
 function selected(t: TestContext, f: Fixture) {
   selectPrivateRolloutFixture(t,f.localId);
-  const env = { ...process.env, PET_FINANCIAL_PILOT_LOCAL_ID:String(f.localId), PET_FINANCIAL_PILOT_SELLER_ID:f.grant.sellerId };
+  const env:Record<string,string|undefined> = { ...process.env, PET_FINANCIAL_PILOT_LOCAL_ID:String(f.localId) };
+  delete env.PET_FINANCIAL_PILOT_SELLER_ID;
   return { env, store:createMpOAuthStore(pool,cipher,env) };
 }
 const code = (expected:string) => (error:unknown) => error instanceof MpOAuthError && error.code===expected;
@@ -112,13 +113,92 @@ test('rollout OAuth: wrong persisted slug and absent selector never authorize a 
   }
 });
 
-test('rollout OAuth: the first binding requires an expected seller, not the financial manifest or money gates',async t=>{
-  const f=await fixture(),{env}=selected(t,f);
+test('rollout OAuth: first binding discovers verified seller without financial seller or money gates and requires confirmation',async t=>{
+  const f=await fixture(),{store}=selected(t,f),calls:string[]=[],seller='99887766';
   await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
-  const unknown:Record<string,string|undefined>={...env};delete unknown.PET_FINANCIAL_PILOT_SELLER_ID;
-  await assert.rejects(createMpOAuthStore(pool,cipher,unknown).createAttempt(f.ctx,MP_OAUTH_REDIRECT_URI),code('SELLER_CHANGE_UNAVAILABLE'));
-  const attempt=await createMpOAuthStore(pool,cipher,env).createAttempt(f.ctx,MP_OAUTH_REDIRECT_URI);
-  assert.ok(attempt.attemptId);
+  const service=createMpOAuthService(f.config,store,provider(f,calls,seller).provider);
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  assert.equal((await service.status(f.ctx)).binding,null);
+  const callback=await service.callback({state,code:'fixture-code'}),attempt=Number(new URL(callback.redirectUrl).searchParams.get('attempt_id'));
+  assert.equal(new URL(callback.redirectUrl).searchParams.get('mp_oauth'),'confirmation');
+  const pending=await service.status(f.ctx,attempt);
+  assert.equal(pending.binding,null);assert.equal(pending.pendingConfirmation?.sellerId,seller);
+  assert.equal((await service.confirm(f.ctx,attempt)).status,'confirmed');
+  assert.equal((await service.status(f.ctx)).binding?.sellerId,seller);
+  assert.deepEqual(await service.refresh(f.ctx),{status:'ready'});
+  assert.deepEqual(calls,['POST:/oauth/token','GET:/users/me']);
+  const [money]=await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pet_booking_operations WHERE local_id=?',[f.localId]);
+  assert.equal(Number(money.n),0);
+});
+
+test('rollout OAuth: financial seller configuration cannot select or replace the OAuth seller',async t=>{
+  const f=await fixture(),{env}=selected(t,f),calls:string[]=[];
+  const store=createMpOAuthStore(pool,cipher,{...env,PET_FINANCIAL_PILOT_SELLER_ID:'99887766'});
+  const service=createMpOAuthService(f.config,store,provider(f,calls).provider);
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  const callback=await service.callback({state,code:'fixture-code'}),attempt=Number(new URL(callback.redirectUrl).searchParams.get('attempt_id'));
+  assert.equal((await service.confirm(f.ctx,attempt)).status,'confirmed');
+  assert.equal((await service.status(f.ctx)).binding?.sellerId,f.grant.sellerId);
+});
+
+test('rollout OAuth: first discovery rejects a disconnected foreign seller after exchange and retains uncertain encrypted result',async t=>{
+  const f=await fixture(),other=await fixture(f.ctx.applicationId,'7712346'),{store}=selected(t,f);
+  await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
+  await adminStore.disconnectCurrentBinding(other.ctx);
+  const before=await snapshot(other),calls:string[]=[],service=createMpOAuthService(f.config,store,provider(f,calls,other.grant.sellerId).provider);
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  assert.equal(new URL((await service.callback({state,code:'fixture-code'})).redirectUrl).searchParams.get('mp_oauth'),'blocked');
+  const [op]=await q<RowDataPacket[]>('SELECT seller_id,result_ciphertext,state FROM mp_oauth_operations WHERE local_id=?',[f.localId]);
+  assert.equal(op.seller_id,other.grant.sellerId);assert.ok(op.result_ciphertext);assert.equal(op.state,'uncertain');
+  assert.equal((await service.status(f.ctx)).binding,null);assert.deepEqual(await snapshot(other),before);
+});
+
+test('rollout OAuth: first discovery never stages mismatched provider identity',async t=>{
+  const f=await fixture(),{store}=selected(t,f),calls:string[]=[],fake=provider(f,calls);
+  await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
+  const service=createMpOAuthService(f.config,store,createMpOAuthProvider(async(url)=>{
+    if(String(url).endsWith('/users/me'))return Response.json({id:'99887766'});
+    assert.ok(String(url).endsWith('/oauth/token'));
+    return Response.json({user_id:fake.grant.sellerId,token_type:'bearer',
+      access_token:fake.grant.accessToken,refresh_token:fake.grant.refreshToken,scope:'read write offline_access',expires_in:3600,live_mode:false});
+  }));
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  assert.equal(new URL((await service.callback({state,code:'fixture-code'})).redirectUrl).searchParams.get('mp_oauth'),'error');
+  const [op]=await q<RowDataPacket[]>('SELECT result_ciphertext,verified_at,state FROM mp_oauth_operations WHERE local_id=?',[f.localId]);
+  assert.ok(op.result_ciphertext);assert.equal(op.verified_at,null);assert.equal(op.state,'uncertain');
+  assert.equal((await service.status(f.ctx)).binding,null);
+});
+
+test('rollout OAuth: first discovery rejects foreign journal subject without binding and preserves both remote results',async t=>{
+  const f=await fixture(),other=await fixture(f.ctx.applicationId,'7712346'),seller='99887766';
+  await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
+  const foreignAttempt=await adminStore.createAttempt(other.ctx,MP_OAUTH_REDIRECT_URI);
+  await adminStore.claimCallback(other.ctx.applicationId,other.ctx.environment,foreignAttempt.state);
+  await adminStore.receiveAuthorizationSubject(other.ctx,foreignAttempt.attemptId,seller);
+  await q('UPDATE mp_oauth_exchange_gates SET deadline_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3)) WHERE application_id=? AND environment=?',
+    [other.ctx.applicationId,other.ctx.environment]);
+  await adminStore.getOAuthStatus(other.ctx);
+  const before=await q<RowDataPacket[]>('SELECT * FROM mp_oauth_operations WHERE local_id=?',[other.localId]);
+  const {store}=selected(t,f),calls:string[]=[],service=createMpOAuthService(f.config,store,provider(f,calls,seller).provider);
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  assert.equal(new URL((await service.callback({state,code:'fixture-code'})).redirectUrl).searchParams.get('mp_oauth'),'blocked');
+  const [own]=await q<RowDataPacket[]>('SELECT result_ciphertext,seller_id,state FROM mp_oauth_operations WHERE local_id=?',[f.localId]);
+  assert.ok(own.result_ciphertext);assert.equal(own.seller_id,seller);assert.equal(own.state,'uncertain');
+  assert.deepEqual(await q<RowDataPacket[]>('SELECT * FROM mp_oauth_operations WHERE local_id=?',[other.localId]),before);
+  assert.equal((await service.status(f.ctx)).binding,null);
+});
+
+test('rollout OAuth: unlink does not allow discovery of a different seller even when financial seller matches it',async t=>{
+  const f=await fixture(),{env}=selected(t,f),seller='99887766';
+  const store=createMpOAuthStore(pool,cipher,{...env,PET_FINANCIAL_PILOT_SELLER_ID:seller});
+  await store.disconnectCurrentBinding(f.ctx);
+  const calls:string[]=[],service=createMpOAuthService(f.config,store,provider(f,calls,seller).provider);
+  const state=new URL((await service.start(f.ctx)).authorizationUrl).searchParams.get('state')!;
+  assert.equal(new URL((await service.callback({state,code:'fixture-code'})).redirectUrl).searchParams.get('mp_oauth'),'blocked');
+  assert.equal((await store.getCurrentBinding(f.ctx)),null);
+  const own=await snapshot(f);assert.equal(own.credential_revision,1);assert.ok(own.disconnected_at);
+  const [op]=await q<RowDataPacket[]>('SELECT seller_id,result_ciphertext,state FROM mp_oauth_operations WHERE local_id=?',[f.localId]);
+  assert.equal(op.seller_id,seller);assert.ok(op.result_ciphertext);assert.equal(op.state,'uncertain');
 });
 
 test('rollout OAuth: shared seller including disconnected foreign history blocks fresh access, refresh and authorization unchanged',async t=>{
@@ -159,7 +239,8 @@ test('rollout OAuth: known foreign seller journal without a binding is not an ex
   const before=await q<RowDataPacket[]>('SELECT * FROM mp_oauth_operations WHERE local_id=?',[other.localId]);
   const {store}=selected(t,f);
   await assert.rejects(store.createAttempt(f.ctx,MP_OAUTH_REDIRECT_URI),code('SELLER_CHANGE_UNAVAILABLE'));
-  await assert.rejects(store.prepareRefresh(f.ctx),code('SELLER_CHANGE_UNAVAILABLE'));
+  // The read preflight may reject the retained remote impact before the exclusivity check.
+  await assert.rejects(store.prepareRefresh(f.ctx),error=>code('SELLER_CHANGE_UNAVAILABLE')(error)||code('EXCHANGE_REVIEW_REQUIRED')(error));
   assert.deepEqual(await q<RowDataPacket[]>('SELECT * FROM mp_oauth_operations WHERE local_id=?',[other.localId]),before);
   assert.equal((await snapshot(f)).operations,0);
 });
@@ -182,8 +263,8 @@ test('rollout OAuth: concurrent first bindings serialize by the existing gate; e
   for(const f of [a,b])await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
   const seller='99887766',grant=nextGrant(seller);
   const first=selected(t,a),second=selected(t,b);
-  const sa=createMpOAuthStore(pool,cipher,{...first.env,PET_FINANCIAL_PILOT_SELLER_ID:seller});
-  const sb=createMpOAuthStore(pool,cipher,{...second.env,PET_FINANCIAL_PILOT_SELLER_ID:seller});
+  const sa=createMpOAuthStore(pool,cipher,first.env);
+  const sb=createMpOAuthStore(pool,cipher,second.env);
   const blocker=await pool.getConnection();let pending:Promise<PromiseSettledResult<unknown>[]>|undefined;
   try{
     await blocker.beginTransaction();
