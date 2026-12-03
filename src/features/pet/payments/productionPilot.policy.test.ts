@@ -48,7 +48,8 @@ test('production pilot: only pelu2 AND the authenticated test customer receive a
     assert.equal(publicBookingMode(env,outsider),'pilot_compatible');
     assert.deepEqual(effectiveDeposit(publicBookingMode(env,outsider),saved,outsider,env),{required:false,amount:null});
   }
-  assert.equal(publicBookingMode({PET_BOOKING_MODE:'required'},target),'required');
+  assert.equal(publicBookingMode({PET_BOOKING_MODE:'required',PET_FINANCIAL_PILOT_LOCAL_ID:String(target.localId)},target),'required');
+  assert.equal(publicBookingMode({PET_BOOKING_MODE:'required'},target),'pilot_compatible');
 });
 
 test('production pilot: reconciliation scope includes tenant/customer/original receiver/amount and admitted operations only',()=>{
@@ -70,4 +71,17 @@ test('production pilot OFF: constructing or invoking runtime cannot read DB, key
   assert.deepEqual(await runtime.reconciler.runOperation(10,'ignored'),{status:'disabled'});
   assert.deepEqual(await runtime.reconciler.runCycle(),{locals:0,processed:0,deferred:0,failures:0,nextLocalId:0});
   assert.deepEqual(await runtime.inspectLocalOperation('ignored'),{status:'disabled'});
+});
+
+test('stage A phases: credential preparation, admitted send and recovery have disjoint creation predicates and the same tuple',()=>{
+  const policy=resolvePetFinancialPolicy(pilotEnvironment());assert.equal(policy.profile,'production_pilot');
+  const recovery=financialScopeFilter(policy.scope),prepared=financialScopeFilter(policy.scope,'o','creation_credentials');
+  const send=financialScopeFilter(policy.scope,'o','creation_dispatch');
+  assert.deepEqual(prepared.values,recovery.values);assert.deepEqual(send.values,recovery.values);
+  assert.match(prepared.sql,/create_admitted_at IS NULL/);assert.match(prepared.sql,/checkout_state='prepared'/);
+  assert.match(prepared.sql,/claim_id IS NULL/);
+  assert.match(send.sql,/create_admitted_at IS NOT NULL/);assert.match(send.sql,/claim_action='create'/);
+  assert.match(send.sql,/claim_expires_at>UTC_TIMESTAMP\(3\)/);
+  assert.match(recovery.sql,/create_admitted_at IS NOT NULL/);assert.doesNotMatch(recovery.sql,/checkout_state|claim_action|claim_expires_at/);
+  assert.equal(policy.creationEnabled,false);assert.equal(policy.predeploy,'blocked');
 });

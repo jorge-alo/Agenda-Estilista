@@ -9,6 +9,10 @@ import { fixture, harness, operation, pool, q, response, state } from './financi
 import { createPetFinancialRuntime } from './financial.runtime';
 import { resolvePetFinancialPolicy } from './financial.policy';
 import { createPetOrderWebhookQueue } from './webhook.service';
+import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credentialCipher';
+import { createFinancialCredentialResolver } from './credentials';
+import { createOrdersGateway } from './orders.gateway';
+import { createPetOrderDispatcher } from './orders.dispatch';
 
 harness();
 async function setup(t:TestContext){
@@ -100,4 +104,41 @@ test('evidence: production recovery keeps incomplete admitted work due without t
   assert.deepEqual(await state(foreignFixture,foreign),beforeForeign);
   assert.deepEqual(await runtime.dispatcher.dispatchCreation(f.localId,prepared.id),{status:'disabled'});
   assert.equal(calls,1);
+});
+
+test('stage A recovery: gates closing during uncertain dispatch preserve exposure through OFF and later scoped recovery',async t=>{
+  const {f,env,db}=await setup(t);env.PET_FINANCIAL_PILOT_ENDS_AT='2099-01-01T00:00:00.000Z';
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  const own=await operation(f),policy=resolvePetFinancialPolicy(env);assert.equal(policy.profile,'production_pilot');
+  let open=true,entered!:()=>void,finish!:()=>void,posts=0;
+  const sent=new Promise<void>(resolve=>{entered=resolve;}),release=new Promise<void>(resolve=>{finish=resolve;});
+  const gateway=createOrdersGateway(async()=>{posts++;entered();await release;throw new Error('SIMULATED_CONNECTION_LOST');});
+  // Protocol-only injected dispatcher, not a production runtime override or a certified payload.
+  const credentials=createFinancialCredentialResolver(db,credentialCipherFromEnvironment(env),f.config,
+    {exchangeAuthorizationCode:async()=>{throw new Error('AUTH_CODE_FORBIDDEN');},refreshCredentials:async()=>{throw new Error('REFRESH_FORBIDDEN');}},()=>open);
+  const dispatcher=createPetOrderDispatcher(db,credentials,gateway,()=>open,undefined,policy.pilot);
+  const running=dispatcher.dispatchCreation(f.localId,own.id);
+  await Promise.race([sent,running.then(result=>{throw new Error(`HTTP_NOT_REACHED:${result.status}`);})]);
+  try{
+    open=false;env.PET_FINANCIAL_RECONCILIATION_ENABLED='false';env.PET_FINANCIAL_PILOT_ENDS_AT='2001-01-01T00:00:00.000Z';
+    await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+    await q('UPDATE mp_oauth_bindings SET disconnected_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
+  }finally{finish();}
+  assert.equal((await running).status,'uncertain');const uncertain=await state(f,own);
+  assert.ok(uncertain.create_admitted_at);assert.ok(uncertain.next_reconcile_at);assert.equal(uncertain.order_id,null);assert.equal(uncertain.claim_id,null);
+  const offDb={query(){throw new Error('DB_FORBIDDEN');},getConnection(){throw new Error('DB_FORBIDDEN');}} as unknown as Pick<Pool,'query'|'getConnection'>;
+  const off=createPetFinancialRuntime({db:offDb,env,fetchImpl:async()=>{throw new Error('HTTP_FORBIDDEN');}})!;
+  assert.equal((await off.reconciler.runCycle()).processed,0);assert.deepEqual(await off.dispatcher.dispatchCreation(f.localId,own.id),{status:'disabled'});
+  assert.deepEqual(await state(f,own),uncertain);
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[own.id,f.localId]);
+  env.PET_FINANCIAL_RECONCILIATION_ENABLED='true';let gets=0;
+  const recovering=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
+    gets++;assert.equal(init?.method,'GET');assert.ok(String(url).includes('/v1/orders?'));
+    return Response.json({data:[response(f,own,{status:'canceled',status_detail:'expired'})],paging:{total:'1'}});
+  }})!;
+  assert.equal((await recovering.reconciler.runCycle()).processed,1);const after=await state(f,own);
+  assert.equal(posts,1);assert.equal(gets,1);assert.equal(after.order_id,`ORD_${own.id}`);assert.ok(after.next_reconcile_at);
+  assert.equal(after.review_reason,'UNKNOWN_PROVIDER_STATE');assert.equal(after.mp_idempotency_key,uncertain.mp_idempotency_key);
+  assert.deepEqual(after.create_admitted_at,uncertain.create_admitted_at);assert.equal(after.binding_id,uncertain.binding_id);
+  open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,own.id)).status,'already_admitted');assert.equal(posts,1);
 });

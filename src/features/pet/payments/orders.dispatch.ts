@@ -4,6 +4,8 @@ import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financia
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
 import { orderPayloadHash, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import type { FinancialDiagnostics } from './financial.diagnostics';
+import type { ProductionPilotContract } from './financial.policy';
+import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
@@ -43,7 +45,8 @@ function matches(row: Operation, credential: FinancialCredential) {
 
 /** No runtime registration: pilot_compatible stays unchanged. Only explicit injected readiness can admit. */
 export function createPetOrderDispatcher(db: Database, resolver: FinancialCredentialResolver, gateway: OrdersGateway,
-  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics) {
+  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract) {
+  const creationPilot=pilot?Object.freeze({...pilot}):undefined;
   return { async dispatchCreation(localId: number, operationId: string): Promise<DispatchResult> {
     if (!creationReady()) return { status: 'disabled' };
     let credential: FinancialCredential;
@@ -56,6 +59,8 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
         AND l.business_type='PET_GROOMING'`, [operationId, localId]);
       if (existing.length !== 1) return { status: 'not_admitted' };
       if (existing[0].create_admitted_at !== null) return { status: 'already_admitted' };
+      if(creationPilot&&!await productionPilotCreationAllowed(db,creationPilot,localId,operationId,'creation_credentials'))return {status:'not_admitted'};
+      if(!creationReady())return {status:'not_admitted'};
       const resolved = await resolver.resolveForCreation(localId, operationId);
       if (!resolved.available) return { status: 'not_admitted', code: resolved.code };
       credential = resolved.credential;
@@ -83,7 +88,8 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
           || !['read','write','offline_access'].every(scope => String(account[0].scopes).split(' ').includes(scope))) {
           throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         }
-        // Re-read DB clock after every lock. Never admit known-expired hold/credential.
+        if(creationPilot)await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
+        // Re-read DB clock after every lock/guard. Never admit known-expired hold/credential.
         if (!creationReady()) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
           create_admitted_at=UTC_TIMESTAMP(3),checkout_state='dispatched',credential_revision_used=?,claim_id=?,
@@ -104,6 +110,10 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
         AND o.claim_id=? AND o.claim_action='create' AND o.claim_expires_at>UTC_TIMESTAMP(3)
         AND o.expires_at>UTC_TIMESTAMP(3) AND t.estado='pendiente_pago'`, [operationId, localId, claimId]);
       if (send.length !== 1) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+      if(creationPilot&&!await productionPilotCreationAllowed(db,creationPilot,localId,operationId,'creation_dispatch',claimId)){
+        throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+      }
+      if(!creationReady())throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
       const result = await gateway.create(credential, { externalReference: admitted.external_reference, amount: admitted.amount,
         payload: admitted.order_payload, payloadHash: admitted.order_payload_hash }, admitted.mp_idempotency_key);
       received=result;

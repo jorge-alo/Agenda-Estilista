@@ -7,6 +7,8 @@ import { createOrdersGateway } from './orders.gateway';
 import { createPetOrderDispatcher } from './orders.dispatch';
 import { cancelarTurnoPet } from '../turnos/turnos.service';
 import { adminStore,cipher,fixture,harness,operation,pool,q,response,state,type Fixture,type Operation } from './financial.test-support';
+import type { ProductionPilotContract } from './financial.policy';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
 harness();
 function resolver(f:Fixture) {
@@ -43,6 +45,32 @@ function faultDatabase(hooks:{commitAck?:boolean;association?:boolean}):Pick<Poo
   }};
 }
 function deferred(){let resolve!:()=>void;const wait=new Promise<void>(done=>{resolve=done;});return{wait,resolve};}
+
+async function pilotFixture(){
+  const base=await fixture(),ctx={...base.ctx,environment:'production' as const};
+  const binding=await adminStore.saveVerifiedGrant(ctx,{...base.grant,expectedRevision:0});
+  const f={...base,ctx,config:{...base.config,environment:ctx.environment},accountId:binding.accountId,bindingId:binding.id};
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  const pilot:ProductionPilotContract={localId:f.localId,clienteId:f.clienteId,bindingId:f.bindingId,sellerId:f.grant.sellerId,
+    applicationId:f.ctx.applicationId,slug:'pelu2',amount:'1.00',operationLimit:1,
+    startsAt:'2000-01-01T00:00:00.000Z',endsAt:'2099-01-01T00:00:00.000Z'};
+  return {f,pilot};
+}
+function pilotDatabase(f:Fixture,afterFirstCommit?:()=>Promise<void>):Pick<Pool,'query'|'getConnection'>{
+  const args=(sql:string,values:unknown[]|undefined)=>sql.includes('local_id IN (SELECT id FROM locales WHERE slug=')
+    ?values?.map(value=>value==='pelu2'?f.slug:value):values;
+  let first=true;
+  return {query:((sql:string,values?:unknown[])=>pool.query(sql,args(sql,values))) as Pool['query'],getConnection:async()=>{
+    const connection=await pool.getConnection();
+    return new Proxy(connection,{get(target,property){
+      if(property==='query')return (sql:string,values?:unknown[])=>target.query(sql,args(sql,values));
+      if(property==='commit'&&afterFirstCommit)return async()=>{
+        await target.commit();if(first){first=false;await afterFirstCommit();}
+      };
+      const value:unknown=Reflect.get(target,property);return typeof value==='function'?value.bind(target):value;
+    }});
+  }};
+}
 
 test('Orders admission: default closed even with persisted hold; no credential/HTTP work',async()=>{
   const f=await fixture(),op=await operation(f),r=runtime(f,op);
@@ -130,8 +158,9 @@ test('Orders admission: timeout/409/identity mismatch remain uncertain; Retry-Af
   }
 });
 
-test('Orders admission: late valid response after cancel/unlink records identity without revival or clearing another claim',async()=>{
+test('Orders admission: late valid response after cancel/unlink records identity without revival or clearing another claim',async t=>{
   const f=await fixture(),op=await operation(f),entered=deferred(),finish=deferred();
+  selectPrivateRolloutFixture(t,f.localId);
   const r=runtime(f,op,async()=>{entered.resolve();await finish.wait;return Response.json(response(f,op));});
   const running=r.dispatcher.dispatchCreation(f.localId,op.id);await entered.wait;
   const otherClaim=randomUUID();
@@ -145,3 +174,76 @@ test('Orders admission: late valid response after cancel/unlink records identity
   assert.equal(row.checkout_url,null);assert.equal(row.claim_id,otherClaim);assert.equal(row.claim_action,'get');
   assert.equal(row.payment_state,'none');assert.equal(row.financial_evidence,null);
 });
+
+test('stage A dispatch: tuple/quota denied before credential work; external mutation cannot widen the captured pilot',async()=>{
+  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);let reads=0;
+  const credentials={...r.credentials,resolveForCreation:async(localId:number,id:string)=>{reads++;return r.credentials.resolveForCreation(localId,id);}};
+  const supplied={...pilot,clienteId:pilot.clienteId+1};
+  const denied=createPetOrderDispatcher(pilotDatabase(f),credentials,r.gateway,()=>true,undefined,supplied);
+  supplied.clienteId=pilot.clienteId;
+  assert.equal((await denied.dispatchCreation(f.localId,op.id)).status,'not_admitted');assert.equal(reads,0);
+  const other=await operation(f);
+  await q("UPDATE turnos SET estado='cancelado' WHERE id=? AND local_id=?",[other.turnoId,f.localId]);
+  const full=createPetOrderDispatcher(pilotDatabase(f),credentials,r.gateway,()=>true,undefined,pilot);
+  assert.equal((await full.dispatchCreation(f.localId,op.id)).status,'not_admitted');
+  assert.equal(reads,0);assert.equal(r.seen.length,0);assert.equal((await state(f,op)).create_admitted_at,null);
+});
+
+test('stage A dispatch: two guarded processes admit the own quota row once and preserve immutable bytes/key',async()=>{
+  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op),db=pilotDatabase(f);
+  const one=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>true,undefined,pilot);
+  const two=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>true,undefined,pilot);
+  const results=await Promise.all([one.dispatchCreation(f.localId,op.id),two.dispatchCreation(f.localId,op.id)]);
+  assert.equal(r.seen.length,1);assert.ok(results.some(result=>result.status==='ready'));
+  assert.equal(r.seen[0].key,op.key);assert.equal(r.seen[0].body,op.payload);
+  assert.equal((await one.dispatchCreation(f.localId,op.id)).status,'already_admitted');
+  const row=await state(f,op);assert.ok(row.create_admitted_at);assert.ok(row.order_id);assert.ok(row.next_reconcile_at);
+  assert.equal(row.payment_state,'none');assert.equal(row.estado,'pendiente_pago');
+});
+
+test('stage A dispatch: conditions changed after credential resolution are rejected again under admission locks',async()=>{
+  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);
+  const credentials={...r.credentials,resolveForCreation:async(localId:number,id:string)=>{
+    const value=await r.credentials.resolveForCreation(localId,id);
+    await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);return value;
+  }};
+  await createPetOrderDispatcher(pilotDatabase(f),credentials,r.gateway,()=>true,undefined,pilot).dispatchCreation(f.localId,op.id);
+  assert.equal(r.seen.length,0);assert.equal((await state(f,op)).create_admitted_at,null);
+});
+
+for(const change of ['creation_gate','settings','unlink','credential_revision'] as const){
+  test(`stage A dispatch: ${change} closing after commit cannot erase admission or allow another POST`,async()=>{
+    const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);let open=true;
+    const db=pilotDatabase(f,async()=>{
+      if(change==='creation_gate')open=false;
+      else if(change==='settings')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+      else if(change==='unlink')await adminStore.disconnectCurrentBinding(f.ctx);
+      else await adminStore.rewrapCredentials(f.ctx,f.bindingId,1);
+    });
+    const dispatcher=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>open,undefined,pilot);
+    assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'uncertain');
+    const row=await state(f,op);assert.ok(row.create_admitted_at);assert.ok(row.next_reconcile_at);
+    assert.equal(row.checkout_state,'uncertain');assert.equal(row.claim_id,null);assert.equal(row.mp_idempotency_key,op.key);
+    assert.equal(row.order_id,null);assert.equal(r.seen.length,0);
+    open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(r.seen.length,0);
+  });
+}
+
+for(const outcome of ['response','failure'] as const){
+  test(`stage A dispatch: gates closing during ${outcome} retain identity or uncertainty and durable follow-up`,async()=>{
+    const {f,pilot}=await pilotFixture(),op=await operation(f),entered=deferred(),finish=deferred();let open=true;
+    const r=runtime(f,op,async()=>{entered.resolve();await finish.wait;
+      if(outcome==='failure')throw new Error('SIMULATED_CONNECTION_LOST');return Response.json(response(f,op));});
+    const dispatcher=createPetOrderDispatcher(pilotDatabase(f),r.credentials,r.gateway,()=>open,undefined,pilot);
+    const running=dispatcher.dispatchCreation(f.localId,op.id);
+    await Promise.race([entered.wait,running.then(result=>{throw new Error(`HTTP_NOT_REACHED:${result.status}`);})]);
+    try{open=false;await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);}
+    finally{finish.resolve();}
+    const result=await running,row=await state(f,op);
+    assert.equal(result.status,outcome==='response'?'ready':'uncertain');assert.ok(row.create_admitted_at);assert.ok(row.next_reconcile_at);
+    assert.equal(row.order_id,outcome==='response'?`ORD_${op.id}`:null);assert.equal(row.mp_idempotency_key,op.key);
+    assert.equal(row.payment_state,'none');assert.equal(row.estado,'pendiente_pago');assert.equal(r.seen.length,1);
+    assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'disabled');
+    open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(r.seen.length,1);
+  });
+}

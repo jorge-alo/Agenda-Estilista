@@ -7,6 +7,8 @@ import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
 import { createPetFinancialRuntime } from './financial.runtime';
 import { buildLocalTestOrderPayload, orderPayloadHash } from './orders.gateway';
 import { fixture, harness, operation, pool, q, response, state, type Fixture, type Operation } from './financial.test-support';
+import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
+import { readDepositIntegration } from './booking.policy';
 
 harness();
 // Ephemeral fixture key only. Never loads or replaces the operator's keyring/configuration.
@@ -152,7 +154,8 @@ test('shared runtime: cancellation rechecks policy between identity GET and dest
   const { f, env } = await localFixture(), op = await operation(f); await admitted(f, op);
   await q("UPDATE turnos SET estado='cancelado' WHERE id=? AND local_id=?", [op.turnoId, f.localId]);
   let requests = 0;
-  await composed(env, async (_url, init) => { requests++; assert.equal(init?.method, 'GET'); return Response.json(remoteOrder(f, op)); },
+  await composed(env, async (_url, init) => { requests++; assert.equal(init?.method, 'GET');
+    return Response.json(response(f,op,{total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:[]}})); },
     // Resolver, durable-attempt authorization and GET egress are allowed; POST preflight is denied.
     denyAuthorizationAfter(3)).reconciler.runCycle();
   assert.equal(requests, 1);
@@ -284,4 +287,48 @@ test('local execution explicit opt-in: required dispatcher uses one durable crea
   const after=await state(f,op);assert.equal(requests,1);assert.ok(after.create_admitted_at);
   assert.equal(after.mp_idempotency_key,before.mp_idempotency_key);assert.equal(after.order_payload,before.order_payload);
   assert.equal(after.estado,'pendiente_pago');assert.equal(after.payment_state,'none');
+});
+
+test('stage A runtime: production creation and readiness stay closed even for an eligible linked candidate with recovery ON',async t=>{
+  const {f,env}=await localFixture(),op=await operation(f);selectPrivateRolloutFixture(t,f.localId);
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  const production={...env,NODE_ENV:'production',MP_DEPOSITS_LOCAL_SANDBOX:'false',PET_FINANCIAL_PROFILE:'production_pilot',
+    FRONTEND_URL:'https://fixture.test',MP_DEPOSITS_REDIRECT_URI:undefined,PET_FINANCIAL_LOCAL_EXECUTION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'true',
+    PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_PILOT_LOCAL_ID:String(f.localId),PET_FINANCIAL_PILOT_CLIENT_ID:String(f.clienteId),
+    PET_FINANCIAL_PILOT_BINDING_ID:String(f.bindingId),PET_FINANCIAL_PILOT_SELLER_ID:f.grant.sellerId,PET_FINANCIAL_PILOT_AMOUNT:'1.00',
+    PET_FINANCIAL_PILOT_STARTS_AT:'2000-01-01T00:00:00.000Z',PET_FINANCIAL_PILOT_ENDS_AT:'2099-01-01T00:00:00.000Z'};
+  const integration=await readDepositIntegration(pool,f.localId,production);
+  assert.equal(integration.mpConfigured,true);assert.equal(integration.readiness,'integration_unavailable');assert.equal(integration.payloadProfile,null);
+  let reads=0,requests=0;
+  const db={query:(()=>{reads++;throw new Error('DB_FORBIDDEN');}) as Pool['query'],getConnection:async()=>{reads++;throw new Error('DB_FORBIDDEN');}};
+  const runtime=composed(production,async()=>{requests++;throw new Error('HTTP_FORBIDDEN');},db);
+  assert.deepEqual(await runtime.dispatcher.dispatchCreation(f.localId,op.id),{status:'disabled'});
+  assert.equal(reads,0);assert.equal(requests,0);assert.equal((await state(f,op)).create_admitted_at,null);
+  assert.throws(()=>composed({...production,PET_FINANCIAL_PILOT_CREATION_ENABLED:'true'},async()=>{throw new Error('HTTP_FORBIDDEN');},db),
+    /PET_FINANCIAL_CONFIGURATION_UNAVAILABLE/);
+  assert.equal(reads,0);assert.equal(requests,0);
+});
+
+test('stage A runtime: creation-purpose refresh runs while prepared, then POST requires durable admission',async()=>{
+  const {f,env}=await localFixture(),op=await operation(f);env.PET_BOOKING_MODE='required';
+  const payload=buildLocalTestOrderPayload({operationId:op.id,amount:'1.00',frontendOrigin:f.config.frontendUrl,slug:f.slug});
+  await q('UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',[payload,orderPayloadHash(payload),op.id,f.localId]);
+  await q('UPDATE mp_oauth_accounts SET expires_at=TIMESTAMPADD(SECOND,299,UTC_TIMESTAMP(3)) WHERE id=?',[f.accountId]);
+  const calls:string[]=[];
+  const runtime=composed(env,async(url,init)=>{
+    calls.push(String(url));const row=await state(f,op);
+    if(String(url).endsWith('/oauth/token')){
+      assert.equal(row.create_admitted_at,null);
+      return Response.json({token_type:'Bearer',user_id:f.grant.sellerId,access_token:'fixture-refresh-access',refresh_token:'fixture-refresh-next',
+        expires_in:3600,live_mode:true,scope:'read write offline_access'});
+    }
+    if(String(url).endsWith('/users/me')){
+      assert.equal(row.create_admitted_at,null);return Response.json({id:f.grant.sellerId,site_id:'MLA',tags:['test_user']});
+    }
+    assert.equal(String(url),'https://api.mercadopago.com/v1/orders');assert.equal(init?.method,'POST');
+    assert.ok(row.create_admitted_at);assert.equal(row.claim_action,'create');assert.equal(row.credential_revision_used,2);
+    return Response.json(response(f,op));
+  });
+  assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,op.id)).status,'ready');assert.equal(calls.length,3);
+  assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(calls.length,3);
 });

@@ -106,8 +106,11 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
   throw new PetFinancialConfigurationError();
 }
 
-/** Only static aliases, values always parameterized. Used in discovery AND before claims. */
-export function financialScopeFilter(scope: FinancialOperationScope | undefined, alias: '' | 'o' = 'o') {
+export type FinancialOperationPhase = 'reconciliation' | 'creation_credentials' | 'creation_dispatch';
+/** Recovery stays admitted-only by default. Creation phases never widen discovery/claims/webhooks. */
+export function financialScopeFilter(scope: FinancialOperationScope | undefined, alias: '' | 'o' = 'o',
+  phase: FinancialOperationPhase = 'reconciliation') {
+  if (!['reconciliation','creation_credentials','creation_dispatch'].includes(phase)) throw new PetFinancialConfigurationError();
   const prefix = alias ? `${alias}.` : '';
   if (!scope) return { sql: '1=1', values: [] as (string | number)[] };
   const values: (string | number)[] = [scope.applicationId, scope.environment];
@@ -117,8 +120,14 @@ export function financialScopeFilter(scope: FinancialOperationScope | undefined,
     values.push(scope.local.localId, scope.local.bindingId, scope.local.sellerId);
   }
   if(scope.pilot){
+    const admission=phase==='creation_credentials'
+      ? `${prefix}create_admitted_at IS NULL AND ${prefix}checkout_state='prepared' AND ${prefix}claim_id IS NULL`
+      : phase==='creation_dispatch'
+        ? `${prefix}create_admitted_at IS NOT NULL AND ${prefix}checkout_state='dispatched'
+          AND ${prefix}claim_id IS NOT NULL AND ${prefix}claim_action='create' AND ${prefix}claim_expires_at>UTC_TIMESTAMP(3)`
+        : `${prefix}create_admitted_at IS NOT NULL`;
     sql+=` AND ${prefix}cliente_original_id=? AND ${prefix}amount=? AND ${prefix}currency='ARS'
-      AND ${prefix}create_admitted_at IS NOT NULL
+       AND ${admission}
       AND ${prefix}local_id IN (SELECT id FROM locales WHERE slug=? AND business_type='PET_GROOMING')`;
     values.push(scope.pilot.clienteId,scope.pilot.amount,scope.pilot.slug);
   }

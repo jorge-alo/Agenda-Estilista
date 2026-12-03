@@ -11,6 +11,7 @@ import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy,
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResult } from './orders.inspection';
+import { productionPilotCreationAllowed } from './productionPilot.admission';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -78,25 +79,39 @@ export function createPetFinancialRuntime(input: {
   const config = resolveMpOAuthRuntimeConfig(env), cipher = credentialCipherFromEnvironment(env);
   const transport = input.fetchImpl ?? fetch;
   const scopedAuthorization = operationAuthorization(input.db, scope, env);
-  const authorize = async (localId:number,operationId:string) => policy.executionEnabled && scopedAuthorization(localId,operationId);
-  const provider = (localId: number, operationId: string) => createMpOAuthProvider(async (url, init) => {
+  const authorizeRecovery = async (localId:number,operationId:string) => policy.executionEnabled && scopedAuthorization(localId,operationId);
+  const creationReady = () => policy.profile === 'local_test' && policy.creationEnabled;
+  const authorizeCreation = async(localId:number,operationId:string,phase:'creation_credentials'|'creation_dispatch')=>{
+    if(!creationReady())return false; // production_pilot remains hard-blocked in Stage A.
+    try{return policy.profile==='production_pilot'
+      ? await productionPilotCreationAllowed(input.db,policy.pilot,localId,operationId,phase)
+      : await scopedAuthorization(localId,operationId);}catch{return false;}
+  };
+  const authorizePrepared=(localId:number,operationId:string)=>authorizeCreation(localId,operationId,'creation_credentials');
+  const provider = (authorize:(localId:number,operationId:string)=>Promise<boolean>) => (localId: number, operationId: string) => createMpOAuthProvider(async (url, init) => {
     // A per-operation transport also guards /users/me after refresh retention; no shared mutable context.
     if (!await authorize(localId, operationId)) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
     return transport(url, init);
   }, 5000, { redirectUri: config.redirectUri, sandboxOnly: config.localSandbox });
-  const creationReady = () => policy.profile === 'local_test' && policy.creationEnabled;
-  const resolver = createFinancialCredentialResolver(input.db, cipher, config, provider, creationReady, authorize, rolloutEnv);
+  // Refresh and /users/me retain the authority of their own purpose, never a shared mutable phase.
+  const recoveryResolver=createFinancialCredentialResolver(input.db,cipher,config,provider(authorizeRecovery),()=>false,authorizeRecovery,rolloutEnv);
+  const creationResolver=createFinancialCredentialResolver(input.db,cipher,config,provider(authorizePrepared),creationReady,authorizePrepared,rolloutEnv);
+  const resolver={resolveForCreation:creationResolver.resolveForCreation,resolveForReconciliation:recoveryResolver.resolveForReconciliation,
+    resolveForInspection:recoveryResolver.resolveForInspection};
   async function check(credential: FinancialCredential) {
     if ((credential.purpose === 'creation' && !creationReady())
        || !matchesFinancialScope({applicationId:scope.applicationId,environment:scope.environment,local:scope.local}, {
        local_id: credential.localId, application_id: credential.applicationId,
       environment: credential.environment, binding_id: credential.bindingId, seller_id: credential.sellerId })
-      || !await authorize(credential.localId, credential.operationId)) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+       || !(credential.purpose==='creation'
+         ? await authorizeCreation(credential.localId,credential.operationId,'creation_dispatch')
+         : await authorizeRecovery(credential.localId,credential.operationId))) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
   }
   const diagnostics=createFinancialDiagnostics(input.db);
   const gateway = createOrdersGateway(transport, 5000, check, diagnostics,
     { allowLocalTestPayload: policy.profile === 'local_test' && policy.creationEnabled });
-  const dispatcher = createPetOrderDispatcher(input.db, resolver, gateway, creationReady,diagnostics);
+  const dispatcher = createPetOrderDispatcher(input.db, resolver, gateway, creationReady,diagnostics,
+    policy.profile==='production_pilot'?policy.pilot:undefined);
   // Existing exposure must remain recoverable with creation OFF; recovery must never create a prepared Order.
   const recoveryDispatcher=policy.profile==='production_pilot'
     ? {dispatchCreation:async()=>({status:'disabled'})}:dispatcher;
