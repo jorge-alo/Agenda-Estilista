@@ -13,7 +13,7 @@ export interface FinancialDiagnostics {
 const outcomes=new Set(['started','headers','parsed','empty','ambiguous','http_error','timeout','transport_error',
   'invalid_json','body_limit','parser_rejected','blocked','associated','association_failed','applied','stale','lost','application_failed']);
 const fields=new Set(['body','id','integration_data','integration_data.application_id','user_id','external_reference','currency',
-  'total_amount','type','status','status_detail','checkout_url','checkout_url.host','last_updated_date','transactions',
+  'total_amount','total_paid_amount','type','status','status_detail','checkout_url','checkout_url.host','last_updated_date','transactions',
   'transactions.payments','transactions.refunds','transactions.chargebacks','search.data','search.paging','payload',
   'capture_mode','processing_mode','expiration_time','items','payer','config.online.retries','config.online.retries.allowed',
   'items.title','items.quantity','items.unit_price','config.online','config.payment_method',
@@ -127,6 +127,15 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
     const value=input[key];if(typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=MAX_NODES*8)out[key]=value;
   }
   if(typeof input.providerTruncated==='boolean')out.providerTruncated=input.providerTruncated;
+  const evidencePresence=record(input.evidencePresence);
+  if(evidencePresence){
+    const presence:Record<string,boolean>={};
+    for(const key of ['payments','refunds','chargebacks','totalPaidAmount']){
+      if(typeof evidencePresence[key]==='boolean')presence[key]=evidencePresence[key];
+    }
+    out.evidencePresence=presence;
+  }
+  if(typeof input.paymentEvidenceComplete==='boolean')out.paymentEvidenceComplete=input.paymentEvidenceComplete;
   const providerOrder=record(input.providerOrder);
   if(providerOrder){
     const state:Record<string,string>={};
@@ -138,12 +147,13 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
   if(providerTransactions){
     const payments=transactionStates(providerTransactions.payments)??[],refunds=transactionStates(providerTransactions.refunds)??[];
     const chargebacks=transactionStates(providerTransactions.chargebacks)??[];
-    const count=(value:unknown,fallback:number)=>typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=100?value:fallback;
+    const count=(value:unknown,fallback:number)=>value===null?null:
+      typeof value==='number'&&Number.isSafeInteger(value)&&value>=0&&value<=100?value:fallback;
     const paymentCount=count(providerTransactions.paymentCount,payments.length),refundCount=count(providerTransactions.refundCount,refunds.length);
     const chargebackCount=count(providerTransactions.chargebackCount,chargebacks.length);
     out.providerTransactions={paymentCount,payments,refundCount,refunds,chargebackCount,chargebacks,
-      truncated:providerTransactions.truncated===true||paymentCount>payments.length||refundCount>refunds.length
-        ||chargebackCount>chargebacks.length};
+      truncated:providerTransactions.truncated===true||(paymentCount!==null&&paymentCount>payments.length)
+        ||(refundCount!==null&&refundCount>refunds.length)||(chargebackCount!==null&&chargebackCount>chargebacks.length)};
   }
   if(Array.isArray(input.providerValidationErrors))out.providerValidationErrors=input.providerValidationErrors.slice(0,MAX_ERRORS)
     .map(validationError).filter((error):error is ProviderValidationError=>error!==null);

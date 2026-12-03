@@ -58,7 +58,7 @@ test('production pilot recovery: only admitted original customer is reconciled; 
   const requests:string[]=[];
   const runtime=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
     requests.push(String(url));assert.equal(init?.method,'GET');assert.ok(String(url).endsWith(`/ORD_${own.id}`));
-    return Response.json(response(f,own,{status:'processed',status_detail:'accredited',transactions:{
+    return Response.json(response(f,own,{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',transactions:{
       payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]}}));
   }})!;
   assert.deepEqual(await runtime.dispatcher.dispatchCreation(f.localId,prepared.id),{status:'disabled'});
@@ -82,4 +82,22 @@ test('production pilot webhook queue: only the admitted pilot tuple can change d
   assert.equal(await queue.enqueue(f.ctx.applicationId,'production',`ORD_${own.id}`,policy.scope),true);
   assert.equal((await state(f,other)).version,before.version);assert.equal((await state(f,prepared)).version,draft.version);
   assert.ok(Number((await state(f,own)).reconcile_generation)>0);
+});
+
+test('evidence: production recovery keeps incomplete admitted work due without touching other customers, tenants or prepared rows',async t=>{
+  const {f,env,db}=await setup(t),own=await operation(f),otherCustomer=await operation({...f,clienteId:await anotherCustomer(f.localId)});
+  const prepared=await operation(f),foreignFixture=await fixture(),foreign=await operation(foreignFixture);
+  await admitted(f.localId,own.id);await admitted(f.localId,otherCustomer.id);await admitted(foreignFixture.localId,foreign.id);
+  const beforeOther=await state(f,otherCustomer),beforePrepared=await state(f,prepared),beforeForeign=await state(foreignFixture,foreign);
+  let calls=0;
+  const runtime=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
+    calls++;assert.equal(init?.method,'GET');assert.ok(String(url).endsWith(`/ORD_${own.id}`));
+    return Response.json(response(f,own,{status:'canceled',status_detail:'expired'}));
+  }})!;
+  assert.equal((await runtime.reconciler.runCycle()).processed,1);assert.equal(calls,1);
+  const row=await state(f,own);assert.equal(row.payment_state,'none');assert.equal(row.requires_review,1);assert.ok(row.next_reconcile_at);
+  assert.deepEqual(await state(f,otherCustomer),beforeOther);assert.deepEqual(await state(f,prepared),beforePrepared);
+  assert.deepEqual(await state(foreignFixture,foreign),beforeForeign);
+  assert.deepEqual(await runtime.dispatcher.dispatchCreation(f.localId,prepared.id),{status:'disabled'});
+  assert.equal(calls,1);
 });

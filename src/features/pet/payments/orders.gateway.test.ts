@@ -112,7 +112,7 @@ test('Orders: cancellation validates original Order BEFORE POST and preserves it
   const gateway=createOrdersGateway(async(input,init)=>{
     calls.push(String(init?.method));
     if(init?.method==='POST'){assert.ok(String(input).endsWith('/cancel'));assert.equal(new Headers(init.headers).get('X-Idempotency-Key'),key);}
-    return Response.json(f.row);
+    return Response.json({...f.row,total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:[]}});
   });
   const cancel=gateway.cancel;
   await cancel(f.credential,f.expected,f.row.id,key); assert.deepEqual(calls,['GET','POST']);
@@ -131,4 +131,63 @@ test('Orders: cancellation validates original Order BEFORE POST and preserves it
   });
   const noOp=await processed.cancel(f.credential,f.expected,f.row.id,key);
   assert.equal(noOp.status,'processed');assert.equal(processedPosts,0);
+});
+
+const emptyTransactions={payments:[],refunds:[],chargebacks:[]};
+for(const [name,patch,presence,total] of [
+  ['all absent',{}, {payments:false,refunds:false,chargebacks:false},null],
+  ['null container',{transactions:null,total_paid_amount:null},{payments:false,refunds:false,chargebacks:false},null],
+  ['missing payments',{total_paid_amount:'0.00',transactions:{refunds:[],chargebacks:[]}}, {payments:false,refunds:true,chargebacks:true},'0.00'],
+  ['missing refunds',{total_paid_amount:'0.00',transactions:{payments:[],chargebacks:[]}}, {payments:true,refunds:false,chargebacks:true},'0.00'],
+  ['null chargebacks',{total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:null}}, {payments:true,refunds:true,chargebacks:false},'0.00'],
+  ['missing total',{transactions:emptyTransactions},{payments:true,refunds:true,chargebacks:true},null],
+  ['explicit zero',{total_paid_amount:'0',transactions:emptyTransactions},{payments:true,refunds:true,chargebacks:true},'0'],
+] as const){
+  test(`evidence: parser preserves ${name} independently of verified identity`,async()=>{
+    const f=sample(),gateway=createOrdersGateway(async()=>Response.json({...f.row,...patch}));
+    const result=await gateway.get(f.credential,f.expected,f.row.id);
+    assert.equal(result.id,f.row.id);assert.equal(result.totalPaidAmount,total);assert.deepEqual(result.evidencePresence,presence);
+    // Creation may retain the same partial identity; it never claims money.
+    if(name==='all absent')assert.equal((await gateway.create(f.credential,f.expected,randomUUID())).id,f.row.id);
+  });
+}
+
+for(const [name,patch] of [
+  ['numeric total',{total_paid_amount:0}],['malformed total',{total_paid_amount:'not-money'}],
+  ['negative total',{total_paid_amount:'-1.00'}],['container array',{transactions:[]}],
+  ['array object',{transactions:{payments:{}}}],['array scalar',{transactions:{refunds:'unknown'}}],
+] as const){
+  test(`evidence: parser rejects ${name} instead of synthesizing zero`,async()=>{
+    const f=sample(),gateway=createOrdersGateway(async()=>Response.json({...f.row,...patch}));
+    await assert.rejects(gateway.get(f.credential,f.expected,f.row.id),code('PET_ORDER_INVALID_RESPONSE'));
+  });
+}
+
+test('evidence: cancellation requires explicit complete zero, including absence of other financial activity',async()=>{
+  const f=sample();
+  for(const patch of [{},{total_paid_amount:'0.00'}, {transactions:emptyTransactions},
+    {total_paid_amount:'0.00',transactions:{payments:[],refunds:[]}},
+    {total_paid_amount:'1.00',transactions:emptyTransactions},
+    {total_paid_amount:'0.00',transactions:{...emptyTransactions,payments:[{id:'P',status:'rejected'}]}},
+    {total_paid_amount:'0.00',transactions:{...emptyTransactions,refunds:[{id:'R',status:'approved'}]}},
+    {total_paid_amount:'0.00',transactions:{...emptyTransactions,chargebacks:[{id:'C',status:'opened'}]}}]){
+    const methods:string[]=[];
+    const gateway=createOrdersGateway(async(_url,init)=>{methods.push(String(init?.method));return Response.json({...f.row,...patch});});
+    await gateway.cancel(f.credential,f.expected,f.row.id,randomUUID());assert.deepEqual(methods,['GET']);
+  }
+});
+
+test('evidence: cancellation response can remain incomplete without being fabricated into unpaid proof',async()=>{
+  const f=sample(),key=randomUUID(),methods:string[]=[];
+  const gateway=createOrdersGateway(async(_url,init)=>{
+    methods.push(String(init?.method));
+    if(init?.method==='POST'){
+      assert.equal(new Headers(init.headers).get('X-Idempotency-Key'),key);
+      return Response.json({...f.row,status:'canceled',status_detail:'expired'});
+    }
+    return Response.json({...f.row,total_paid_amount:'0.00',transactions:emptyTransactions});
+  });
+  const result=await gateway.cancel(f.credential,f.expected,f.row.id,key);
+  assert.deepEqual(methods,['GET','POST']);assert.equal(result.status,'canceled');
+  assert.equal(result.totalPaidAmount,null);assert.equal(result.evidencePresence.payments,false);
 });

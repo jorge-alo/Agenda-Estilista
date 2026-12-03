@@ -60,7 +60,25 @@ export interface OrderSnapshot {
   diagnosticAttemptId?: string;
   id: string; sellerId: string; applicationId: string; externalReference: string; amount: string; currency: 'ARS';
   status: string; statusDetail: string | null; checkoutUrl: string | null; updatedAt: string | null;
+  totalPaidAmount: string | null;
+  // Empty normalized arrays are NOT proof of absence unless their presence is explicit.
+  evidencePresence: { payments: boolean; refunds: boolean; chargebacks: boolean };
   transactions: { payments: Record<string, string>[]; refunds: Record<string, string>[]; chargebacks: Record<string, string>[] };
+}
+export function hasCompleteOrderEvidence(order: OrderSnapshot): boolean {
+  return typeof order.totalPaidAmount === 'string'
+    && /^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$/.test(order.totalPaidAmount)
+    && order.evidencePresence?.payments === true && order.evidencePresence?.refunds === true
+    && order.evidencePresence?.chargebacks === true;
+}
+export function hasVerifiedUnpaidEvidence(order: OrderSnapshot): boolean {
+  return hasCompleteOrderEvidence(order) && amountInCents(order.totalPaidAmount) === 0n
+    && order.transactions.payments.length === 0 && order.transactions.refunds.length === 0
+    && order.transactions.chargebacks.length === 0;
+}
+function evidenceDiagnosticFacts(order: OrderSnapshot): Record<string, unknown> {
+  return { evidencePresence: { ...order.evidencePresence, totalPaidAmount: order.totalPaidAmount !== null },
+    paymentEvidenceComplete: hasCompleteOrderEvidence(order) };
 }
 export interface InspectionDiagnosticOptions { includeOrderSummary?: boolean }
 const MAX_INSPECTION_TRANSACTION_STATES=20;
@@ -69,8 +87,9 @@ function inspectionDiagnosticFacts(order:OrderSnapshot):Record<string,unknown>{
     ...(row.status?{status:row.status}:{}),...(row.status_detail?{status_detail:row.status_detail}:{})}));
   const payments=order.transactions.payments,refunds=order.transactions.refunds,chargebacks=order.transactions.chargebacks;
   return {providerOrder:{status:order.status,...(order.statusDetail?{status_detail:order.statusDetail}:{})},
-    providerTransactions:{paymentCount:payments.length,payments:states(payments),refundCount:refunds.length,refunds:states(refunds),
-      chargebackCount:chargebacks.length,chargebacks:states(chargebacks),
+    providerTransactions:{paymentCount:order.evidencePresence.payments?payments.length:null,payments:states(payments),
+      refundCount:order.evidencePresence.refunds?refunds.length:null,refunds:states(refunds),
+      chargebackCount:order.evidencePresence.chargebacks?chargebacks.length:null,chargebacks:states(chargebacks),
       truncated:payments.length>MAX_INSPECTION_TRANSACTION_STATES||refunds.length>MAX_INSPECTION_TRANSACTION_STATES
         ||chargebacks.length>MAX_INSPECTION_TRANSACTION_STATES}};
 }
@@ -101,7 +120,7 @@ function checkoutUrl(value: unknown): string | null {
   return value;
 }
 function evidence(value: unknown,field:string): Record<string, string>[] {
-  if (value === undefined) return [];
+  if (value === undefined || value === null) return [];
   if (!Array.isArray(value) || value.length > 100) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,field);
   return value.map(item => {
     const record = object(item,field), result: Record<string, string> = {};
@@ -128,13 +147,21 @@ function parseOrder(value: unknown, credential: FinancialCredential, expected: O
   // Preserve the prior financial-mismatch classification for malformed money, as well as rejection.
   try{amount=amountInCents(row.total_amount);}catch{throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD',null,'total_amount');}
   if(amount!==amountInCents(expected.amount))throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH',null,'total_amount');
-  const transactions = row.transactions === undefined ? {} : object(row.transactions,'transactions');
+  const transactions = row.transactions == null ? {} : object(row.transactions,'transactions');
+  let totalPaidAmount: string | null = null;
+  if (row.total_paid_amount != null) {
+    try { amountInCents(row.total_paid_amount); }
+    catch { throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'total_paid_amount'); }
+    totalPaidAmount = row.total_paid_amount as string;
+  }
   const updatedAt = row.last_updated_date;
   if (updatedAt !== undefined && (typeof updatedAt !== 'string' || updatedAt.length > 40
     || !Number.isFinite(Date.parse(updatedAt)))) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'last_updated_date');
   return { id: row.id, sellerId, applicationId, externalReference: expected.externalReference, amount: expected.amount,
     currency: 'ARS', status: tag(row.status, 32,'status'), statusDetail: row.status_detail == null ? null : tag(row.status_detail, 64,'status_detail'),
     checkoutUrl: checkoutUrl(row.checkout_url), updatedAt: typeof updatedAt === 'string' ? updatedAt : null,
+    totalPaidAmount, evidencePresence: { payments: transactions.payments != null,
+      refunds: transactions.refunds != null, chargebacks: transactions.chargebacks != null },
     transactions: { payments: evidence(transactions.payments,'transactions.payments'), refunds: evidence(transactions.refunds,'transactions.refunds'), chargebacks: evidence(transactions.chargebacks,'transactions.chargebacks') } };
 }
 function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean): string {
@@ -243,7 +270,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     if(!ORDER_ID.test(id))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     return execute(credential,'get',async(attempt,facts)=>{
       const result=parseOrder(await request(`/${encodeURIComponent(id)}`,credential,facts,attempt),credential,expected,id);
-      Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},
+      Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result),
         options.includeOrderSummary?inspectionDiagnosticFacts(result):{});
       result.diagnosticAttemptId=attempt?.id;return result;
     });
@@ -255,7 +282,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       return execute(credential,'create',async(attempt,facts)=>{
         const result=parseOrder(await request('',credential,facts,attempt,'POST',
           validatePayload(expected, options.allowLocalTestPayload === true),key),credential,expected);
-        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id});result.diagnosticAttemptId=attempt?.id;return result;
+        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result));result.diagnosticAttemptId=attempt?.id;return result;
       });
     },
     get,
@@ -277,7 +304,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       if (total === 0 && result.data.length === 0) {facts.outcome='empty';return { kind: 'inconclusive_empty' as const,diagnosticAttemptId:attempt?.id };}
       if (total !== 1 || result.data.length !== 1) {facts.outcome='ambiguous';return { kind: 'ambiguous' as const,diagnosticAttemptId:attempt?.id };}
       const order=parseOrder(result.data[0],credential,expected);order.diagnosticAttemptId=attempt?.id;
-      Object.assign(facts,{outcome:'parsed',verifiedOrderId:order.id},
+      Object.assign(facts,{outcome:'parsed',verifiedOrderId:order.id},evidenceDiagnosticFacts(order),
         options.includeOrderSummary?inspectionDiagnosticFacts(order):{});
       return { kind: 'found' as const, order,diagnosticAttemptId:attempt?.id };
       });
@@ -287,11 +314,10 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       if (!ORDER_ID.test(id) || !UUID.test(persistedKey)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       // Check immutable receiver/reference BEFORE a destructive call, not only in its response.
       const before = await get(credential,expected,id);
-      if (before.status !== 'created' || before.transactions.payments.some(payment =>
-        ['approved','processed','processing','accredited','in_process'].includes(payment.status ?? ''))) return before;
+      if (before.status !== 'created' || !hasVerifiedUnpaidEvidence(before)) return before;
       return execute(credential,'cancel',async(attempt,facts)=>{
         const result=parseOrder(await request(`/${encodeURIComponent(id)}/cancel`,credential,facts,attempt,'POST',undefined,persistedKey),credential,expected,id);
-        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id});result.diagnosticAttemptId=attempt?.id;return result;
+        Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result));result.diagnosticAttemptId=attempt?.id;return result;
       });
     },
   };

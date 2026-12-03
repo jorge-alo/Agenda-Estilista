@@ -211,7 +211,8 @@ test('stage3 reconciler: only admitted scoped work can claim/apply; changed iden
     resolveForReconciliation:async()=>({available:true as const,credential:new FinancialCredential(f.localId,op.id,'reconciliation',f.ctx.applicationId,
       f.ctx.environment,f.accountId,f.bindingId,f.grant.sellerId,1,'2099-01-01T00:00:00.000Z','FIXTURE_ONLY')})};
   const response:OrderSnapshot={id:`ORD_${op.id}`,sellerId:f.grant.sellerId,applicationId:f.ctx.applicationId,externalReference:op.id,
-    amount:'1.00',currency:'ARS',status:'created',statusDetail:'created',checkoutUrl:null,updatedAt:null,transactions:{payments:[],refunds:[],chargebacks:[]}};
+    amount:'1.00',currency:'ARS',status:'created',statusDetail:'created',checkoutUrl:null,updatedAt:null,
+    totalPaidAmount:'0.00',evidencePresence:{payments:true,refunds:true,chargebacks:true},transactions:{payments:[],refunds:[],chargebacks:[]}};
   const gateway={get:async()=>{calls++;return response;},create:async()=>{throw new Error('CREATE_FORBIDDEN');}} as unknown as OrdersGateway;
   const worker=createPetOrderReconciler({db:pool,resolver,gateway,scope:scope(f),rolloutEnv:env,dispatcher:{dispatchCreation:async()=>{throw new Error('CREATE_FORBIDDEN');}}});
   assert.deepEqual(await worker.runOperation(other.localId,foreign.id),{status:'deferred'});

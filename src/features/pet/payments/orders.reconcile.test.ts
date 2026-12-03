@@ -2,13 +2,13 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
-import { OrdersGatewayError, type OrderExpectation, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import { createOrdersGateway, ORDERS_MAX_BYTES, OrdersGatewayError, type OrderExpectation, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import { createFinancialCredentialResolver } from './credentials';
 import { createPetOrderReconciler, assessOrder, calculateReconcileBackoffMs } from './orders.reconcile';
 import { createPetOrderWebhookQueue } from './webhook.service';
 import { createPetOrderWebhookHandler } from './webhook.routes';
 import { FinancialCredential } from './credentials';
-import { fixture, harness, operation, pool, q, state, type Fixture, type Operation, cipher } from './financial.test-support';
+import { fixture, harness, operation, pool, q, response, state, type Fixture, type Operation, cipher } from './financial.test-support';
 import { createHmac } from 'node:crypto';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
@@ -17,6 +17,7 @@ const SECRET='local-reconcile-signing-secret';
 function snapshot(f:Fixture,op:Operation,overrides:Partial<OrderSnapshot>={}):OrderSnapshot{
   return {id:`ORD_${op.id}`,sellerId:f.grant.sellerId,applicationId:f.ctx.applicationId,externalReference:op.id,
     amount:'1.00',currency:'ARS',status:'processed',statusDetail:'accredited',checkoutUrl:null,updatedAt:new Date().toISOString(),
+    totalPaidAmount:'1.00',evidencePresence:{payments:true,refunds:true,chargebacks:true},
     transactions:{payments:[{id:'PAY-1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]},
     ...overrides};
 }
@@ -25,14 +26,14 @@ async function admitted(f:Fixture,op:Operation){
     next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=1 WHERE id=? AND local_id=?`,[`ORD_${op.id}`,op.id,f.localId]);
 }
 function reconciler(f:Fixture,op:Operation,remote:(credential:FinancialCredential)=>Promise<OrderSnapshot>,
-  db:Pick<Pool,'query'|'getConnection'>=pool,cancel:(credential:FinancialCredential)=>Promise<OrderSnapshot>=remote,
+  db:Pick<Pool,'query'|'getConnection'>=pool,cancel:(credential:FinancialCredential,key:string)=>Promise<OrderSnapshot>=remote,
   search:OrdersGateway['search']=async()=>({kind:'inconclusive_empty'}),
   dispatch:()=>Promise<{status:string;code?:string}>=async()=>({status:'disabled'})){
   const resolver=createFinancialCredentialResolver(pool,cipher,f.config,{exchangeAuthorizationCode:async()=>{throw new Error('AUTH_CODE_FORBIDDEN');},
     refreshCredentials:async()=>{throw new Error('UNEXPECTED_REFRESH');}});
   const injected:OrdersGateway={create:async()=>{throw new Error('CREATE_FORBIDDEN');},
     get:async (credential:FinancialCredential)=>remote(credential),search,
-    cancel:async (credential:FinancialCredential,_expected:OrderExpectation,_id:string)=>cancel(credential)} as unknown as OrdersGateway;
+    cancel:async (credential:FinancialCredential,_expected:OrderExpectation,_id:string,key:string)=>cancel(credential,key)} as unknown as OrdersGateway;
   return createPetOrderReconciler({db,gateway:injected,resolver,dispatcher:{dispatchCreation:dispatch},
     scope:{applicationId:f.ctx.applicationId,environment:f.ctx.environment,
       local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId}}});
@@ -45,6 +46,7 @@ function webhookSignature(dataId:string,requestId:string,ts:string){
 test('assessment credits only unique fully captured ARS transactions and detects duplicate, partial, wrong refund and chargeback',()=>{
   const f={id:'ORD_1',sellerId:'1',applicationId:'2',externalReference:randomUUID(),amount:'1.00',currency:'ARS' as const,
     status:'processed',statusDetail:'accredited',checkoutUrl:null,updatedAt:null,
+    totalPaidAmount:'1.00',evidencePresence:{payments:true,refunds:true,chargebacks:true},
     transactions:{payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]}} satisfies OrderSnapshot;
   assert.equal(assessOrder(f,'1.00').paymentState,'paid');
   assert.equal(assessOrder({...f,transactions:{...f.transactions,payments:[...f.transactions.payments,...f.transactions.payments]}},'1.00').paymentState,'paid');
@@ -160,7 +162,7 @@ test('partial refund does not confirm; dispute preserves an already-active turn 
 });
 
 test('expired created Order is canceled with its persistent key and not polled after definitive unpaid closure',async()=>{
-  const f=await fixture(),op=await operation(f,-1),cancelled=snapshot(f,op,{status:'cancelled',statusDetail:'cancelled',
+  const f=await fixture(),op=await operation(f,-1),cancelled=snapshot(f,op,{status:'cancelled',statusDetail:'cancelled',totalPaidAmount:'0.00',
     transactions:{payments:[],refunds:[],chargebacks:[]}});await admitted(f,op);
   let cancels=0;
   const worker=reconciler(f,op,async()=>{throw new Error('GET_NOT_EXPECTED');},pool,async()=>{cancels++;return cancelled;});
@@ -213,7 +215,7 @@ test('owner workflow: only a verified complete refund resolves late-payment revi
   await reconciler(f,op,async()=>partial).runCycle(0);
   let row=await state(f,op);assert.equal(row.requires_review,1);assert.equal(row.refunded_amount,'0.25');assert.equal(row.estado,'cancelado');
   await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
-  const insufficient=snapshot(f,op,{transactions:{payments:[{...payments[0],paid_amount:'0.50',refunded_amount:'0.50'}],
+  const insufficient=snapshot(f,op,{totalPaidAmount:'0.50',transactions:{payments:[{...payments[0],paid_amount:'0.50',refunded_amount:'0.50'}],
     refunds:[{id:'REF-1',transaction_id:'PAY-1',status:'approved',amount:'0.50'}],chargebacks:[]}});
   await reconciler(f,op,async()=>insufficient).runCycle(0);
   row=await state(f,op);assert.equal(row.requires_review,1);assert.equal(row.review_acknowledged_at,null);
@@ -225,4 +227,204 @@ test('owner workflow: only a verified complete refund resolves late-payment revi
   await reconciler(f,op,async()=>full).runCycle(0);
   row=await state(f,op);assert.equal(row.payment_state,'refunded');assert.equal(row.refunded_amount,'1.00');assert.equal(row.requires_review,0);
   assert.ok(row.review_resolved_at);assert.equal(row.review_reason,null);assert.equal(row.estado,'cancelado');assert.equal(row.cancellation_reason,'expired');
+});
+
+function assessmentSnapshot(overrides:Partial<OrderSnapshot>={}):OrderSnapshot{
+  return {id:'ORD_fixture',sellerId:'1',applicationId:'2',externalReference:randomUUID(),amount:'1.00',currency:'ARS',
+    status:'processed',statusDetail:'accredited',checkoutUrl:null,updatedAt:null,totalPaidAmount:'1.00',
+    evidencePresence:{payments:true,refunds:true,chargebacks:true},transactions:{payments:[
+      {id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]},...overrides};
+}
+const emptyEvidence={payments:[],refunds:[],chargebacks:[]};
+for(const missing of ['payments','refunds','chargebacks','totalPaidAmount'] as const){
+  test(`evidence: missing ${missing} cannot prove payment, refund or unpaid closure`,()=>{
+    for(const status of ['processed','canceled']){
+      const complete=assessmentSnapshot({status,transactions:status==='canceled'?emptyEvidence:assessmentSnapshot().transactions,
+        totalPaidAmount:status==='canceled'?'0.00':'1.00'});
+      const partial=missing==='totalPaidAmount'?{...complete,totalPaidAmount:null}
+        :{...complete,evidencePresence:{...complete.evidencePresence,[missing]:false}};
+      const result=assessOrder(partial,'1.00');
+      assert.equal(result.paymentState,null);assert.equal(result.accredited,null);assert.equal(result.refunded,null);
+      assert.equal(result.review,'UNKNOWN_PROVIDER_STATE');assert.equal(result.open,true);assert.equal(result.incomplete,true);
+    }
+  });
+}
+
+test('evidence: only explicit empty zero and terminal state prove closure; financial activity or mismatched total remains open',()=>{
+  for(const status of ['canceled','cancelled','rejected']){
+    const f=assessmentSnapshot({status,totalPaidAmount:'0.00',transactions:emptyEvidence});
+    assert.equal(assessOrder(f,'1.00').paymentState,'closed_unpaid');
+    const active={...f,transactions:{...emptyEvidence,payments:[{id:'p1',status:'rejected'}]}};
+    assert.equal(assessOrder(active,'1.00').paymentState,null);assert.equal(assessOrder(active,'1.00').open,true);
+  }
+  const open=assessOrder(assessmentSnapshot({status:'created',totalPaidAmount:'0',transactions:emptyEvidence}),'1.00');
+  assert.equal(open.paymentState,'pending');assert.equal(open.open,true);
+  for(const f of [assessmentSnapshot({totalPaidAmount:'0.99'}),assessmentSnapshot({transactions:emptyEvidence})]){
+    const result=assessOrder(f,'1.00');assert.equal(result.review,'FINANCIAL_MISMATCH');assert.equal(result.open,true);
+  }
+});
+
+test('evidence: laboratory amount-only or approved variants do not relax production transaction proof',()=>{
+  const variants:Record<string,string>[]=[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00'},
+    {id:'p1',status:'approved',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'},
+    {status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}];
+  for(const payment of variants){
+    const result=assessOrder(assessmentSnapshot({transactions:{...emptyEvidence,payments:[payment]}}),'1.00');
+    assert.notEqual(result.paymentState,'paid');assert.notEqual(result.review,null);assert.equal(result.open,true);
+  }
+});
+
+for(const expired of [false,true]){
+  test(`evidence: sanitized canceled/expired without financial fields stays due (${expired?'expired':'live'} hold)`,async()=>{
+    const f=await fixture(),op=await operation(f,expired?-1:900);await admitted(f,op);
+    const methods:string[]=[],gateway=createOrdersGateway(async(_url,init)=>{
+      methods.push(String(init?.method));return Response.json(response(f,op,{status:'canceled',status_detail:'expired'}));
+    });
+    const expected={externalReference:op.id,amount:'1.00'},id=`ORD_${op.id}`;
+    const worker=reconciler(f,op,c=>gateway.get(c,expected,id),pool,(c,key)=>gateway.cancel(c,expected,id,key));
+    await worker.runCycle();const row=await state(f,op);
+    assert.deepEqual(methods,['GET']);assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');
+    assert.equal(row.review_reason,'UNKNOWN_PROVIDER_STATE');assert.equal(row.requires_review,1);assert.ok(row.next_reconcile_at);
+    assert.equal(row.claim_id,null);assert.equal(row.estado,expired?'cancelado':'pendiente_pago');
+    assert.equal(row.create_admitted_at!==null,true);assert.equal(row.order_id,id);
+    const saved=typeof row.financial_evidence==='string'?JSON.parse(row.financial_evidence):row.financial_evidence;
+    assert.equal(saved.lastObservation.order.total_paid_amount,null);
+    assert.deepEqual(saved.lastObservation.evidencePresence,{payments:false,refunds:false,chargebacks:false});
+  });
+}
+
+test('evidence: incomplete cancellation response continues GET-only follow-up with the original durable cancel key',async()=>{
+  const f=await fixture(),op=await operation(f,-1);await admitted(f,op);
+  const methods:string[]=[];let canceled=false,postedKey:string|null=null;
+  const gateway=createOrdersGateway(async(_url,init)=>{
+    methods.push(String(init?.method));
+    if(init?.method==='POST'){canceled=true;postedKey=new Headers(init.headers).get('X-Idempotency-Key');}
+    return Response.json(response(f,op,canceled?{status:'canceled',status_detail:'expired'}
+      :{total_paid_amount:'0.00',transactions:emptyEvidence}));
+  });
+  const expected={externalReference:op.id,amount:'1.00'},id=`ORD_${op.id}`;
+  const worker=reconciler(f,op,c=>gateway.get(c,expected,id),pool,(c,key)=>gateway.cancel(c,expected,id,key));
+  await worker.runCycle();let row=await state(f,op);
+  assert.deepEqual(methods,['GET','POST']);assert.equal(postedKey,row.cancel_idempotency_key);
+  assert.equal(row.estado,'cancelado');assert.notEqual(row.payment_state,'closed_unpaid');assert.ok(row.next_reconcile_at);
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  await worker.runCycle();row=await state(f,op);
+  assert.deepEqual(methods,['GET','POST','GET']);assert.equal(row.cancel_idempotency_key,postedKey);assert.ok(row.next_reconcile_at);
+});
+
+for(const expired of [false,true]){
+  test(`evidence: incomplete then complete accreditation ${expired?'stays late':'confirms before deadline'}`,async()=>{
+    const f=await fixture(),op=await operation(f,expired?-1:900);await admitted(f,op);let complete=false;
+    const worker=reconciler(f,op,async()=>snapshot(f,op,complete?{}:{totalPaidAmount:null,evidencePresence:{payments:false,refunds:false,chargebacks:false},transactions:emptyEvidence}));
+    await worker.runCycle();const first=await state(f,op);
+    assert.equal(first.payment_state,'none');assert.equal(first.requires_review,1);assert.ok(first.next_reconcile_at);
+    complete=true;
+    await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+    await worker.runCycle();const row=await state(f,op);
+    assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');assert.equal(row.estado,expired?'cancelado':'activo');
+    assert.equal(row.requires_review,expired?1:0);assert.equal(row.review_reason,expired?'PAYMENT_LATE':null);
+    assert.equal(row.next_reconcile_at,null);
+  });
+}
+
+test('evidence: incomplete observations preserve commercial reviews, verified amounts and evidence without recursive growth',async()=>{
+  for(const review of ['PAYMENT_LATE','PAYMENT_WITHOUT_ACTIVE_RESERVATION','PARTIAL_REFUND','DISPUTED'] as const){
+    const f=await fixture(),op=await operation(f,-1);await admitted(f,op);
+    const verified={order:{id:`ORD_${op.id}`,status:'processed'},payments:[{id:'p1',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]};
+    await q("UPDATE turnos SET estado='cancelado' WHERE id=? AND local_id=?",[op.turnoId,f.localId]);
+    await q(`UPDATE pet_booking_operations SET payment_state=?,accredited_amount='1.00',refunded_amount='0.25',paid_at=created_at,
+      requires_review=1,review_reason=?,review_opened_at=UTC_TIMESTAMP(3),financial_evidence=CAST(? AS JSON)
+      WHERE id=? AND local_id=?`,[review==='DISPUTED'?'disputed':'paid',review,JSON.stringify(verified),op.id,f.localId]);
+    const worker=reconciler(f,op,async()=>snapshot(f,op,{status:'canceled',totalPaidAmount:null,
+      evidencePresence:{payments:false,refunds:false,chargebacks:false},transactions:emptyEvidence}));
+    for(let i=0;i<2;i++){
+      await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+      await worker.runCycle();const row=await state(f,op);
+      assert.equal(row.review_reason,review);assert.equal(row.requires_review,1);assert.equal(row.review_resolved_at,null);
+      assert.equal(row.payment_state,review==='DISPUTED'?'disputed':'paid');
+      assert.equal(row.accredited_amount,'1.00');assert.equal(row.refunded_amount,'0.25');assert.ok(row.next_reconcile_at);
+      const saved=typeof row.financial_evidence==='string'?JSON.parse(row.financial_evidence):row.financial_evidence;
+      assert.deepEqual(saved.payments,verified.payments);assert.equal(saved.lastObservation.order.status,'canceled');
+      assert.equal(saved.lastObservation.lastObservation,undefined);
+    }
+  }
+});
+
+test('evidence: even processing-state money prevents a new zero snapshot from closing history unpaid',async()=>{
+  const f=await fixture(),op=await operation(f,-1);await admitted(f,op);
+  await q("UPDATE pet_booking_operations SET payment_state='processing',accredited_amount='0.50' WHERE id=? AND local_id=?",[op.id,f.localId]);
+  const worker=reconciler(f,op,async()=>snapshot(f,op,{status:'canceled',totalPaidAmount:'0.00',transactions:emptyEvidence}));
+  await worker.runCycle();const row=await state(f,op);
+  assert.equal(row.payment_state,'processing');assert.equal(row.accredited_amount,'0.50');assert.equal(row.review_reason,'FINANCIAL_MISMATCH');
+  assert.ok(row.next_reconcile_at);assert.equal(row.estado,'cancelado');
+});
+
+test('evidence: search associates incomplete identity but never repeats CREATE or drops uncertain exposure',async()=>{
+  const f=await fixture(),op=await operation(f);
+  await q(`UPDATE pet_booking_operations SET create_admitted_at=created_at,checkout_state='uncertain',
+    next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[op.id,f.localId]);
+  let creates=0,searches=0;
+  const gateway=createOrdersGateway(async(_url,init)=>{
+    assert.equal(init?.method,'GET');searches++;return Response.json({data:[response(f,op,{status:'canceled',status_detail:'expired'})],paging:{total:'1'}});
+  });
+  const worker=reconciler(f,op,async()=>{throw new Error('GET_NOT_EXPECTED');},pool,async()=>{throw new Error('CANCEL_NOT_EXPECTED');},
+    (c,e,begin,end)=>gateway.search(c,e,begin,end),async()=>{creates++;return{status:'ready'};});
+  await worker.runCycle();const row=await state(f,op);
+  assert.equal(creates,0);assert.equal(searches,1);assert.equal(row.order_id,`ORD_${op.id}`);assert.equal(row.payment_state,'none');
+  assert.equal(row.checkout_state,'uncertain');assert.equal(row.requires_review,1);assert.ok(row.next_reconcile_at);
+});
+
+test('evidence: explicit later unpaid proof can resolve technical uncertainty and stop polling',async()=>{
+  const f=await fixture(),op=await operation(f,-1);await admitted(f,op);let complete=false;
+  const worker=reconciler(f,op,async()=>snapshot(f,op,{status:'canceled',statusDetail:'expired',
+    totalPaidAmount:complete?'0.00':null,evidencePresence:{payments:complete,refunds:complete,chargebacks:complete},transactions:emptyEvidence}));
+  await worker.runCycle();assert.ok((await state(f,op)).next_reconcile_at);
+  complete=true;await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  await worker.runCycle();const row=await state(f,op);
+  assert.equal(row.payment_state,'closed_unpaid');assert.equal(row.requires_review,0);assert.equal(row.next_reconcile_at,null);
+  assert.equal(row.estado,'cancelado');
+});
+
+test('evidence: malformed provider evidence keeps commercial review and verified facts while applying error backoff',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  const verified={payments:[{id:'p1',paid_amount:'1.00'}]};
+  await q(`UPDATE pet_booking_operations SET payment_state='paid',accredited_amount='1.00',requires_review=1,
+    review_reason='PAYMENT_LATE',review_opened_at=UTC_TIMESTAMP(3),financial_evidence=CAST(? AS JSON)
+    WHERE id=? AND local_id=?`,[JSON.stringify(verified),op.id,f.localId]);
+  const gateway=createOrdersGateway(async()=>Response.json(response(f,op,{total_paid_amount:'not-money'})));
+  await reconciler(f,op,c=>gateway.get(c,{externalReference:op.id,amount:'1.00'},`ORD_${op.id}`)).runCycle();
+  const row=await state(f,op);assert.equal(row.review_reason,'PAYMENT_LATE');assert.equal(row.accredited_amount,'1.00');
+  assert.equal(row.last_error_code,'PET_ORDER_INVALID_RESPONSE');assert.ok(row.next_reconcile_at);
+  assert.deepEqual(typeof row.financial_evidence==='string'?JSON.parse(row.financial_evidence):row.financial_evidence,verified);
+  // Preserving commercial review must not hide a subsequent higher-priority identity mismatch.
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  const foreign=createOrdersGateway(async()=>Response.json(response(f,op,{user_id:'999'})));
+  await reconciler(f,op,c=>foreign.get(c,{externalReference:op.id,amount:'1.00'},`ORD_${op.id}`)).runCycle();
+  const mismatch=await state(f,op);assert.equal(mismatch.review_reason,'FINANCIAL_MISMATCH');
+  assert.equal(mismatch.accredited_amount,'1.00');assert.ok(mismatch.next_reconcile_at);
+});
+
+test('review: large incomplete evidence preserves verified facts and commercial follow-up',async()=>{
+  const f=await fixture(),op=await operation(f);await admitted(f,op);
+  const verified={payments:[{id:'verified-payment',paid_amount:'1.00'}],refunds:[{id:'verified-refund',amount:'0.25'}]};
+  await q(`UPDATE pet_booking_operations SET payment_state='paid',accredited_amount='1.00',refunded_amount='0.25',
+    requires_review=1,review_reason='PARTIAL_REFUND',review_opened_at=UTC_TIMESTAMP(3),financial_evidence=CAST(? AS JSON)
+    WHERE id=? AND local_id=?`,[JSON.stringify(verified),op.id,f.localId]);
+  const id=(prefix:string,index:number)=>prefix.repeat(60)+String(index).padStart(4,'0');
+  const payments=Array.from({length:100},(_,i)=>({id:id('p',i),payment_id:id('a',i),transaction_id:id('b',i),
+    case_id:id('c',i),reference_id:id('d',i),status:'processed',status_detail:'accredited',amount:'0.01',paid_amount:'0.01',currency:'ARS'}));
+  const refunds=Array.from({length:52},(_,i)=>({id:id('r',i),transaction_id:id('p',i),status:'approved',amount:'0.01'}));
+  const body=JSON.stringify(response(f,op,{total_paid_amount:'1.00',transactions:{payments,refunds}}));
+  assert.ok(Buffer.byteLength(body)>60000);assert.ok(Buffer.byteLength(body)<ORDERS_MAX_BYTES);
+  let calls=0;
+  const gateway=createOrdersGateway(async(_url,init)=>{calls++;assert.equal(init?.method,'GET');return new Response(body);});
+  await reconciler(f,op,c=>gateway.get(c,{externalReference:op.id,amount:'1.00'},`ORD_${op.id}`)).runCycle();
+  const row=await state(f,op),saved=typeof row.financial_evidence==='string'?JSON.parse(row.financial_evidence):row.financial_evidence;
+  assert.equal(calls,1);assert.deepEqual(saved.payments,verified.payments);assert.deepEqual(saved.refunds,verified.refunds);
+  assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');assert.equal(row.refunded_amount,'0.25');
+  assert.equal(row.review_reason,'PARTIAL_REFUND');assert.equal(row.requires_review,1);assert.ok(row.next_reconcile_at);
+  assert.equal(saved.lastObservation.truncated,true);assert.equal(saved.lastObservation.evidencePresence.chargebacks,false);
+  assert.equal(saved.lastObservation.observedCounts.payments,100);assert.equal(saved.lastObservation.observedCounts.refunds,52);
+  assert.equal(saved.lastObservation.observedCounts.chargebacks,null);
+  assert.equal(saved.lastObservation.chargebacks,undefined);assert.ok(JSON.stringify(saved.lastObservation).length<1000);
 });

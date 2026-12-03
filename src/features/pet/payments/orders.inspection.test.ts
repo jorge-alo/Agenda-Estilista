@@ -62,17 +62,21 @@ test('inspector diagnostics: rejected transaction states are recorded without tr
   assert.deepEqual(result.facts.providerTransactions,{paymentCount:1,
     payments:[{status:'rejected',status_detail:'cc_rejected_bad_filled_security_code'}],refundCount:0,refunds:[],
     chargebackCount:0,chargebacks:[],truncated:false});
+  assert.deepEqual(result.facts.evidencePresence,{payments:true,refunds:true,chargebacks:true,totalPaidAmount:false});
+  assert.equal(result.facts.paymentEvidenceComplete,false);
   const persisted=JSON.stringify(attemptEvents);
   for(const privateValue of ['PRIVATE_EMAIL','PRIVATE_PAYMENT_ID','PRIVATE_AMOUNT','PRIVATE_PAID_AMOUNT'])assert.ok(!persisted.includes(privateValue));
 });
 
-test('inspector diagnostics: no transactions is represented by zero counts and empty arrays',async()=>{
+test('inspector diagnostics: absent transactions remain unknown counts, never verified zero',async()=>{
   const operationId=randomUUID(),orderId=`ORDTST${'3'.repeat(26)}`;
   const {inspect,attemptEvents}=inspectionFixture(providerOrder(operationId,orderId),operationId,null);
   assert.equal((await inspect(localId,operationId)).status,'found');
   const result=attemptEvents.find(event=>event.kind==='search'&&event.phase==='result')!;
-  assert.deepEqual(result.facts.providerTransactions,{paymentCount:0,payments:[],refundCount:0,refunds:[],
-    chargebackCount:0,chargebacks:[],truncated:false});
+  assert.deepEqual(result.facts.providerTransactions,{paymentCount:null,payments:[],refundCount:null,refunds:[],
+    chargebackCount:null,chargebacks:[],truncated:false});
+  assert.deepEqual(result.facts.evidencePresence,{payments:false,refunds:false,chargebacks:false,totalPaidAmount:false});
+  assert.equal(result.facts.paymentEvidenceComplete,false);
 });
 
 test('diagnostic sanitizer: transaction state lists are bounded while preserving actual counts',()=>{
@@ -80,4 +84,19 @@ test('diagnostic sanitizer: transaction state lists are bounded while preserving
     refundCount:0,refunds:[],chargebackCount:0,chargebacks:[]}}).providerTransactions as {
       paymentCount:number;payments:unknown[];truncated:boolean};
   assert.equal(safe.paymentCount,25);assert.equal(safe.payments.length,20);assert.equal(safe.truncated,true);
+});
+
+test('evidence: inspector distinguishes explicit empty arrays and valid total without leaking financial values',async()=>{
+  const operationId=randomUUID(),orderId=`ORDTST${'4'.repeat(26)}`;
+  const {inspect,attemptEvents}=inspectionFixture(providerOrder(operationId,orderId,{total_paid_amount:'0.00',
+    transactions:{payments:[],refunds:[],chargebacks:[]}}),operationId,orderId);
+  assert.equal((await inspect(localId,operationId)).status,'found');
+  const facts=attemptEvents.find(event=>event.phase==='result')!.facts;
+  assert.equal(facts.paymentEvidenceComplete,true);
+  assert.deepEqual(facts.evidencePresence,{payments:true,refunds:true,chargebacks:true,totalPaidAmount:true});
+  assert.deepEqual(facts.providerTransactions,{paymentCount:0,payments:[],refundCount:0,refunds:[],chargebackCount:0,chargebacks:[],truncated:false});
+  const safe=diagnosticFacts({...facts,evidencePresence:{payments:true,refunds:'PRIVATE',chargebacks:false,totalPaidAmount:true,token:'PRIVATE'},
+    totalPaidAmount:'PRIVATE',paymentEvidenceComplete:'PRIVATE'});
+  assert.deepEqual(safe.evidencePresence,{payments:true,chargebacks:false,totalPaidAmount:true});
+  assert.equal(safe.paymentEvidenceComplete,undefined);assert.ok(!JSON.stringify(safe).includes('PRIVATE'));
 });
