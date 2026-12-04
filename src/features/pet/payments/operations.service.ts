@@ -51,16 +51,49 @@ function summary(value:unknown):Record<string,unknown>|null{
   if(typeof value==='string'){try{value=JSON.parse(value) as unknown;}catch{return null;}}
   if(!value||typeof value!=='object'||Array.isArray(value))return null;
   const data=value as Record<string,unknown>,result:Record<string,unknown>={};
-  for(const name of ['payments','refunds','chargebacks']){
-    const rows=data[name];if(!Array.isArray(rows))continue;
-    result[name]=rows.slice(0,100).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)).map(row=>{
-      const clean:Record<string,string>={};
-      for(const key of ['id','transaction_id','status','status_detail','amount','paid_amount','refunded_amount','currency']){
-        const entry:unknown=(row as Record<string,unknown>)[key];
-        if(typeof entry==='string'&&/^[A-Za-z0-9_.:-]{1,64}$/.test(entry))clean[key]=entry;
-      }return clean;
-    });
-  }return result;
+  if(typeof data.initialNavigation==='string'&&['awaiting_payer','blocked'].includes(data.initialNavigation))result.initialNavigation=data.initialNavigation;
+  const latest=data.lastObservation&&typeof data.lastObservation==='object'&&!Array.isArray(data.lastObservation)
+    ?data.lastObservation as Record<string,unknown>:data;
+  const presence=latest.evidencePresence;
+  if(presence&&typeof presence==='object'&&!Array.isArray(presence)){
+    const safe:Record<string,boolean>={};
+    for(const key of ['payments','refunds','chargebacks']){
+      const entry=(presence as Record<string,unknown>)[key];if(typeof entry==='boolean')safe[key]=entry;
+    }
+    result.evidencePresence=safe;
+  }
+  const order=latest.order;
+  if(order&&typeof order==='object'&&!Array.isArray(order)){
+    const safe:Record<string,string>={};
+    const allowed:Record<string,readonly string[]>={status:['created','processed','processing','action_required','failed','refunded',
+      'canceled','cancelled','expired','rejected','charged_back','disputed'],
+      status_detail:['created','accredited','partially_refunded','refunded','canceled','cancelled','expired','waiting_payment',
+        'waiting_capture','pending_capture','pending_review_manual','in_process','rejected_by_issuer','high_risk','insufficient_amount'],
+      processing_mode:['manual','automatic'],capture_mode:['manual','automatic','automatic_async']};
+    for(const key of ['status','status_detail','processing_mode','capture_mode']){
+      const entry=(order as Record<string,unknown>)[key];if(typeof entry==='string'&&allowed[key].includes(entry))safe[key]=entry;
+    }
+    result.providerOrder=safe;
+    result.totalPaidAmountPresent=(order as Record<string,unknown>).total_paid_amount!=null;
+  }
+  const transactions=(source:Record<string,unknown>)=>{
+    const view:Record<string,unknown>={};
+    for(const name of ['payments','refunds','chargebacks']){
+      const rows=source[name];if(!Array.isArray(rows))continue;
+      view[name]=rows.slice(0,100).filter(row=>row&&typeof row==='object'&&!Array.isArray(row)).map(row=>{
+        const clean:Record<string,string>={};
+        for(const key of ['id','transaction_id','status','status_detail','amount','paid_amount','refunded_amount','currency']){
+          const entry:unknown=(row as Record<string,unknown>)[key];
+          const format=['amount','paid_amount','refunded_amount'].includes(key)
+            ?/^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$/:/^[A-Za-z0-9_.:-]{1,64}$/;
+          if(typeof entry==='string'&&format.test(entry))clean[key]=entry;
+        }return clean;
+      });
+    }return view;
+  };
+  Object.assign(result,transactions(data));
+  if(latest!==data)result.observedTransactions=transactions(latest);
+  return result;
 }
 function dto(row:OperationRow,clock:string,detail=false):PaymentOperationDetail{
   const next=iso(row.next),claim=iso(row.claim),code=['PET_MP_CREDENTIAL_UNAVAILABLE','PET_ORDER_UNAVAILABLE','PET_ORDER_TIMEOUT',

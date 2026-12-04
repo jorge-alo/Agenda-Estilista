@@ -136,6 +136,9 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
     out.evidencePresence=presence;
   }
   if(typeof input.paymentEvidenceComplete==='boolean')out.paymentEvidenceComplete=input.paymentEvidenceComplete;
+  for(const key of ['initialNavigationCandidate','initialShapeKnown'])if(typeof input[key]==='boolean')out[key]=input[key];
+  if(typeof input.processingMode==='string'&&['manual','automatic'].includes(input.processingMode))out.processingMode=input.processingMode;
+  if(typeof input.captureMode==='string'&&['automatic','automatic_async','manual'].includes(input.captureMode))out.captureMode=input.captureMode;
   const providerOrder=record(input.providerOrder);
   if(providerOrder){
     const state:Record<string,string>={};

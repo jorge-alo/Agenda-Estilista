@@ -141,3 +141,58 @@ test('admin reconcile coalesces and respects provider backoff when execution is 
   const generation=row.reconcile_generation,result=await call(path,admin(f),'POST',{});
   assert.equal(result.status,202);assert.ok(Number(result.retry)>=115);row=await state(f,op);assert.equal(row.reconcile_generation,generation);
 });
+
+test('B1 observability: owner sees unknown evidence and navigation latch, customer sees only the existing receipt contract',async()=>{
+  const f=await fixture(),op=await operation(f),own=await session(f);
+  const initial={initialNavigation:'awaiting_payer',order:{status:'created',status_detail:'created',processing_mode:'manual',
+    capture_mode:'automatic',total_paid_amount:null},evidencePresence:{payments:false,refunds:false,chargebacks:false},
+    payments:[],refunds:[],chargebacks:[],payer:{email:'PRIVATE_SENTINEL'},client_token:'PRIVATE_SENTINEL'};
+  await q(`UPDATE pet_booking_operations SET checkout_state='ready',order_id=?,checkout_url=?,financial_evidence=CAST(? AS JSON)
+    WHERE id=? AND local_id=?`,[`ORD_${op.id}`,'https://www.mercadopago.com.ar/checkout/v1/redirect?p=fixture',JSON.stringify(initial),op.id,f.localId]);
+  const publicPath=`/api/pet/public/${f.slug}/reservas/${op.id}`,adminPath=`/api/pet/admin/payments/operations/${op.id}`;
+  const receipt=record(await call(publicPath,own.token));assert.equal((receipt.checkout as Record<string,unknown>).status,'ready');
+  assert.equal((receipt.deposit as Record<string,unknown>).paymentStatus,'none');assert.equal((receipt.deposit as Record<string,unknown>).requiresReview,false);
+  assert.ok(!JSON.stringify(receipt).includes('initialNavigation'));assert.ok(!JSON.stringify(receipt).includes('PRIVATE_SENTINEL'));
+  const detail=record(await call(adminPath,admin(f))),summary=detail.financialSummary as Record<string,unknown>;
+  assert.equal(summary.initialNavigation,'awaiting_payer');assert.equal(summary.totalPaidAmountPresent,false);
+  assert.deepEqual(summary.evidencePresence,{payments:false,refunds:false,chargebacks:false});
+  assert.deepEqual(summary.providerOrder,{status:'created',status_detail:'created',processing_mode:'manual',capture_mode:'automatic'});
+  assert.ok(!JSON.stringify(summary).includes('PRIVATE_SENTINEL'));
+  const blocked={...initial,initialNavigation:'blocked',lastObservation:{order:{status:'processed',status_detail:'accredited',
+    processing_mode:'PRIVATE_SENTINEL',capture_mode:'PRIVATE_SENTINEL',total_paid_amount:'1.00',client_token:'PRIVATE_SENTINEL'},
+    evidencePresence:{payments:true,refunds:false,chargebacks:false,private_key:'PRIVATE_SENTINEL'},payer:{email:'PRIVATE_SENTINEL'},
+    payments:[{id:'p1',amount:'1.00',paid_amount:'1.00',payment_method:{token:'PRIVATE_SENTINEL'},access_token:'PRIVATE_SENTINEL'}]}};
+  await q(`UPDATE pet_booking_operations SET checkout_state='rejected',checkout_url=NULL,financial_evidence=CAST(? AS JSON),
+    requires_review=1,review_reason='UNKNOWN_PROVIDER_STATE',review_opened_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+  [JSON.stringify(blocked),op.id,f.localId]);
+  const before=await state(f,op);
+  assert.equal((await call(`${adminPath}/acknowledge`,admin(f),'POST',{expectedVersion:before.version})).status,200);
+  const after=record(await call(adminPath,admin(f))),safe=after.financialSummary as Record<string,unknown>;
+  assert.equal(safe.initialNavigation,'blocked');assert.equal(safe.totalPaidAmountPresent,true);
+  assert.deepEqual(safe.payments,[]);assert.deepEqual(safe.observedTransactions,{payments:[{id:'p1',amount:'1.00',paid_amount:'1.00'}]});
+  assert.deepEqual(safe.providerOrder,{status:'processed',status_detail:'accredited'});assert.ok(!JSON.stringify(safe).includes('PRIVATE_SENTINEL'));
+  assert.equal((record(await call(publicPath,own.token)).checkout as Record<string,unknown>).status,'unavailable');
+  assert.ok((await state(f,op)).review_acknowledged_at);assert.equal((await state(f,op)).requires_review,1);
+  await q(`UPDATE pet_booking_operations SET requires_review=0,review_reason=NULL,review_opened_at=NULL,review_acknowledged_at=NULL
+    WHERE id=? AND local_id=?`,[op.id,f.localId]);
+  assert.equal((record(await call(publicPath,own.token)).checkout as Record<string,unknown>).status,'unavailable');
+});
+
+test('B1 review: administrative money projection omits malformed amounts without losing valid facts or raw evidence',async()=>{
+  const f=await fixture(),op=await operation(f);
+  const valid={id:'verified-payment',amount:'1.00',paid_amount:'1.00',refunded_amount:'0.00'};
+  const evidence={initialNavigation:'blocked',payments:[valid],lastObservation:{payments:[
+    {id:'observed-payment',status:'created',amount:'PRIVATE_AMOUNT_SENTINEL',paid_amount:'PRIVATE_AMOUNT_SENTINEL',refunded_amount:'PRIVATE_AMOUNT_SENTINEL'},
+    {id:'bad-numbers',amount:'-1.00',paid_amount:'1e3',refunded_amount:'1.001'},
+    {id:'valid-observation',amount:'2',paid_amount:'2.0',refunded_amount:'0.00'}]}};
+  await q('UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON) WHERE id=? AND local_id=?',
+    [JSON.stringify(evidence),op.id,f.localId]);
+  const before=await state(f,op),detail=record(await call(`/api/pet/admin/payments/operations/${op.id}`,admin(f)));
+  const summary=detail.financialSummary as Record<string,unknown>;
+  assert.ok(!JSON.stringify(summary).includes('PRIVATE_AMOUNT_SENTINEL'));
+  assert.deepEqual(summary.payments,[valid]);
+  assert.deepEqual(summary.observedTransactions,{payments:[{id:'observed-payment',status:'created'},{id:'bad-numbers'},
+    {id:'valid-observation',amount:'2',paid_amount:'2.0',refunded_amount:'0.00'}]});
+  const after=await state(f,op);assert.deepEqual(after.financial_evidence,before.financial_evidence);
+  assert.equal(after.version,before.version);assert.equal(after.accredited_amount,before.accredited_amount);
+});

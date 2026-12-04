@@ -2,14 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financial-authority';
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
-import { orderPayloadHash, OrdersGatewayError, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
+import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, initialNavigationHistoryAllows,
+  isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
+  type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import type { ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
-interface Operation extends RowDataPacket {
+interface Operation extends RowDataPacket,InitialNavigationHistory {
   turno_id: number; amount: string; external_reference: string; mp_idempotency_key: string;
   order_payload: string; order_payload_hash: Buffer; account_id: number; binding_id: number; seller_id: string;
   application_id: string; environment: string; create_admitted_at: unknown; order_id: string | null;
@@ -117,7 +119,7 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       const result = await gateway.create(credential, { externalReference: admitted.external_reference, amount: admitted.amount,
         payload: admitted.order_payload, payloadHash: admitted.order_payload_hash }, admitted.mp_idempotency_key);
       received=result;
-      const ready = await associate(db, localId, operationId, credential, claimId, result);
+      const ready = await associate(db, localId, operationId, credential, claimId, result,creationPilot);
       if(result.diagnosticAttemptId)await diagnostics?.association(credential,result.diagnosticAttemptId,'associated').catch(()=>undefined);
       return { status: ready ? 'ready' : 'uncertain' };
     } catch (error) {
@@ -125,13 +127,24 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       const safe = error instanceof OrdersGatewayError ? error : new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
       try {
         await locked(db, localId, operationId, async (connection, row) => {
-          if (!matches(row, credential) || row.claim_id !== claimId) return;
+          if (!matches(row, credential)) return;
+          const b1=isB1Operation(row);
+          const evidence=b1?withInitialNavigation(JSON.stringify({...financialEvidenceObject(row.financial_evidence),
+            ...(received?{lastObservation:JSON.parse(boundedOrderObservation(received)) as unknown}:{})}),false,row.financial_evidence):null;
+          if(row.claim_id!==claimId){
+            if(b1)await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),checkout_url=NULL,
+              checkout_state='rejected',next_reconcile_at=UTC_TIMESTAMP(3),
+              reconcile_generation=reconcile_generation+1,version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+            [evidence,operationId,localId]);
+            return;
+          }
           await connection.query(`UPDATE pet_booking_operations SET
-            checkout_state=IF(checkout_state='dispatched','uncertain',checkout_state),
+            checkout_state=${b1?"'rejected'":"IF(checkout_state='dispatched','uncertain',checkout_state)"},
             claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,last_error_code=?,
             next_reconcile_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)),reconcile_generation=reconcile_generation+1,
-            updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,
-            [safe.code, Math.max(15000, safe.retryAfterMs ?? 0) * 1000, operationId, localId, claimId]);
+            updated_at=UTC_TIMESTAMP(3),version=version+1
+            ${b1?",financial_evidence=CAST(? AS JSON),checkout_url=NULL":''} WHERE id=? AND local_id=? AND claim_id=?`,
+            [safe.code, Math.max(15000, safe.retryAfterMs ?? 0) * 1000,...(b1?[evidence]:[]),operationId,localId,claimId]);
         });
       } catch { /* Persisted admission/due survive; no second POST, no raw errors or secrets. */ }
       return { status: 'uncertain', code: safe.code };
@@ -139,8 +152,14 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
   } };
 }
 
+function isB1Operation(row:Operation):boolean{
+  const marker=financialEvidenceObject(row.financial_evidence)?.initialNavigation;
+  return row.environment==='production'&&(marker==='blocked'||marker==='awaiting_payer'||isProductionPilotOrderPayload({
+    externalReference:row.external_reference,amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash}));
+}
+
 async function associate(db: Database, localId: number, operationId: string, credential: FinancialCredential,
-  claimId: string, result: OrderSnapshot): Promise<boolean> {
+  claimId: string, result: OrderSnapshot,pilot?:ProductionPilotContract): Promise<boolean> {
   return locked(db, localId, operationId, async (connection, row) => {
     if (!matches(row, credential) || !row.create_admitted_at || result.externalReference !== row.external_reference
       || result.applicationId !== row.application_id || result.sellerId !== row.seller_id
@@ -149,15 +168,21 @@ async function associate(db: Database, localId: number, operationId: string, cre
       AND t.pet_deposit_expires_at=o.expires_at AND o.requires_review=0) AS live
       FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
       WHERE o.id=? AND o.local_id=?`, [operationId, localId]);
-    const ready = time[0]?.live === 1 && result.checkoutUrl !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state);
+    const b1=isB1Operation(row),allowed=Boolean(pilot)&&isProductionPilotOrderPayload({externalReference:row.external_reference,
+      amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash})&&isAwaitingPayerObservation(result)&&initialNavigationHistoryAllows(row);
+    const evidence=b1?withInitialNavigation(allowed?boundedOrderObservation(result):JSON.stringify({
+      ...financialEvidenceObject(row.financial_evidence),lastObservation:JSON.parse(boundedOrderObservation(result)) as unknown}),allowed,row.financial_evidence):null;
+    const ready = time[0]?.live === 1 && result.checkoutUrl !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state)
+      &&(!b1||allowed);
     await connection.query(`UPDATE pet_booking_operations SET order_id=COALESCE(order_id,?),
-      checkout_url=IF(?,?,NULL),checkout_state=IF(?,'ready',checkout_state),
+      checkout_url=IF(?,?,NULL),checkout_state=IF(?,'ready',IF(?,'rejected',checkout_state)),
       provider_status=COALESCE(provider_status,?),provider_status_detail=COALESCE(provider_status_detail,?),
       claim_action=IF(claim_id=?,NULL,claim_action),claim_expires_at=IF(claim_id=?,NULL,claim_expires_at),
       claim_id=IF(claim_id=?,NULL,claim_id),next_reconcile_at=LEAST(COALESCE(next_reconcile_at,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3)),
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1
-      WHERE id=? AND local_id=?`, [result.id, ready, result.checkoutUrl, ready, result.status, result.statusDetail,
-      claimId, claimId, claimId, operationId, localId]);
+      ${b1?',financial_evidence=CAST(? AS JSON)':''}
+      WHERE id=? AND local_id=?`, [result.id,ready,result.checkoutUrl,ready,b1,result.status,result.statusDetail,
+      claimId,claimId,claimId,...(b1?[evidence]:[]),operationId,localId]);
     // No payment evidence, money or booking state is inferred from a creation response.
     return ready;
   });

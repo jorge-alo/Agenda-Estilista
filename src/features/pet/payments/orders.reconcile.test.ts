@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import type { Pool, RowDataPacket } from 'mysql2/promise';
+import type { Pool,PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { createOrdersGateway, ORDERS_MAX_BYTES, OrdersGatewayError, type OrderExpectation, type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import { createFinancialCredentialResolver } from './credentials';
 import { createPetOrderReconciler, assessOrder, calculateReconcileBackoffMs } from './orders.reconcile';
@@ -11,6 +11,8 @@ import { FinancialCredential } from './credentials';
 import { fixture, harness, operation, pool, q, response, state, type Fixture, type Operation, cipher } from './financial.test-support';
 import { createHmac } from 'node:crypto';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
+import { buildProductionPilotOrderPayload,orderPayloadHash,financialEvidenceObject } from './orders.gateway';
+import { adminStore } from './financial.test-support';
 
 harness();
 const SECRET='local-reconcile-signing-secret';
@@ -427,4 +429,166 @@ test('review: large incomplete evidence preserves verified facts and commercial 
   assert.equal(saved.lastObservation.observedCounts.payments,100);assert.equal(saved.lastObservation.observedCounts.refunds,52);
   assert.equal(saved.lastObservation.observedCounts.chargebacks,null);
   assert.equal(saved.lastObservation.chargebacks,undefined);assert.ok(JSON.stringify(saved.lastObservation).length<1000);
+});
+
+async function b1Fixture(seconds=900){
+  const base=await fixture(),ctx={...base.ctx,environment:'production' as const};
+  const binding=await adminStore.saveVerifiedGrant(ctx,{...base.grant,expectedRevision:0});
+  const f={...base,ctx,config:{...base.config,environment:ctx.environment},accountId:binding.accountId,bindingId:binding.id};
+  const original=await operation(f,seconds),payload=buildProductionPilotOrderPayload({operationId:original.id,amount:'1.00',
+    frontendOrigin:f.config.frontendUrl,slug:'pelu2'}),op={...original,payload};
+  await q(`UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=?,create_admitted_at=created_at,
+    checkout_state='ready',order_id=?,checkout_url=?,next_reconcile_at=UTC_TIMESTAMP(3)
+    WHERE id=? AND local_id=?`,[payload,orderPayloadHash(payload),`ORD_${op.id}`,
+    `https://www.mercadopago.com.ar/checkout/v1/redirect?p=${op.id}`,op.id,f.localId]);
+  const args=(sql:string,values?:unknown[])=>sql.includes('local_id IN (SELECT id FROM locales WHERE slug=')
+    ?values?.map(value=>value==='pelu2'?f.slug:value):values;
+  const db:Pick<Pool,'query'|'getConnection'>={query:((sql:string,values?:unknown[])=>pool.query(sql,args(sql,values))) as Pool['query'],
+    getConnection:async()=>{
+      const connection=await pool.getConnection();return new Proxy(connection,{get(target,property){
+        if(property==='query')return (sql:string,values?:unknown[])=>target.query(sql,args(sql,values));
+        const value:unknown=Reflect.get(target,property);return typeof value==='function'?value.bind(target):value;
+      }}) as PoolConnection;
+    }};
+  return {f,op,db};
+}
+function b1Worker(context:Awaited<ReturnType<typeof b1Fixture>>,reply:()=>Promise<Record<string,unknown>>,scoped=true){
+  const {f,op,db}=context;
+  const resolver=createFinancialCredentialResolver(pool,cipher,f.config,{exchangeAuthorizationCode:async()=>{throw new Error('FORBIDDEN');}});
+  const gateway=createOrdersGateway(async(_url,init)=>{assert.equal(init?.method,'GET');
+    return Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic',...await reply()}));});
+  return createPetOrderReconciler({db,resolver,gateway,dispatcher:{dispatchCreation:async()=>{throw new Error('CREATE_FORBIDDEN');}},
+    scope:{applicationId:f.ctx.applicationId,environment:'production',local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},
+      ...(scoped?{pilot:{clienteId:f.clienteId,slug:'pelu2' as const,amount:'1.00'}}:{})}});
+}
+async function b1Due(context:Awaited<ReturnType<typeof b1Fixture>>){
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[context.op.id,context.f.localId]);
+}
+function navigation(row:RowDataPacket){return financialEvidenceObject(row.financial_evidence)?.initialNavigation;}
+
+test('B1 persistence: repeated created observations await buyer without inventing money, review or deadlines',async()=>{
+  const c=await b1Fixture(),before=await state(c.f,c.op),worker=b1Worker(c,async()=>({checkout_url:undefined}));
+  for(let i=0;i<2;i++){
+    await b1Due(c);await worker.runCycle();const row=await state(c.f,c.op);
+    assert.equal(navigation(row),'awaiting_payer');assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');
+    assert.equal(row.refunded_amount,'0.00');assert.equal(row.requires_review,0);assert.equal(row.last_error_code,null);
+    assert.equal(row.estado,'pendiente_pago');assert.equal(row.checkout_url,before.checkout_url);assert.equal(row.checkout_state,'ready');
+    assert.deepEqual(row.expires_at,before.expires_at);assert.equal(row.mp_idempotency_key,before.mp_idempotency_key);assert.ok(row.next_reconcile_at);
+    const evidence=financialEvidenceObject(row.financial_evidence)!,latest=financialEvidenceObject(evidence.lastObservation)??evidence;
+    assert.deepEqual(latest.evidencePresence,{payments:false,refunds:false,chargebacks:false});
+    assert.equal((latest.order as Record<string,unknown>).total_paid_amount,null);
+  }
+});
+
+for(const activity of ['processing','positive_incomplete','pending_transaction','unknown_shape'] as const){
+  test(`B1 persistence: ${activity} permanently blocks navigation across later created and cleared technical review`,async()=>{
+    const c=await b1Fixture();let reply:Record<string,unknown>={};
+    const worker=b1Worker(c,async()=>reply);await worker.runCycle();assert.equal(navigation(await state(c.f,c.op)),'awaiting_payer');
+    reply=activity==='processing'?{status:'processing',status_detail:'in_process',total_paid_amount:'0.00',transactions:emptyEvidence}
+      :activity==='positive_incomplete'?{total_paid_amount:'0.25',transactions:{payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'0.25'}]}}
+      :activity==='pending_transaction'?{total_paid_amount:'0.00',transactions:{...emptyEvidence,payments:[{id:'p1',status:'pending'}]}}
+      :{transactions:{unknown_financial_activity:[]}};
+    await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+    assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.notEqual(row.checkout_state,'ready');assert.ok(row.next_reconcile_at);
+    for(const later of [{},{total_paid_amount:'0.00',transactions:emptyEvidence}]){
+      reply=later;await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
+      assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.notEqual(row.checkout_state,'ready');
+    }
+    assert.equal(row.requires_review,0); // Even resolving technical uncertainty does not reset the latch.
+  });
+}
+
+for(const reason of ['CREDENTIAL_UNAVAILABLE','PAYMENT_LATE','PARTIAL_REFUND','DISPUTED','FINANCIAL_MISMATCH'] as const){
+  test(`B1 history: preexisting ${reason} cannot obtain initial navigation`,async()=>{
+    const c=await b1Fixture();
+    await q(`UPDATE pet_booking_operations SET requires_review=1,review_reason=?,review_opened_at=UTC_TIMESTAMP(3)
+      WHERE id=? AND local_id=?`,[reason,c.op.id,c.f.localId]);
+    const worker=b1Worker(c,async()=>({}));await worker.runCycle();
+    let row=await state(c.f,c.op);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.equal(row.requires_review,1);
+    // Fixture-only simulation of clearing all flags/dates; the persisted latch must be independent.
+    await q(`UPDATE pet_booking_operations SET requires_review=0,review_reason=NULL,review_opened_at=NULL,review_acknowledged_at=NULL,
+      review_resolved_at=NULL,next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
+    await worker.runCycle();row=await state(c.f,c.op);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);
+  });
+}
+
+test('B1 history: malformed observation closes navigation before any later valid created response',async()=>{
+  const c=await b1Fixture();let bad=false;
+  const worker=b1Worker(c,async()=>bad?{total_paid_amount:'PRIVATE_INVALID'}:{});
+  await worker.runCycle();bad=true;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+  assert.equal(navigation(row),'blocked');assert.equal(row.last_error_code,'PET_ORDER_INVALID_RESPONSE');assert.equal(row.checkout_url,null);
+  bad=false;await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
+  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
+});
+
+for(const fence of ['generation','remote_time','lost_claim'] as const){
+  test(`B1 fences: activity discarded by ${fence} still closes navigation without applying money or stealing claims`,async()=>{
+    const c=await b1Fixture(),now=new Date().toISOString();let phase=0;const otherClaim=randomUUID();
+    const worker=b1Worker(c,async()=>{
+      if(phase===0)return {last_updated_date:now};
+      if(phase===1){
+        if(fence==='generation')await q('UPDATE pet_booking_operations SET reconcile_generation=reconcile_generation+1 WHERE id=? AND local_id=?',[c.op.id,c.f.localId]);
+        if(fence==='lost_claim')await q(`UPDATE pet_booking_operations SET claim_id=?,claim_action='get',
+          claim_expires_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)) WHERE id=? AND local_id=?`,[otherClaim,c.op.id,c.f.localId]);
+        return {status:'processed',status_detail:'accredited',total_paid_amount:'1.00',transactions:{payments:[
+          {id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]},
+        last_updated_date:fence==='remote_time'?new Date(Date.parse(now)-1000).toISOString():now};
+      }
+      return {last_updated_date:now,total_paid_amount:'0.00',transactions:emptyEvidence};
+    });
+    await worker.runCycle();phase=1;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+    assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.equal(row.payment_state,'none');
+    assert.equal(row.accredited_amount,'0.00');assert.equal(row.estado,'pendiente_pago');assert.ok(row.next_reconcile_at);
+    if(fence==='lost_claim'){
+      assert.equal(row.claim_id,otherClaim);assert.equal(row.claim_action,'get');
+      await q('UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL WHERE id=? AND local_id=?',[c.op.id,c.f.localId]);
+    }
+    phase=2;await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
+    assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.equal(row.accredited_amount,'0.00');
+  });
+}
+
+test('B1 recovery: a composition without pilot permission cannot erase the latch or acquire initial navigation',async()=>{
+  const c=await b1Fixture(),scoped=b1Worker(c,async()=>({}));await scoped.runCycle();
+  assert.equal(navigation(await state(c.f,c.op)),'awaiting_payer');
+  const legacy=b1Worker(c,async()=>({total_paid_amount:'0.00',transactions:emptyEvidence}),false);
+  await b1Due(c);await legacy.runCycle();const row=await state(c.f,c.op);
+  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
+  await b1Due(c);await scoped.runCycle();assert.equal((await state(c.f,c.op)).checkout_url,null);
+});
+
+test('B1 money: only complete accreditation still confirms; missing financial fields after processing stay in review',async()=>{
+  const c=await b1Fixture();let phase=0;
+  const worker=b1Worker(c,async()=>phase===0?{}:{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',transactions:{
+    payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],...(phase===2?{chargebacks:[]}:{})}});
+  await worker.runCycle();phase=1;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+  assert.equal(row.estado,'pendiente_pago');assert.equal(row.requires_review,1);assert.equal(navigation(row),'blocked');assert.equal(row.accredited_amount,'0.00');
+  phase=2;await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
+  assert.equal(row.estado,'activo');assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');
+  assert.equal(row.requires_review,0);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);
+});
+
+test('B1 deadline: an otherwise initial observation cannot expose an expired reservation',async()=>{
+  const c=await b1Fixture(-1);await b1Worker(c,async()=>({})).runCycle();const row=await state(c.f,c.op);
+  assert.equal(row.estado,'cancelado');assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
+});
+
+test('B1 write failure: observed accreditation still latches navigation through rollback and error cleanup',async()=>{
+  const c=await b1Fixture();let failWrite=false,paid=false;
+  const db:Pick<Pool,'query'|'getConnection'>={query:c.db.query,getConnection:async()=>{
+    const connection=await c.db.getConnection();return new Proxy(connection,{get(target,property){
+      if(property==='query')return (sql:string,args?:unknown[])=>{
+        if(failWrite&&sql.includes('verified_at=UTC_TIMESTAMP(3)')){failWrite=false;throw new Error('SIMULATED_APPLICATION_WRITE_FAILURE');}
+        return target.query(sql,args);
+      };
+      const value:unknown=Reflect.get(target,property);return typeof value==='function'?value.bind(target):value;
+    }}) as PoolConnection;
+  }};
+  const worker=b1Worker({...c,db},async()=>paid?{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',transactions:{
+    payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]}}:{});
+  await worker.runCycle();paid=true;failWrite=true;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+  assert.equal(failWrite,false);assert.equal(row.estado,'pendiente_pago');assert.equal(row.accredited_amount,'0.00');
+  assert.equal(row.requires_review,1);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
+  await b1Due(c);await b1Worker(c,async()=>({total_paid_amount:'0.00',transactions:emptyEvidence})).runCycle();row=await state(c.f,c.op);
+  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);
 });

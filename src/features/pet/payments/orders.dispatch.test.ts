@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import { createFinancialCredentialResolver } from './credentials';
-import { createOrdersGateway } from './orders.gateway';
+import { createOrdersGateway,buildProductionPilotOrderPayload,orderPayloadHash,financialEvidenceObject } from './orders.gateway';
 import { createPetOrderDispatcher } from './orders.dispatch';
 import { cancelarTurnoPet } from '../turnos/turnos.service';
 import { adminStore,cipher,fixture,harness,operation,pool,q,response,state,type Fixture,type Operation } from './financial.test-support';
@@ -247,3 +247,53 @@ for(const outcome of ['response','failure'] as const){
     open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(r.seen.length,1);
   });
 }
+
+async function b1Prepared(){
+  const {f,pilot}=await pilotFixture(),base=await operation(f);
+  const payload=buildProductionPilotOrderPayload({operationId:base.id,amount:'1.00',frontendOrigin:f.config.frontendUrl,slug:'pelu2'});
+  await q('UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',[payload,orderPayloadHash(payload),base.id,f.localId]);
+  return {f,pilot,op:{...base,payload}};
+}
+
+test('B1 association: authenticated created without financial arrays can offer only initial navigation, never credit money',async()=>{
+  const {f,pilot,op}=await b1Prepared();let posts=0;
+  const gateway=createOrdersGateway(async(_url,init)=>{posts++;assert.equal(init?.method,'POST');assert.equal(init?.body,op.payload);
+    return Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic'}));},5000,undefined,undefined,{payloadProfile:'production_pilot'});
+  const dispatcher=createPetOrderDispatcher(pilotDatabase(f),resolver(f),gateway,()=>true,undefined,pilot);
+  assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'ready');const row=await state(f,op);
+  assert.equal(posts,1);assert.equal(financialEvidenceObject(row.financial_evidence)?.initialNavigation,'awaiting_payer');
+  assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');assert.equal(row.estado,'pendiente_pago');
+  assert.equal(row.requires_review,0);assert.ok(row.checkout_url);assert.ok(row.next_reconcile_at);
+  assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(posts,1);
+});
+
+for(const patch of [{status:'processing',status_detail:'in_process'},{total_paid_amount:'0.25'}, {capture_mode:'automatic_async'}]){
+  test(`B1 association: noninitial ${Object.keys(patch)[0]} records identity but never offers Checkout`,async()=>{
+    const {f,pilot,op}=await b1Prepared();
+    const gateway=createOrdersGateway(async()=>Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic',...patch})),
+      5000,undefined,undefined,{payloadProfile:'production_pilot'});
+    assert.equal((await createPetOrderDispatcher(pilotDatabase(f),resolver(f),gateway,()=>true,undefined,pilot).dispatchCreation(f.localId,op.id)).status,'uncertain');
+    const row=await state(f,op);assert.equal(row.order_id,`ORD_${op.id}`);assert.equal(row.checkout_url,null);
+    assert.equal(financialEvidenceObject(row.financial_evidence)?.initialNavigation,'blocked');assert.equal(row.payment_state,'none');assert.ok(row.next_reconcile_at);
+  });
+}
+
+test('B1 association: late created response after financial history/review cannot reopen navigation or clear another claim',async()=>{
+  const {f,pilot,op}=await b1Prepared(),entered=deferred(),finish=deferred();let open=true;
+  const gateway=createOrdersGateway(async()=>{entered.resolve();await finish.wait;
+    return Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic'}));},5000,undefined,undefined,{payloadProfile:'production_pilot'});
+  const dispatcher=createPetOrderDispatcher(pilotDatabase(f),resolver(f),gateway,()=>open,undefined,pilot);
+  const running=dispatcher.dispatchCreation(f.localId,op.id);
+  await Promise.race([entered.wait,running.then(result=>{throw new Error(`HTTP_NOT_REACHED:${result.status}`);})]);
+  const other=randomUUID(),verified={initialNavigation:'blocked',payments:[{id:'p1',paid_amount:'1.00'}]};
+  try{
+    open=false;
+    await q(`UPDATE pet_booking_operations SET claim_id=?,claim_action='get',claim_expires_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),
+      payment_state='paid',accredited_amount='1.00',requires_review=1,review_reason='PAYMENT_LATE',review_opened_at=UTC_TIMESTAMP(3),
+      financial_evidence=CAST(? AS JSON) WHERE id=? AND local_id=?`,[other,JSON.stringify(verified),op.id,f.localId]);
+  }finally{finish.resolve();}
+  assert.equal((await running).status,'uncertain');const row=await state(f,op),evidence=financialEvidenceObject(row.financial_evidence)!;
+  assert.equal(evidence.initialNavigation,'blocked');assert.deepEqual(evidence.payments,verified.payments);assert.equal(row.checkout_url,null);
+  assert.equal(row.claim_id,other);assert.equal(row.claim_action,'get');assert.equal(row.review_reason,'PAYMENT_LATE');
+  assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');assert.equal(row.order_id,`ORD_${op.id}`);assert.ok(row.next_reconcile_at);
+});

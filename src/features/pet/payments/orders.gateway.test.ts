@@ -2,7 +2,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import { FinancialCredential } from './credentials';
-import { buildLocalTestOrderPayload, buildOrderPayload, createOrdersGateway, orderPayloadHash, OrdersGatewayError } from './orders.gateway';
+import { buildLocalTestOrderPayload, buildOrderPayload, buildProductionPilotOrderPayload,createOrdersGateway, orderPayloadHash, OrdersGatewayError,
+  isProductionPilotOrderPayload,isAwaitingPayerObservation,hasVerifiedUnpaidEvidence,initialNavigationHistoryAllows,withInitialNavigation } from './orders.gateway';
+import { diagnosticFacts } from './financial.diagnostics';
 
 beforeEach(t => {
   if (!('mock' in t)) throw new Error('FINANCIAL_MOCK_UNAVAILABLE');
@@ -190,4 +192,84 @@ test('evidence: cancellation response can remain incomplete without being fabric
   const result=await gateway.cancel(f.credential,f.expected,f.row.id,key);
   assert.deepEqual(methods,['GET','POST']);assert.equal(result.status,'canceled');
   assert.equal(result.totalPaidAmount,null);assert.equal(result.evidencePresence.payments,false);
+});
+
+test('B1 payload: exact productive canonical form is distinct, immutable and closed in the default gateway',async()=>{
+  const f=sample(),input={operationId:f.id,amount:'12.34',frontendOrigin:'https://fixture.test',slug:'pelu2'};
+  const payload=buildProductionPilotOrderPayload(input),expected={...f.expected,payload,payloadHash:orderPayloadHash(payload)};
+  const body=JSON.parse(payload);
+  assert.equal(body.type,'online');assert.equal(body.processing_mode,'manual');assert.equal(body.capture_mode,'automatic');
+  assert.equal(body.expiration_time,'PT15M');assert.equal(body.currency,undefined);assert.equal(body.payer,undefined);assert.equal(body.marketplace_fee,undefined);
+  assert.equal(body.total_amount,'12.34');assert.deepEqual(body.items,[{title:'Seña de reserva PET',quantity:1,unit_price:'12.34'}]);
+  assert.deepEqual(body.config.payment_method,{max_installments:1,not_allowed_types:['ticket']});assert.equal(body.config.online.retries.allowed,false);
+  for(const name of ['success_url','failure_url','pending_url'])assert.equal(body.config.online[name],`https://fixture.test/pelu2?pet_operation=${f.id}`);
+  assert.equal(isProductionPilotOrderPayload(expected),true);assert.equal(payload,buildProductionPilotOrderPayload(input));
+  for(const candidate of [payload+' ',JSON.stringify({...body,marketplace_fee:'1.00'}),JSON.stringify({...body,capture_mode:'automatic_async'}),
+    buildLocalTestOrderPayload(input),buildOrderPayload(input)]){
+    assert.equal(isProductionPilotOrderPayload({...expected,payload:candidate,payloadHash:orderPayloadHash(candidate)}),false);
+  }
+  assert.throws(()=>buildProductionPilotOrderPayload({...input,slug:'another-local'}));
+  let requests=0;const forbidden=createOrdersGateway(async()=>{requests++;return Response.json(f.row);});
+  await assert.rejects(forbidden.create(f.credential,expected,randomUUID()),code('PET_ORDER_INVALID_PAYLOAD'));assert.equal(requests,0);
+  const selected=createOrdersGateway(async(_url,init)=>{requests++;assert.equal(init?.body,payload);return Response.json({...f.row,
+    status_detail:'created',processing_mode:'manual',capture_mode:'automatic'});},5000,undefined,undefined,{payloadProfile:'production_pilot'});
+  assert.equal(isAwaitingPayerObservation(await selected.create(f.credential,expected,randomUUID())),true);assert.equal(requests,1);
+  await assert.rejects(selected.create(f.credential,f.expected,randomUUID()),code('PET_ORDER_INVALID_PAYLOAD'));assert.equal(requests,1);
+});
+
+test('B1 observation: created with unknown financial fields can await buyer but never proves unpaid',async()=>{
+  const f=sample(),base={...f.row,status_detail:'created',processing_mode:'manual',capture_mode:'automatic'};
+  for(const patch of [{},{version:1},{transactions:null,total_paid_amount:null},{total_paid_amount:'0.00'},
+    {total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:[]}}]){
+    const snapshot=await createOrdersGateway(async()=>Response.json({...base,...patch})).get(f.credential,f.expected,f.row.id);
+    assert.equal(isAwaitingPayerObservation(snapshot),true);
+    if(!('transactions'in patch)||patch.transactions===null)assert.equal(hasVerifiedUnpaidEvidence(snapshot),false);
+  }
+  // GET need not repeat the creation URL; the stored, validated URL remains the receipt's authority.
+  const noUrl=await createOrdersGateway(async()=>Response.json({...base,checkout_url:undefined})).get(f.credential,f.expected,f.row.id);
+  assert.equal(noUrl.checkoutUrl,null);assert.equal(isAwaitingPayerObservation(noUrl),true);
+});
+
+for(const [name,patch] of [
+  ['async mode',{capture_mode:'automatic_async'}],['missing mode',{capture_mode:undefined}],['other state',{status:'processing'}],
+  ['other detail',{status_detail:'accredited'}],['positive total',{total_paid_amount:'0.01'}],
+  ['payment activity',{transactions:{payments:[{id:'p1',status:'created',amount:'12.34'}]}}],
+  ['refund activity',{transactions:{refunds:[{id:'r1',amount:'0.01'}]}}],['chargeback activity',{transactions:{chargebacks:[{id:'c1'}]}}],
+  ['unknown transactions',{transactions:{adjustments:[]}}],['unknown root field',{extra_financial_amount:'0'}],
+  ['unexpected fee',{marketplace_fee:'0.01'}],['malformed optional container',{config:'PRIVATE_SENTINEL'}],
+] as const){
+  test(`B1 observation: ${name} cannot authorize initial navigation`,async()=>{
+    const f=sample(),parsed=await createOrdersGateway(async()=>Response.json({...f.row,status_detail:'created',
+      processing_mode:'manual',capture_mode:'automatic',...patch})).get(f.credential,f.expected,f.row.id);
+    assert.equal(isAwaitingPayerObservation(parsed),false);assert.ok(!JSON.stringify(parsed).includes('PRIVATE_SENTINEL'));
+  });
+}
+
+test('B1 history: old reviews, money and a closed latch cannot become a fresh navigation entitlement',()=>{
+  const row={financial_evidence:null as unknown,provider_status:null as string|null,provider_status_detail:null as string|null,
+    payment_state:'none',accredited_amount:'0.00',refunded_amount:'0.00',requires_review:0,review_reason:null as string|null};
+  assert.equal(initialNavigationHistoryAllows(row),true);
+  assert.equal(initialNavigationHistoryAllows({...row,financial_evidence:{initialNavigation:'awaiting_payer'}}),true);
+  for(const patch of [{payment_state:'processing'},{accredited_amount:'0.01'},{refunded_amount:'0.01'},{requires_review:1},
+    {review_reason:'REMOTE_UNCERTAIN'},{review_opened_at:new Date()},{review_acknowledged_at:new Date()},{review_resolved_at:new Date()},
+    {paid_at:new Date()},{provider_status:'processing'},{financial_evidence:{initialNavigation:'blocked'}},{financial_evidence:{payments:[]}}]){
+    assert.equal(initialNavigationHistoryAllows({...row,...patch}),false);
+  }
+  assert.equal(JSON.parse(withInitialNavigation('{}',true,{initialNavigation:'blocked'})).initialNavigation,'blocked');
+});
+
+test('B1 diagnostics: only bounded navigation/mode metadata survives, never payer, credentials or raw unknown values',async()=>{
+  const f=sample();let result:Record<string,unknown>={};
+  const gateway=createOrdersGateway(async()=>Response.json({...f.row,status_detail:'created',processing_mode:'manual',capture_mode:'automatic',
+    payer:{email:'PRIVATE_SENTINEL'},client_token:'PRIVATE_SENTINEL'}),5000,undefined,{
+    start:async()=>({id:randomUUID(),record:async(phase,facts)=>{if(phase==='result')result=diagnosticFacts(facts);}}),association:async()=>undefined,
+  });
+  await gateway.get(f.credential,f.expected,f.row.id);
+  assert.equal(result.initialNavigationCandidate,true);assert.equal(result.paymentEvidenceComplete,false);
+  assert.equal(result.processingMode,'manual');assert.equal(result.captureMode,'automatic');assert.equal(result.initialShapeKnown,true);
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
+  const unsafe=diagnosticFacts({initialNavigationCandidate:'PRIVATE_SENTINEL',initialShapeKnown:'PRIVATE_SENTINEL',
+    processingMode:'PRIVATE_SENTINEL',captureMode:'PRIVATE_SENTINEL',authorization:'PRIVATE_SENTINEL'});
+  assert.deepEqual(unsafe,{});
+  assert.deepEqual(diagnosticFacts({processingMode:Object.create(null),captureMode:{toString:'PRIVATE_SENTINEL'}}),{});
 });
