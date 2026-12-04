@@ -1,14 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
 import type { ExchangeCodeInput, MpOAuthProvider } from '../features/mercadopago/oauth/oauth.provider';
 import {
-  buildCrossAppOrderPayload, CROSS_APP_ID, CROSS_APP_SELLER, LAB_AUTHORIZATION_CHECKOUT,
-  LAB_AUTHORIZATION_OAUTH, LAB_AUTHORIZATION_ORDER, LAB_AUTHORIZATION_RECONCILE, LAST_ORDER_ID,
-  createCrossAppLab, createPkce, parseLabCallbackQuery, readLastOrderTerminalEvidence,
-  resolveCrossAppLabConfig, terminalOrderEvidence, type LastOrderTerminalEvidence,
+  buildCrossAppOrderPayload, CROSS_APP_ID, CROSS_APP_LAST_ORDER_ID, CROSS_APP_LAST_ORDER_REFERENCE,
+  CROSS_APP_SELLER, LAB_AUTHORIZATION_CHECKOUT, LAB_AUTHORIZATION_LAST_ORDER, LAB_AUTHORIZATION_OAUTH,
+  LAB_AUTHORIZATION_ORDER, LAB_AUTHORIZATION_RECONCILE,
+  createCrossAppLab, createPkce, parseLabCallbackQuery, resolveCrossAppLabConfig,
 } from './mp-oauth-crossapp-lab';
 
 const TOKEN = 'APP_USR-FIXTURE-SECRET-NOT-A-REAL-TOKEN';
@@ -18,15 +15,17 @@ const REDIRECT = 'https://tunnel.example.com/api/mercadopago/oauth/callback';
 const ORDER = 'ORDTST01M8S4ZKFKP2TJGC2R9H482YD8';
 const NOW = Date.parse('2026-12-03T12:00:00Z');
 const PHRASES = {
-  oauth: `${LAB_AUTHORIZATION_OAUTH} fixture`, order: `${LAB_AUTHORIZATION_ORDER} fixture`,
-  checkout: `${LAB_AUTHORIZATION_CHECKOUT} fixture`, reconcile: `${LAB_AUTHORIZATION_RECONCILE} fixture`,
+  oauth: `${LAB_AUTHORIZATION_OAUTH} fixture`, lastOrder: `${LAB_AUTHORIZATION_LAST_ORDER} fixture`,
+  order: `${LAB_AUTHORIZATION_ORDER} fixture`, checkout: `${LAB_AUTHORIZATION_CHECKOUT} fixture`,
+  reconcile: `${LAB_AUTHORIZATION_RECONCILE} fixture`,
 };
-const TERMINAL: LastOrderTerminalEvidence = { orderId: LAST_ORDER_ID, terminal: true, orderStatus: 'canceled' };
 const config = { applicationId: CROSS_APP_ID, clientSecret: SECRET, redirectUri: REDIRECT,
-  sellerId: CROSS_APP_SELLER, lastOrderId: LAST_ORDER_ID };
+  sellerId: CROSS_APP_SELLER, lastOrderId: CROSS_APP_LAST_ORDER_ID,
+  lastOrderReference: CROSS_APP_LAST_ORDER_REFERENCE };
 
 type HttpCall = { url: string; method: string; body?: string; headers: Headers };
 function fixture(options: { seller?: string; orderPatch?: Record<string, unknown>;
+  lastOrderPatch?: Record<string, unknown>; lastOrderHttpStatus?: number;
   reconcilePatch?: Record<string, unknown>; transportFailure?: string; persistFailure?: string } = {}) {
   const events: Record<string, unknown>[] = [], exchanges: ExchangeCodeInput[] = [], calls: HttpCall[] = [];
   let sent: Record<string, unknown> | undefined;
@@ -44,6 +43,16 @@ function fixture(options: { seller?: string; orderPatch?: Record<string, unknown
     calls.push({ url: String(url), method, body: init?.body as string | undefined, headers });
     assert.equal(headers.get('authorization'), `Bearer ${TOKEN}`);
     if (options.transportFailure === path) throw new Error(`PRIVATE_TRANSPORT_ERROR ${TOKEN}`);
+    if (method === 'GET' && path === `/v1/orders/${CROSS_APP_LAST_ORDER_ID}`) {
+      return Response.json({ id: CROSS_APP_LAST_ORDER_ID, user_id: CROSS_APP_SELLER,
+        integration_data: { application_id: CROSS_APP_ID }, external_reference: CROSS_APP_LAST_ORDER_REFERENCE,
+        total_amount: '7500.00', currency: 'ARS', type: 'online', processing_mode: 'manual',
+        status: 'canceled', status_detail: 'expired', total_paid_amount: '0.00',
+        transactions: { payments: [], refunds: [], chargebacks: [] },
+        checkout_url: 'https://www.mercadopago.com.ar/checkout/private-secret',
+        ...options.lastOrderPatch }, { status: options.lastOrderHttpStatus ?? 200,
+        headers: { 'x-request-id': '87654321-4321-4321-4321-cba987654321' } });
+    }
     if (method === 'POST' && path === '/v1/orders') {
       const parsed = JSON.parse(init?.body as string) as Record<string, unknown>;
       sent = parsed;
@@ -79,9 +88,14 @@ async function ready(f = fixture()) {
     codeVerifier: 'A'.repeat(43), redirectUri: REDIRECT });
   return f;
 }
-async function orderCreated(f = fixture()) {
+async function lastOrderVerified(f = fixture()) {
   await ready(f);
-  await f.lab.createOrder(PHRASES.order, TERMINAL);
+  await f.lab.verifyLastOrder(PHRASES.lastOrder);
+  return f;
+}
+async function orderCreated(f = fixture()) {
+  await lastOrderVerified(f);
+  await f.lab.createOrder(PHRASES.order);
   return f;
 }
 async function checkoutExposed(f = fixture()) {
@@ -93,12 +107,16 @@ async function checkoutExposed(f = fixture()) {
 test('config is local-only, pins app/seller and rejects production or unsafe ports', () => {
   const env = { NODE_ENV: 'development', MP_CROSSAPP_CLIENT_ID: CROSS_APP_ID, MP_CROSSAPP_CLIENT_SECRET: SECRET,
     MP_CROSSAPP_REDIRECT_URI: REDIRECT, MP_CROSSAPP_FRONTEND_ORIGIN: 'http://localhost:5173',
-    MP_CROSSAPP_RELAY_PORT: '3001', MP_CROSSAPP_CALLBACK_PORT: '3002' };
+    MP_CROSSAPP_RELAY_PORT: '3001', MP_CROSSAPP_CALLBACK_PORT: '3002',
+    MP_CROSSAPP_LAST_ORDER_ID: CROSS_APP_LAST_ORDER_ID };
   assert.equal(resolveCrossAppLabConfig(env).applicationId, CROSS_APP_ID);
   assert.equal(resolveCrossAppLabConfig(env).sellerId, CROSS_APP_SELLER);
+  assert.equal(resolveCrossAppLabConfig(env).lastOrderId, CROSS_APP_LAST_ORDER_ID);
+  assert.equal(resolveCrossAppLabConfig(env).lastOrderReference, CROSS_APP_LAST_ORDER_REFERENCE);
   for (const patch of [{ NODE_ENV: 'production' }, { MP_CROSSAPP_CLIENT_ID: '999' },
     { MP_CROSSAPP_SELLER_ID: '999' }, { MP_CROSSAPP_REDIRECT_URI: 'https://localhost:8443/api/mercadopago/oauth/callback' },
-    { MP_CROSSAPP_RELAY_PORT: '3002' }, { MP_CROSSAPP_CALLBACK_PORT: '0' }]) {
+    { MP_CROSSAPP_RELAY_PORT: '3002' }, { MP_CROSSAPP_CALLBACK_PORT: '0' },
+    { MP_CROSSAPP_LAST_ORDER_ID: undefined }, { MP_CROSSAPP_LAST_ORDER_ID: 'ORDTST01M8Z0RGQTBGZJQMSFYX66N7Y5' }]) {
     assert.throws(() => resolveCrossAppLabConfig({ ...env, ...patch }));
   }
 });
@@ -123,22 +141,55 @@ test('PKCE state is 43 base64url characters and the exact direct-control payload
   assert.equal(Object.prototype.hasOwnProperty.call(payload, 'payer'), false);
 });
 
-test('last-order gate accepts only terminal sanitized GET evidence, never the known created state', async () => {
-  assert.deepEqual(terminalOrderEvidence({ event: 'reconciliation', recoveryOrderId: LAST_ORDER_ID,
-    terminalStatus: true, orderStatus: 'expired' }, LAST_ORDER_ID),
-  { orderId: LAST_ORDER_ID, terminal: true, orderStatus: 'expired' });
-  assert.equal(terminalOrderEvidence({ event: 'reconciliation', recoveryOrderId: LAST_ORDER_ID,
-    terminalStatus: false, orderStatus: 'created' }, LAST_ORDER_ID), undefined);
-  assert.equal(terminalOrderEvidence({ event: 'reconciliation', recoveryOrderId: 'OTHER',
-    terminalStatus: true, orderStatus: 'canceled' }, LAST_ORDER_ID), undefined);
-  const directory = await mkdtemp(join(tmpdir(), 'cross-app-evidence-'));
-  await writeFile(join(directory, '001.json'), JSON.stringify({ event: 'reconciliation', recoveryOrderId: LAST_ORDER_ID,
-    terminalStatus: false, orderStatus: 'created' }));
-  await writeFile(join(directory, '002.json'), JSON.stringify({ event: 'closed_unpaid_verified',
-    recoveryOrderId: LAST_ORDER_ID }));
-  assert.deepEqual(await readLastOrderTerminalEvidence(directory, LAST_ORDER_ID),
-    { orderId: LAST_ORDER_ID, terminal: true, orderStatus: 'canceled' });
-  await assert.rejects(readLastOrderTerminalEvidence(join(directory, '001.json'), LAST_ORDER_ID));
+test('last-order GET requires its own authorization and blocks Order creation without it', async () => {
+  const f = await ready();
+  await assert.rejects(f.lab.verifyLastOrder('wrong'), /LAB_LAST_ORDER_AUTHORIZATION_REQUIRED/);
+  assert.equal(f.http('GET').length, 0);
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_ORDER_NOT_AVAILABLE/);
+  assert.equal(f.http('POST').length, 0);
+  assert.equal(f.lab.state().stage, 'ready');
+});
+
+test('last-order GET validates full identity and only canceled/expired before allowing an Order', async () => {
+  const expired = await lastOrderVerified(fixture({ lastOrderPatch: { status: 'expired' } }));
+  assert.equal(expired.lab.state().stage, 'last_order_verified');
+  assert.equal(expired.calls.filter(call => call.url.endsWith(CROSS_APP_LAST_ORDER_ID)).length, 1);
+  assert.equal(expired.http('POST').length, 0);
+  assert.ok(expired.events.some(event => event.event === 'last_order_verified'
+    && event.orderStatus === 'expired' && event.terminal === true));
+
+  for (const status of ['created', 'processed']) {
+    const f = await ready(fixture({ lastOrderPatch: { status } }));
+    await assert.rejects(f.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_STOPPED_NO_RETRY/);
+    assert.equal(f.http('POST').length, 0);
+    assert.ok(f.events.some(event => event.event === 'stopped'
+      && event.failureCode === 'LAB_LAST_ORDER_NOT_TERMINAL'));
+  }
+
+  for (const patch of [{ external_reference: 'wrong' }, { user_id: '999' },
+    { integration_data: { application_id: '999' } }, { total_amount: '1.00' }, { currency: 'USD' },
+    { type: 'offline' }, { processing_mode: 'automatic' }]) {
+    const f = await ready(fixture({ lastOrderPatch: patch }));
+    await assert.rejects(f.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_STOPPED_NO_RETRY/);
+    assert.equal(f.http('POST').length, 0);
+    assert.equal(f.calls.filter(call => call.url.endsWith(CROSS_APP_LAST_ORDER_ID)).length, 1);
+    assert.ok(f.events.some(event => event.event === 'stopped'
+      && event.failureCode === 'LAB_LAST_ORDER_IDENTITY_REJECTED'));
+  }
+});
+
+test('last-order GET failure stops without retry and never creates an Order', async () => {
+  const notFound = await ready(fixture({ lastOrderHttpStatus: 404 }));
+  await assert.rejects(notFound.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_STOPPED_NO_RETRY/);
+  assert.equal(notFound.http('POST').length, 0);
+  assert.equal(notFound.calls.filter(call => call.url.endsWith(CROSS_APP_LAST_ORDER_ID)).length, 1);
+  assert.ok(notFound.events.some(event => event.event === 'stopped'
+    && event.failureCode === 'LAB_LAST_ORDER_GET_FAILED'));
+
+  const failed = await ready(fixture({ transportFailure: `/v1/orders/${CROSS_APP_LAST_ORDER_ID}` }));
+  await assert.rejects(failed.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_STOPPED_NO_RETRY/);
+  assert.equal(failed.http('POST').length, 0);
+  assert.equal(failed.calls.filter(call => call.url.endsWith(CROSS_APP_LAST_ORDER_ID)).length, 1);
 });
 
 test('OAuth needs its own phrase, exact state, one exchange and the pinned seller; secrets are never persisted', async () => {
@@ -173,17 +224,19 @@ test('a foreign seller stops OAuth before any token is kept', async () => {
   assert.ok(!JSON.stringify(f.events).includes(TOKEN));
 });
 
-test('Order is blocked without terminal evidence and no POST is sent', async () => {
-  const f = await ready();
-  await assert.rejects(f.lab.createOrder(PHRASES.order, undefined), /LAB_LAST_ORDER_NOT_TERMINAL/);
-  await assert.rejects(f.lab.createOrder(PHRASES.order, { ...TERMINAL, terminal: false }), /LAB_LAST_ORDER_NOT_TERMINAL/);
+test('Order stays blocked after a failed last-order verification', async () => {
+  const f = await ready(fixture({ lastOrderPatch: { status: 'created' } }));
+  await assert.rejects(f.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_STOPPED_NO_RETRY/);
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_ORDER_NOT_AVAILABLE/);
   assert.equal(f.http('POST').length, 0);
-  assert.equal(f.lab.state().stage, 'ready');
+  assert.equal(f.lab.state().stage, 'stopped');
 });
 
 test('one Order POST uses the direct-control payload, one idempotency key and a single checkout exposure', async () => {
-  const f = await ready();
-  const created = await f.lab.createOrder(PHRASES.order, TERMINAL);
+  const f = await lastOrderVerified();
+  assert.equal(f.calls.filter(call => call.url.endsWith(CROSS_APP_LAST_ORDER_ID)).length, 1);
+  await assert.rejects(f.lab.verifyLastOrder(PHRASES.lastOrder), /LAB_LAST_ORDER_NOT_AVAILABLE/);
+  const created = await f.lab.createOrder(PHRASES.order);
   assert.deepEqual(created, { orderId: ORDER, orderStatus: 'created' });
   const posts = f.http('POST');
   assert.equal(posts.length, 1);
@@ -192,7 +245,7 @@ test('one Order POST uses the direct-control payload, one idempotency key and a 
   assert.equal(sent.external_reference, f.lab.state().reference);
   assert.equal(sent.items[0].title, 'Control técnico PET sin datos personales');
   assert.equal(Object.prototype.hasOwnProperty.call(sent, 'payer'), false);
-  await assert.rejects(f.lab.createOrder(PHRASES.order, TERMINAL), /LAB_ORDER_NOT_AVAILABLE/);
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_ORDER_NOT_AVAILABLE/);
   assert.equal(f.http('POST').length, 1);
   await assert.rejects(f.lab.exposeCheckout('wrong'), /LAB_CHECKOUT_AUTHORIZATION_REQUIRED/);
   const checkout = await f.lab.exposeCheckout(PHRASES.checkout);
@@ -203,18 +256,18 @@ test('one Order POST uses the direct-control payload, one idempotency key and a 
 });
 
 test('wrong Order identity stops without retry and never exposes Checkout', async () => {
-  const f = await ready(fixture({ orderPatch: { user_id: '999' } }));
-  await assert.rejects(f.lab.createOrder(PHRASES.order, TERMINAL), /LAB_STOPPED_NO_RETRY/);
-  await assert.rejects(f.lab.createOrder(PHRASES.order, TERMINAL), /LAB_ORDER_NOT_AVAILABLE/);
+  const f = await lastOrderVerified(fixture({ orderPatch: { user_id: '999' } }));
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_STOPPED_NO_RETRY/);
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_ORDER_NOT_AVAILABLE/);
   assert.equal(f.http('POST').length, 1);
   assert.equal(f.lab.state().stage, 'stopped');
   assert.ok(f.events.some(event => event.event === 'stopped' && event.failureCode === 'LAB_ORDER_IDENTITY_REJECTED'));
 });
 
 test('ambiguous Order POST is never retried', async () => {
-  const f = await ready(fixture({ transportFailure: '/v1/orders' }));
-  await assert.rejects(f.lab.createOrder(PHRASES.order, TERMINAL), /LAB_STOPPED_NO_RETRY/);
-  await assert.rejects(f.lab.createOrder(PHRASES.order, TERMINAL), /LAB_ORDER_NOT_AVAILABLE/);
+  const f = await lastOrderVerified(fixture({ transportFailure: '/v1/orders' }));
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_STOPPED_NO_RETRY/);
+  await assert.rejects(f.lab.createOrder(PHRASES.order), /LAB_ORDER_NOT_AVAILABLE/);
   assert.equal(f.http('POST').length, 1);
 });
 
@@ -225,9 +278,10 @@ test('approved test payment is verified by exactly one GET and records only sani
     refunds: [], chargebacks: [] } } }));
   const outcome = await f.lab.reconcile(PHRASES.reconcile);
   assert.equal(outcome, 'approved_test_payment_verified');
-  assert.equal(f.http('GET').length, 1);
+  const newOrderGets = () => f.calls.filter(call => call.url.endsWith(`/v1/orders/${ORDER}`)).length;
+  assert.equal(newOrderGets(), 1);
   await assert.rejects(f.lab.reconcile(PHRASES.reconcile), /LAB_RECONCILE_NOT_AVAILABLE/);
-  assert.equal(f.http('GET').length, 1);
+  assert.equal(newOrderGets(), 1);
   assert.equal(f.lab.state().stage, 'done');
   const evidence = JSON.stringify(f.events);
   for (const secret of [TOKEN, REFRESH, SECRET, 'private-buyer@example.invalid', '4111111111111111', 'private-secret']) {

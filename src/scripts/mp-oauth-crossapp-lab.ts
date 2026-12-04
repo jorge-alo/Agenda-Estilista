@@ -3,7 +3,7 @@
  * Importing this module performs no I/O. The CLI is opt-in through require.main.
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, stat } from 'node:fs/promises';
+import { mkdir, open } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,11 +18,13 @@ const API = 'https://api.mercadopago.com';
 const AUTH_URL = 'https://auth.mercadopago.com.ar/authorization';
 const MAX_BODY = 65536;
 const SESSION_MS = 20 * 60_000;
-const TERMINAL_ORDER_STATUSES = new Set(['canceled', 'cancelled', 'expired', 'rejected', 'refunded', 'charged_back']);
+const LAST_ORDER_CLOSED_STATUSES = new Set(['canceled', 'expired']);
 const FAILURE_CODES = new Set([
   'LAB_OAUTH_AUTHORIZATION_REQUIRED', 'LAB_OAUTH_NOT_AVAILABLE', 'LAB_OAUTH_STATE_MISMATCH',
   'LAB_OAUTH_CODE_INVALID', 'LAB_SELLER_MISMATCH', 'LAB_OAUTH_EXCHANGE_REJECTED',
-  'LAB_LAST_ORDER_NOT_TERMINAL', 'LAB_ORDER_AUTHORIZATION_REQUIRED', 'LAB_ORDER_NOT_AVAILABLE',
+  'LAB_LAST_ORDER_NOT_AVAILABLE', 'LAB_LAST_ORDER_AUTHORIZATION_REQUIRED', 'LAB_LAST_ORDER_NOT_TERMINAL',
+  'LAB_LAST_ORDER_GET_FAILED', 'LAB_LAST_ORDER_IDENTITY_REJECTED',
+  'LAB_ORDER_AUTHORIZATION_REQUIRED', 'LAB_ORDER_NOT_AVAILABLE',
   'LAB_ORDER_CREATE_REJECTED', 'LAB_ORDER_NOT_CREATED', 'LAB_ORDER_IDENTITY_REJECTED',
   'LAB_CHECKOUT_URL_REJECTED', 'LAB_CHECKOUT_AUTHORIZATION_REQUIRED', 'LAB_CHECKOUT_NOT_AVAILABLE',
   'LAB_RECONCILE_AUTHORIZATION_REQUIRED', 'LAB_RECONCILE_NOT_AVAILABLE', 'LAB_ORDER_GET_FAILED',
@@ -32,15 +34,17 @@ const FAILURE_CODES = new Set([
 
 export const CROSS_APP_ID = '5432318588354895';
 export const CROSS_APP_SELLER = '2985295435';
-export const LAST_ORDER_ID = 'ORDTST01M8Z0RGQTBGZJQMSFYX66N7Y5';
+export const CROSS_APP_LAST_ORDER_ID = 'ORDTST01M8Z4K8FXTW88FZF5XF8TK22X';
+export const CROSS_APP_LAST_ORDER_REFERENCE = 'ec4a85a3-0961-40c6-a234-e6a62eda997f';
 export const LAB_AUTHORIZATION_OAUTH = 'AUTORIZO OAUTH CROSS-APP 5432318588354895 VENDEDOR 2985295435';
+export const LAB_AUTHORIZATION_LAST_ORDER = 'AUTORIZO GET DE TERMINALIDAD DE LA ORDER ANTERIOR';
 export const LAB_AUTHORIZATION_ORDER = 'AUTORIZO CREAR UNA ORDER CROSS-APP CON DATOS DE PRUEBA';
 export const LAB_AUTHORIZATION_CHECKOUT = 'AUTORIZO UNA EXPOSICION DE CHECKOUT CROSS-APP';
 export const LAB_AUTHORIZATION_RECONCILE = 'AUTORIZO UN GET DE CONCILIACION CROSS-APP';
 
 type JsonObject = Record<string, unknown>;
-type LabStage = 'setup' | 'oauth_authorized' | 'exchanging' | 'ready' | 'creating' | 'order_created'
-  | 'checkout_exposed' | 'reconciling' | 'done' | 'stopped';
+type LabStage = 'setup' | 'oauth_authorized' | 'exchanging' | 'ready' | 'verifying_last_order'
+  | 'last_order_verified' | 'creating' | 'order_created' | 'checkout_exposed' | 'reconciling' | 'done' | 'stopped';
 export type LabOutcome = 'approved_test_payment_verified' | 'failed_test_payment_verified'
   | 'review_required_payment_not_verified';
 
@@ -53,10 +57,10 @@ export interface CrossAppLabConfig {
   relayPort: number;
   callbackPort: number;
   lastOrderId: string;
+  lastOrderReference: string;
   evidenceDirectory?: string;
-  lastOrderEvidencePath?: string;
 }
-export interface LabPhrases { oauth: string; order: string; checkout: string; reconcile: string }
+export interface LabPhrases { oauth: string; lastOrder: string; order: string; checkout: string; reconcile: string }
 export interface LastOrderTerminalEvidence { orderId: string; terminal: boolean; orderStatus: string }
 export interface LabEvidenceSink { (event: JsonObject): Promise<void> }
 
@@ -72,6 +76,9 @@ function loopbackOrigin(value: string): boolean {
   } catch { return false; }
 }
 function isOrderId(value: unknown): value is string { return typeof value === 'string' && /^ORD(?:TST)?[0-9A-Z]{26}$/.test(value); }
+function isReference(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
+}
 function object(value: unknown, code = 'LAB_ORDER_IDENTITY_REJECTED'): JsonObject {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(code);
   return value as JsonObject;
@@ -90,14 +97,14 @@ export function resolveCrossAppLabConfig(env: Readonly<Record<string, string | u
   const frontendOrigin = env.MP_CROSSAPP_FRONTEND_ORIGIN ?? 'http://localhost:5173';
   const relayPort = Number(env.MP_CROSSAPP_RELAY_PORT ?? '3001');
   const callbackPort = Number(env.MP_CROSSAPP_CALLBACK_PORT ?? '3002');
-  const lastOrderId = env.MP_CROSSAPP_LAST_ORDER_ID ?? LAST_ORDER_ID;
+  const lastOrderId = env.MP_CROSSAPP_LAST_ORDER_ID;
   if (env.NODE_ENV === 'production' || applicationId !== CROSS_APP_ID || !validMpId(applicationId)
     || !secretValid(clientSecret) || sellerId !== CROSS_APP_SELLER || !validMpId(sellerId)
     || !isLocalSandboxCallback(redirectUri) || !loopbackOrigin(frontendOrigin)
     || !validPort(relayPort) || !validPort(callbackPort) || relayPort === callbackPort
-    || !isOrderId(lastOrderId)) throw new Error('LAB_CONFIGURATION_UNAVAILABLE');
+    || lastOrderId !== CROSS_APP_LAST_ORDER_ID || !isOrderId(lastOrderId)) throw new Error('LAB_CONFIGURATION_UNAVAILABLE');
   return { applicationId, clientSecret, redirectUri, sellerId, frontendOrigin, relayPort, callbackPort, lastOrderId,
-    evidenceDirectory: env.MP_CROSSAPP_EVIDENCE_DIR, lastOrderEvidencePath: env.MP_CROSSAPP_LAST_ORDER_EVIDENCE };
+    lastOrderReference: CROSS_APP_LAST_ORDER_REFERENCE, evidenceDirectory: env.MP_CROSSAPP_EVIDENCE_DIR };
 }
 
 /** State is the relay's 43-character base64url contract; PKCE is S256. */
@@ -122,9 +129,7 @@ export function buildAuthorizationUrl(config: Pick<CrossAppLabConfig, 'applicati
 
 /** Exact payload from the successful direct control, with only the operation reference substituted. */
 export function buildCrossAppOrderPayload(reference: string): string {
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(reference)) {
-    throw new Error('LAB_ORDER_IDENTITY_REJECTED');
-  }
+  if (!isReference(reference)) throw new Error('LAB_ORDER_IDENTITY_REJECTED');
   const back = `https://localhost:5173/pet-test-token-control?operation=${encodeURIComponent(reference)}`;
   return JSON.stringify({
     type: 'online', processing_mode: 'manual', capture_mode: 'automatic', currency: 'ARS', total_amount: '7500.00',
@@ -135,47 +140,6 @@ export function buildCrossAppOrderPayload(reference: string): string {
       payment_method: { max_installments: 1, not_allowed_types: ['ticket'] },
     },
   });
-}
-
-export function terminalOrderEvidence(row: unknown, expectedOrderId: string): LastOrderTerminalEvidence | undefined {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) return undefined;
-  const item = row as JsonObject;
-  const id = item.recoveryOrderId ?? item.orderId;
-  if (id !== expectedOrderId) return undefined;
-  const status = item.orderStatus ?? item.status;
-  if (item.event === 'closed_unpaid_verified') {
-    if (typeof status === 'string' && !TERMINAL_ORDER_STATUSES.has(status)) return undefined;
-    return { orderId: expectedOrderId, terminal: true, orderStatus: typeof status === 'string' ? status : 'canceled' };
-  }
-  if (item.event !== 'reconciliation' || item.terminalStatus !== true
-    || typeof status !== 'string' || !TERMINAL_ORDER_STATUSES.has(status)) return undefined;
-  return { orderId: expectedOrderId, terminal: true, orderStatus: status };
-}
-
-/** Reads one file or a directory of sanitized GET-only recovery events. */
-export async function readLastOrderTerminalEvidence(path: string, expectedOrderId: string): Promise<LastOrderTerminalEvidence> {
-  const rows: unknown[] = [];
-  const info = await stat(path);
-  if (info.isDirectory()) {
-    const files = (await readdir(path)).filter(name => name.endsWith('.json')).sort().slice(0, 200);
-    for (const file of files) {
-      try { rows.push(JSON.parse(await readFile(join(path, file), 'utf8'))); } catch { /* malformed evidence is ignored */ }
-    }
-  } else {
-    rows.push(JSON.parse(await readFile(path, 'utf8')));
-  }
-  for (const row of rows) {
-    if (Array.isArray(row)) {
-      for (const child of row) {
-        const evidence = terminalOrderEvidence(child, expectedOrderId);
-        if (evidence) return evidence;
-      }
-    } else {
-      const evidence = terminalOrderEvidence(row, expectedOrderId);
-      if (evidence) return evidence;
-    }
-  }
-  throw new Error('LAB_LAST_ORDER_NOT_TERMINAL');
 }
 
 export function parseLabCallbackQuery(raw: string | undefined, expectedState: string): { code?: string; error?: string } {
@@ -202,18 +166,20 @@ interface LabInput {
   transport: typeof fetch;
   persist: LabEvidenceSink;
   now?: () => number;
-  config: Pick<CrossAppLabConfig, 'applicationId' | 'clientSecret' | 'redirectUri' | 'sellerId' | 'lastOrderId'>;
+  config: Pick<CrossAppLabConfig, 'applicationId' | 'clientSecret' | 'redirectUri' | 'sellerId'
+    | 'lastOrderId' | 'lastOrderReference'>;
   phrases: LabPhrases;
 }
 
 /** In-memory state machine. Every remote POST/GET has a single-use permit and never retries. */
 export function createCrossAppLab(input: LabInput) {
   const now = input.now ?? Date.now;
-  const counts = { exchange: 0, orderCreate: 0, orderGet: 0 };
+  const counts = { exchange: 0, lastOrderGet: 0, orderCreate: 0, orderGet: 0 };
   const deadline = now() + SESSION_MS;
   let stage: LabStage = 'setup';
   let accessToken: string | undefined, orderId: string | undefined, checkoutUrl: string | undefined,
     orderStatus: string | undefined, reference: string | undefined, accessExpiresAt = 0;
+  let lastOrderEvidence: LastOrderTerminalEvidence | undefined;
   let revoked = false;
 
   async function record(event: JsonObject) {
@@ -244,7 +210,19 @@ export function createCrossAppLab(input: LabInput) {
       throw new Error('LAB_ORDER_IDENTITY_REJECTED');
     }
   }
-  async function request(path: string, method: 'GET' | 'POST', body?: string): Promise<{ status: number; data: JsonObject }> {
+  function validateLastOrder(row: JsonObject) {
+    const integration = object(row.integration_data, 'LAB_LAST_ORDER_IDENTITY_REJECTED');
+    if (!isOrderId(row.id) || row.id !== input.config.lastOrderId
+      || String(row.user_id) !== input.config.sellerId
+      || String(integration.application_id) !== input.config.applicationId
+      || row.external_reference !== input.config.lastOrderReference
+      || row.total_amount !== '7500.00' || row.currency !== 'ARS' || row.type !== 'online'
+      || row.processing_mode !== 'manual' || (row.live_mode !== undefined && typeof row.live_mode !== 'boolean')) {
+      throw new Error('LAB_LAST_ORDER_IDENTITY_REJECTED');
+    }
+  }
+  async function request(path: string, method: 'GET' | 'POST', kind: 'create' | 'reconcile' | 'last_order',
+    body?: string): Promise<{ status: number; data: JsonObject }> {
     const headers: Record<string, string> = { Accept: 'application/json', Authorization: `Bearer ${accessToken}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (method === 'POST') headers['X-Idempotency-Key'] = randomUUID();
@@ -254,7 +232,7 @@ export function createCrossAppLab(input: LabInput) {
       const value = response.headers.get(name);
       return value && /^[a-f0-9-]{8,128}$/i.test(value) ? value : null;
     };
-    await record({ event: 'headers', kind: method === 'POST' ? 'create' : 'reconcile', httpStatus: response.status,
+    await record({ event: 'headers', kind, httpStatus: response.status,
       requestId: trace('x-request-id'), correlationId: trace('x-correlation-id') });
     if (!response.body) throw new Error('LAB_BODY_UNAVAILABLE');
     const reader = response.body.getReader(), chunks: Buffer[] = [];
@@ -271,7 +249,7 @@ export function createCrossAppLab(input: LabInput) {
     try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
     catch { throw new Error('LAB_RESPONSE_NOT_JSON'); }
     const data = object(parsed);
-    await record({ event: 'response', kind: method === 'POST' ? 'create' : 'reconcile', httpStatus: response.status,
+    await record({ event: 'response', kind, httpStatus: response.status,
       bodyBytes: bytes, body: sanitizeProbeJson(data) });
     return { status: response.status, data };
   }
@@ -313,11 +291,35 @@ export function createCrossAppLab(input: LabInput) {
           scopes: grant.scopes, expiresInSeconds: grant.expiresInSeconds, environment: 'production' });
       });
     },
-    createOrder(confirmation: string, evidence: LastOrderTerminalEvidence | undefined) {
-      if (stage !== 'ready') return Promise.reject(new Error('LAB_ORDER_NOT_AVAILABLE'));
+    verifyLastOrder(confirmation: string) {
+      if (stage !== 'ready') return Promise.reject(new Error('LAB_LAST_ORDER_NOT_AVAILABLE'));
+      if (confirmation !== input.phrases.lastOrder) {
+        return Promise.reject(new Error('LAB_LAST_ORDER_AUTHORIZATION_REQUIRED'));
+      }
+      stage = 'verifying_last_order';
+      return guarded('last_order_verify', async () => {
+        if (counts.lastOrderGet !== 0) throw new Error('LAB_BUDGET_EXHAUSTED');
+        counts.lastOrderGet++;
+        live();
+        await record({ event: 'request', kind: 'last_order', method: 'GET', target: input.config.lastOrderId });
+        const result = await request(`/v1/orders/${encodeURIComponent(input.config.lastOrderId)}`, 'GET', 'last_order');
+        if (result.status !== 200) throw new Error('LAB_LAST_ORDER_GET_FAILED');
+        validateLastOrder(result.data);
+        const status = String(result.data.status);
+        if (!LAST_ORDER_CLOSED_STATUSES.has(status)) throw new Error('LAB_LAST_ORDER_NOT_TERMINAL');
+        lastOrderEvidence = { orderId: input.config.lastOrderId, terminal: true, orderStatus: status };
+        stage = 'last_order_verified';
+        await record({ event: 'last_order_verified', orderId: lastOrderEvidence.orderId,
+          orderStatus: status, terminal: true });
+        return lastOrderEvidence;
+      });
+    },
+    createOrder(confirmation: string) {
+      if (stage !== 'last_order_verified' || !lastOrderEvidence) {
+        return Promise.reject(new Error('LAB_ORDER_NOT_AVAILABLE'));
+      }
       if (confirmation !== input.phrases.order) return Promise.reject(new Error('LAB_ORDER_AUTHORIZATION_REQUIRED'));
-      if (!evidence || evidence.orderId !== input.config.lastOrderId || !evidence.terminal
-        || !TERMINAL_ORDER_STATUSES.has(evidence.orderStatus)) {
+      if (!lastOrderEvidence.terminal || !LAST_ORDER_CLOSED_STATUSES.has(lastOrderEvidence.orderStatus)) {
         return Promise.reject(new Error('LAB_LAST_ORDER_NOT_TERMINAL'));
       }
       live();
@@ -330,7 +332,7 @@ export function createCrossAppLab(input: LabInput) {
         await record({ event: 'request', kind: 'create', method: 'POST', target: 'order',
           body: sanitizeProbeJson(JSON.parse(payload)) });
         live();
-        const result = await request('/v1/orders', 'POST', payload);
+        const result = await request('/v1/orders', 'POST', 'create', payload);
         if (result.status !== 201) throw new Error('LAB_ORDER_CREATE_REJECTED');
         validateOrder(result.data);
         if (result.data.status !== 'created') throw new Error('LAB_ORDER_NOT_CREATED');
@@ -366,7 +368,7 @@ export function createCrossAppLab(input: LabInput) {
         counts.orderGet++;
         live();
         await record({ event: 'request', kind: 'reconcile', method: 'GET', target: orderId });
-        const result = await request(`/v1/orders/${encodeURIComponent(orderId!)}`, 'GET');
+        const result = await request(`/v1/orders/${encodeURIComponent(orderId!)}`, 'GET', 'reconcile');
         if (result.status !== 200) throw new Error('LAB_ORDER_GET_FAILED');
         validateOrder(result.data);
         const outcome = classifyOrder(result.data);
@@ -489,6 +491,7 @@ async function main() {
   const runId = randomUUID();
   const phrases: LabPhrases = {
     oauth: `${LAB_AUTHORIZATION_OAUTH} ${runId}`,
+    lastOrder: `${LAB_AUTHORIZATION_LAST_ORDER} ${runId}`,
     order: `${LAB_AUTHORIZATION_ORDER} ${runId}`,
     checkout: `${LAB_AUTHORIZATION_CHECKOUT} ${runId}`,
     reconcile: `${LAB_AUTHORIZATION_RECONCILE} ${runId}`,
@@ -501,7 +504,7 @@ async function main() {
   signal.addEventListener('abort', abort, { once: true });
   try {
     process.stdout.write(`Laboratorio OAuth aislado, sin DB ni store. App ${config.applicationId}, seller ${config.sellerId}, test_token=false.\n`
-      + `La Order queda bloqueada hasta confirmar por evidencia GET-only que ${config.lastOrderId} es terminal.\n`
+      + `La Order queda bloqueada hasta confirmar por GET-only que ${config.lastOrderId} está canceled/expired.\n`
       + `Para autorizar el canje OAuth escribí: ${phrases.oauth}\n`);
     if (await question('Autorización OAuth: ') !== phrases.oauth) return;
     const pkce = createPkce();
@@ -528,17 +531,13 @@ async function main() {
       codeVerifier: pkce.verifier, redirectUri: config.redirectUri });
     process.stdout.write(`OAuth verificado: seller ${config.sellerId}, app ${config.applicationId}. Token solo en memoria.\n`);
 
-    process.stdout.write(`Para crear la única Order escribí: ${phrases.order}\n`
-      + 'Se requiere evidencia sanitizada de terminalidad de la Order anterior; sin eso no se envía ningún POST.\n');
+    process.stdout.write(`Para verificar por GET-only que la Order anterior ${config.lastOrderId} está canceled/expired escribí: ${phrases.lastOrder}\n`);
+    if (await question('Autorización GET Order anterior: ') !== phrases.lastOrder) return;
+    const lastOrder = await lab.verifyLastOrder(phrases.lastOrder);
+    process.stdout.write(`Order anterior ${lastOrder.orderId}: ${lastOrder.orderStatus}, terminal. Sin esta verificación no se envía ningún POST.\n`);
+    process.stdout.write(`Para crear la única Order escribí: ${phrases.order}\n`);
     if (await question('Autorización Order: ') !== phrases.order) return;
-    let evidence: LastOrderTerminalEvidence | undefined;
-    try {
-      if (!config.lastOrderEvidencePath) throw new Error('LAB_LAST_ORDER_NOT_TERMINAL');
-      evidence = await readLastOrderTerminalEvidence(config.lastOrderEvidencePath, config.lastOrderId);
-    } catch {
-      process.stdout.write('Sin evidencia terminal de la Order anterior, no se crea otra Order. No reintentar.\n'); return;
-    }
-    const created = await lab.createOrder(phrases.order, evidence);
+    const created = await lab.createOrder(phrases.order);
     process.stdout.write(`Order creada: ${created.orderId}, estado ${created.orderStatus}. No se reintenta la creación.\n`
       + `Para exponer el Checkout una sola vez escribí: ${phrases.checkout}\n`);
     if (await question('Autorización Checkout: ') !== phrases.checkout) return;
