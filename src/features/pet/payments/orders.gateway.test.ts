@@ -273,3 +273,42 @@ test('B1 diagnostics: only bounded navigation/mode metadata survives, never paye
   assert.deepEqual(unsafe,{});
   assert.deepEqual(diagnosticFacts({processingMode:Object.create(null),captureMode:{toString:'PRIVATE_SENTINEL'}}),{});
 });
+
+test('B2 metadata: fixed GET validates the chosen id/type/range, never exports the catalogue or raw data',async()=>{
+  const f=sample();let calls=0,result:Record<string,unknown>={};
+  const attempt={id:randomUUID(),record:async(phase:string,facts:Record<string,unknown>)=>{if(phase==='result')result=diagnosticFacts(facts);}};
+  const gateway=createOrdersGateway(async(url,init)=>{calls++;assert.equal(String(url),'https://api.mercadopago.com/v1/payment_methods');
+    assert.equal(init?.method,'GET');assert.equal(init?.body,undefined);assert.equal(init?.redirect,'error');
+    assert.equal(new Headers(init?.headers).get('X-Idempotency-Key'),null);
+    return Response.json([{id:'other',payment_type_id:'debit_card',status:'active',min_allowed_amount:0,max_allowed_amount:999},
+      {id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0.5,max_allowed_amount:'12.34',token:'PRIVATE_SENTINEL'}]);});
+  assert.equal(await gateway.readPaymentMethod(f.credential,{id:'visa',type:'credit_card'},'12.34',attempt),undefined);
+  assert.equal(calls,1);assert.equal(result.methodActive,true);assert.equal(result.amountWithinLimits,true);
+  assert.equal(result.selectedMethodId,'visa');assert.equal(result.selectedMethodType,'credit_card');assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
+  const large=createOrdersGateway(async()=>Response.json([{id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:'0.50',max_allowed_amount:1000000000}]));
+  await large.readPaymentMethod(f.credential,{id:'visa',type:'credit_card'},'12.34',{id:randomUUID(),record:async()=>undefined});
+});
+for(const [name,chosen] of [
+  ['missing',null],['wrong type',{payment_type_id:'debit_card'}],['inactive',{status:'inactive'}],
+  ['below minimum',{min_allowed_amount:13}],['above maximum',{max_allowed_amount:12}],['unknown minimum',{min_allowed_amount:null}],
+  ['invalid limit',{max_allowed_amount:'PRIVATE_SENTINEL'}],['reversed limits',{min_allowed_amount:30,max_allowed_amount:20}],
+] as const){
+  test(`B2 metadata: ${name} chosen method is denied even when another method is usable`,async()=>{
+    const f=sample();let calls=0;
+    const selected={id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0,max_allowed_amount:100,...chosen};
+    const gateway=createOrdersGateway(async()=>{calls++;return Response.json([
+      {id:'master',payment_type_id:'credit_card',status:'active',min_allowed_amount:0,max_allowed_amount:100},...(chosen===null?[]:[selected])]);});
+    await assert.rejects(gateway.readPaymentMethod(f.credential,{id:'visa',type:'credit_card'},'12.34',{id:randomUUID(),record:async()=>undefined}),code('PET_ORDER_INVALID_RESPONSE'));
+    assert.equal(calls,1);
+  });
+}
+test('B2 metadata: duplicate method, malformed catalogue and HTTP errors fail closed with no retry or Order POST',async()=>{
+  const f=sample(),method={id:'visa',type:'credit_card' as const},entry={id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0,max_allowed_amount:100};
+  for(const body of [[entry,entry],{data:[entry]}]){
+    let calls=0;const gateway=createOrdersGateway(async()=>{calls++;return Response.json(body);});
+    await assert.rejects(gateway.readPaymentMethod(f.credential,method,'12.34',{id:randomUUID(),record:async()=>undefined}),code('PET_ORDER_INVALID_RESPONSE'));
+    assert.equal(calls,1);
+  }
+  let calls=0;const failed=createOrdersGateway(async()=>{calls++;return new Response('PRIVATE_SENTINEL',{status:503});});
+  await assert.rejects(failed.readPaymentMethod(f.credential,method,'12.34',{id:randomUUID(),record:async()=>undefined}),code('PET_ORDER_UNAVAILABLE'));assert.equal(calls,1);
+});

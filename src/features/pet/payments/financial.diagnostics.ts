@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
-import type { Pool, ResultSetHeader,RowDataPacket } from 'mysql2/promise';
+import type { Pool,PoolConnection, ResultSetHeader,RowDataPacket } from 'mysql2/promise';
 import type { FinancialCredential } from './credentials';
+import type { PilotPaymentMethod } from './financial.policy';
 
 export type AttemptKind='create'|'get'|'search'|'cancel';
 export type AttemptPhase='headers'|'result'|'association'|'application';
 export interface FinancialAttempt { id:string; record(phase:AttemptPhase,facts:Record<string,unknown>):Promise<void> }
 export interface FinancialDiagnostics {
-  start(credential:FinancialCredential,kind:AttemptKind):Promise<FinancialAttempt>;
+  start(credential:FinancialCredential,kind:AttemptKind,options?:{reader?:Pick<PoolConnection,'query'>;facts?:Record<string,unknown>}):Promise<FinancialAttempt>;
   association(credential:FinancialCredential,id:string,outcome:'associated'|'association_failed'):Promise<void>;
   application?(credential:FinancialCredential,id:string,outcome:'applied'|'stale'|'lost'|'application_failed'):Promise<void>;
 }
@@ -15,7 +16,7 @@ const outcomes=new Set(['started','headers','parsed','empty','ambiguous','http_e
 const fields=new Set(['body','id','integration_data','integration_data.application_id','user_id','external_reference','currency',
   'total_amount','total_paid_amount','type','status','status_detail','checkout_url','checkout_url.host','last_updated_date','transactions',
   'transactions.payments','transactions.refunds','transactions.chargebacks','search.data','search.paging','payload',
-  'capture_mode','processing_mode','expiration_time','items','payer','config.online.retries','config.online.retries.allowed',
+  'capture_mode','processing_mode','payment_methods.selected','payment_methods.limits','expiration_time','items','payer','config.online.retries','config.online.retries.allowed',
   'items.title','items.quantity','items.unit_price','config.online','config.payment_method',
   'config.online.success_url','config.online.failure_url','config.online.pending_url','config.payment_method.max_installments',
   'config.payment_method.not_allowed_types','config.payment_method.not_allowed_ids']);
@@ -136,6 +137,10 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
     out.evidencePresence=presence;
   }
   if(typeof input.paymentEvidenceComplete==='boolean')out.paymentEvidenceComplete=input.paymentEvidenceComplete;
+  if(input.stage==='payment_method_selection'||input.stage==='payment_methods')out.stage=input.stage;
+  if(typeof input.selectedMethodId==='string'&&/^[a-z0-9_]{1,64}$/.test(input.selectedMethodId))out.selectedMethodId=input.selectedMethodId;
+  if(input.selectedMethodType==='credit_card'||input.selectedMethodType==='debit_card')out.selectedMethodType=input.selectedMethodType;
+  for(const key of ['methodActive','amountWithinLimits'])if(typeof input[key]==='boolean')out[key]=input[key];
   for(const key of ['initialNavigationCandidate','initialShapeKnown'])if(typeof input[key]==='boolean')out[key]=input[key];
   if(typeof input.processingMode==='string'&&['manual','automatic'].includes(input.processingMode))out.processingMode=input.processingMode;
   if(typeof input.captureMode==='string'&&['automatic','automatic_async','manual'].includes(input.captureMode))out.captureMode=input.captureMode;
@@ -214,9 +219,21 @@ export function providerDiagnostic(body:unknown){
     providerCodes:codes,providerFields:errors.map(error=>error.field),providerValidationErrors:errors});
 }
 
+/** Metadata-only selection pinned atomically with the booking, never credentials or financial evidence. */
+export async function recordPilotPaymentMethod(reader:Pick<PoolConnection,'query'>,localId:number,operationId:string,method:PilotPaymentMethod):Promise<void>{
+  if(!/^[a-z0-9_]{1,64}$/.test(method.id)||!['credit_card','debit_card'].includes(method.type))throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
+  const [result]=await reader.query<ResultSetHeader>(`INSERT INTO pet_financial_attempt_events
+    (attempt_id,phase,local_id,operation_id,kind,credential_revision,payload_hash,facts)
+    SELECT ?,'started',o.local_id,o.id,'get',a.credential_revision,o.order_payload_hash,CAST(? AS JSON)
+    FROM pet_booking_operations o JOIN mp_oauth_accounts a ON a.id=o.account_id AND a.application_id=o.application_id AND a.environment=o.environment
+    WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND o.environment='production' AND o.create_admitted_at IS NULL`,
+  [randomUUID(),JSON.stringify(diagnosticFacts({outcome:'started',stage:'payment_method_selection',selectedMethodId:method.id,selectedMethodType:method.type})),operationId,localId]);
+  if(result.affectedRows!==1)throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
+}
+
 export function createFinancialDiagnostics(db:Pick<Pool,'query'>):FinancialDiagnostics{
-  async function append(credential:FinancialCredential,id:string,kind:AttemptKind,phase:string,facts:Record<string,unknown>){
-    const [result]=await db.query<ResultSetHeader>(`INSERT INTO pet_financial_attempt_events
+  async function append(credential:FinancialCredential,id:string,kind:AttemptKind,phase:string,facts:Record<string,unknown>,reader:Pick<Pool,'query'>=db){
+    const [result]=await reader.query<ResultSetHeader>(`INSERT INTO pet_financial_attempt_events
       (attempt_id,phase,local_id,operation_id,kind,credential_revision,payload_hash,facts)
       SELECT ?,?,o.local_id,o.id,?,?,o.order_payload_hash,CAST(? AS JSON) FROM pet_booking_operations o
       WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND o.account_id=? AND o.binding_id=?
@@ -233,8 +250,8 @@ export function createFinancialDiagnostics(db:Pick<Pool,'query'>):FinancialDiagn
     await append(credential,id,kind as AttemptKind,'application',{outcome});
   }
   return {
-    async start(credential,kind){
-      const id=randomUUID();await append(credential,id,kind,'started',{outcome:'started'});
+    async start(credential,kind,options){
+      const id=randomUUID();await append(credential,id,kind,'started',{...options?.facts,outcome:'started'},options?.reader??db);
       return {id,record:(phase,facts)=>append(credential,id,kind,phase,facts)};
     },
     async association(credential,id,outcome){await append(credential,id,'create','association',{outcome});},

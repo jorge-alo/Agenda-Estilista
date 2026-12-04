@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import type { Pool } from 'mysql2/promise';
 import { effectiveDeposit, publicBookingMode } from './booking.policy';
@@ -15,10 +16,10 @@ function pilotEnvironment():Record<string,string|undefined>{return {
   PET_FINANCIAL_LOCAL_EXECUTION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false',
 };}
 
-test('production pilot: immutable fixed contract, creation hard-blocked, independent reconciliation opt-in',()=>{
+test('production pilot: immutable fixed contract, creation defaults OFF, independent reconciliation opt-in',()=>{
   const env=pilotEnvironment(),off=resolvePetFinancialPolicy(env);
   assert.equal(off.profile,'production_pilot');assert.equal(off.creationEnabled,false);assert.equal(off.executionEnabled,false);
-  assert.equal(off.pilot.operationLimit,1);assert.equal(off.pilot.slug,'pelu2');assert.equal(off.predeploy,'blocked');
+  assert.equal(off.pilot.operationLimit,1);assert.equal(off.pilot.slug,'pelu2');assert.equal(off.predeploy,'operator_authorization_required');
   assert.ok(Object.isFrozen(off.pilot)&&Object.isFrozen(off.scope.pilot));
   env.PET_FINANCIAL_PILOT_AMOUNT='99.00';assert.equal(off.pilot.amount,'1.00');
   const recovering=resolvePetFinancialPolicy({...pilotEnvironment(),PET_FINANCIAL_RECONCILIATION_ENABLED:'true'});
@@ -83,5 +84,21 @@ test('stage A phases: credential preparation, admitted send and recovery have di
   assert.match(send.sql,/create_admitted_at IS NOT NULL/);assert.match(send.sql,/claim_action='create'/);
   assert.match(send.sql,/claim_expires_at>UTC_TIMESTAMP\(3\)/);
   assert.match(recovery.sql,/create_admitted_at IS NOT NULL/);assert.doesNotMatch(recovery.sql,/checkout_state|claim_action|claim_expires_at/);
-  assert.equal(policy.creationEnabled,false);assert.equal(policy.predeploy,'blocked');
+  assert.equal(policy.creationEnabled,false);assert.equal(policy.predeploy,'operator_authorization_required');
+});
+
+test('B2 policy: creation requires recovery plus a concrete card method, captured immutably and never required for recovery OFF-creation',()=>{
+  const base={...pilotEnvironment(),PET_FINANCIAL_RECONCILIATION_ENABLED:'true',PET_FINANCIAL_PILOT_CREATION_ENABLED:'true',
+    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'visa',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'credit_card',
+    MP_DEPOSITS_CLIENT_SECRET:'fixture-only',FRONTEND_URL:'https://fixture.test',
+    MP_CREDENTIALS_ACTIVE_KEY_ID:'v1',MP_CREDENTIALS_ENCRYPTION_KEY_V1:randomBytes(32).toString('base64')};
+  const policy=resolvePetFinancialPolicy(base);assert.equal(policy.profile,'production_pilot');assert.equal(policy.creationEnabled,true);
+  assert.deepEqual(policy.paymentMethod,{id:'visa',type:'credit_card'});assert.ok(Object.isFrozen(policy.paymentMethod));
+  base.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='master';assert.equal(policy.paymentMethod?.id,'visa');
+  for(const patch of [{PET_FINANCIAL_RECONCILIATION_ENABLED:'false'},{PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:undefined},
+    {PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'../visa'},{PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:undefined},
+    {PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'ticket'},{MP_DEPOSITS_CLIENT_SECRET:undefined},{MP_CREDENTIALS_ENCRYPTION_KEY_V1:undefined},
+    {FRONTEND_URL:'http://fixture.test'}])assert.throws(()=>resolvePetFinancialPolicy({...base,...patch}),PetFinancialConfigurationError);
+  const recovery=resolvePetFinancialPolicy({...base,PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'invalid'});
+  assert.equal(recovery.profile,'production_pilot');assert.equal(recovery.executionEnabled,true);assert.equal(recovery.paymentMethod,null);
 });

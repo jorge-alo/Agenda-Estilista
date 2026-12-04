@@ -5,12 +5,16 @@ import type { FinancialCredential, FinancialCredentialResolver } from './credent
 import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, initialNavigationHistoryAllows,
   isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
-import type { FinancialDiagnostics } from './financial.diagnostics';
-import type { ProductionPilotContract } from './financial.policy';
+import type { FinancialAttempt,FinancialDiagnostics } from './financial.diagnostics';
+import type { PilotPaymentMethod,ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
+export interface ProductionCreationPreflight {
+  readonly method:PilotPaymentMethod;
+  read(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt):Promise<void>;
+}
 interface Operation extends RowDataPacket,InitialNavigationHistory {
   turno_id: number; amount: string; external_reference: string; mp_idempotency_key: string;
   order_payload: string; order_payload_hash: Buffer; account_id: number; binding_id: number; seller_id: string;
@@ -47,14 +51,29 @@ function matches(row: Operation, credential: FinancialCredential) {
 
 /** No runtime registration: pilot_compatible stays unchanged. Only explicit injected readiness can admit. */
 export function createPetOrderDispatcher(db: Database, resolver: FinancialCredentialResolver, gateway: OrdersGateway,
-  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract) {
+  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract,preflight?:ProductionCreationPreflight) {
   const creationPilot=pilot?Object.freeze({...pilot}):undefined;
+  const selectedPreflight=preflight?Object.freeze({method:Object.freeze({...preflight.method}),read:preflight.read}):undefined;
+  async function rejectPrepared(localId:number,id:string):Promise<boolean>{
+    if(!selectedPreflight||!creationPilot||localId!==creationPilot.localId)return false;
+    return locked(db,localId,id,async(connection,row)=>{
+      if(row.create_admitted_at!==null||row.checkout_state!=='prepared'||row.application_id!==creationPilot.applicationId
+        ||row.environment!=='production'||row.binding_id!==creationPilot.bindingId||row.seller_id!==creationPilot.sellerId
+        ||row.cliente_original_id!==creationPilot.clienteId||row.amount!==creationPilot.amount||row.order_id!==null||row.claim_id!==null
+        ||row.requires_review!==0||row.payment_state!=='none'||row.accredited_amount!=='0.00'||row.refunded_amount!=='0.00'
+        ||row.financial_evidence!==null)return false;
+      await connection.query(`UPDATE pet_booking_operations SET checkout_state='rejected',checkout_url=NULL,
+        last_error_code='PET_INTEGRATION_UNAVAILABLE',next_reconcile_at=NULL,updated_at=UTC_TIMESTAMP(3),version=version+1
+        WHERE id=? AND local_id=? AND create_admitted_at IS NULL`,[id,localId]);return true;
+    });
+  }
   return { async dispatchCreation(localId: number, operationId: string): Promise<DispatchResult> {
     if (!creationReady()) return { status: 'disabled' };
     let credential: FinancialCredential;
     const claimId = randomUUID();
     let admitted: Operation;
     let received:OrderSnapshot|undefined;
+    let preflightAttempt:FinancialAttempt|undefined;
     try {
       const [existing] = await db.query<RowDataPacket[]>(`SELECT o.create_admitted_at FROM pet_booking_operations o
         JOIN locales l ON l.id=o.local_id WHERE o.id=? AND o.local_id=? AND o.deposit_required=1
@@ -64,8 +83,26 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       if(creationPilot&&!await productionPilotCreationAllowed(db,creationPilot,localId,operationId,'creation_credentials'))return {status:'not_admitted'};
       if(!creationReady())return {status:'not_admitted'};
       const resolved = await resolver.resolveForCreation(localId, operationId);
-      if (!resolved.available) return { status: 'not_admitted', code: resolved.code };
+      if (!resolved.available) {await rejectPrepared(localId,operationId);return { status: 'not_admitted', code: resolved.code };}
       credential = resolved.credential;
+      if(selectedPreflight){
+        if(!creationPilot||!diagnostics)throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');
+        preflightAttempt=await locked(db,localId,operationId,async(connection,row)=>{
+          if(!creationReady()||!matches(row,credential)||!isProductionPilotOrderPayload({externalReference:row.external_reference,
+            amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash}))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+          await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
+          const [pins]=await connection.query<RowDataPacket[]>(`SELECT facts,payload_hash FROM pet_financial_attempt_events
+            WHERE local_id=? AND operation_id=? AND kind='get' AND phase='started'
+              AND JSON_UNQUOTE(JSON_EXTRACT(facts,'$.stage'))='payment_method_selection' LIMIT 2`,[localId,operationId]);
+          const pin=pins.length===1?financialEvidenceObject(pins[0].facts):null;
+          if(!pin||pin.selectedMethodId!==selectedPreflight.method.id||pin.selectedMethodType!==selectedPreflight.method.type
+            ||!Buffer.isBuffer(pins[0].payload_hash)||!pins[0].payload_hash.equals(row.order_payload_hash))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+          return diagnostics.start(credential,'get',{reader:connection,facts:{stage:'payment_methods',
+            selectedMethodId:selectedPreflight.method.id,selectedMethodType:selectedPreflight.method.type}});
+        });
+        if(!creationReady())throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+        await selectedPreflight.read(credential,selectedPreflight.method,creationPilot.amount,preflightAttempt);
+      }
       admitted = await locked(db, localId, operationId, async (connection, row) => {
         if (!creationReady() || !matches(row, credential) || credential.localId !== localId || credential.operationId !== operationId
           || credential.purpose !== 'creation' || row.create_admitted_at !== null || row.order_id !== null
@@ -91,6 +128,15 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
           throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         }
         if(creationPilot)await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
+        if(selectedPreflight){
+          const [events]=await connection.query<RowDataPacket[]>(`SELECT facts,payload_hash,credential_revision FROM pet_financial_attempt_events
+            WHERE attempt_id=? AND local_id=? AND operation_id=? AND kind='get' AND phase='result'`,[preflightAttempt?.id,localId,operationId]);
+          const result=events.length===1?financialEvidenceObject(events[0].facts):null;
+          if(!result||result.stage!=='payment_methods'||result.outcome!=='parsed'||result.methodActive!==true||result.amountWithinLimits!==true
+            ||result.selectedMethodId!==selectedPreflight.method.id||result.selectedMethodType!==selectedPreflight.method.type
+            ||events[0].credential_revision!==credential.credentialRevision||!Buffer.isBuffer(events[0].payload_hash)
+            ||!events[0].payload_hash.equals(row.order_payload_hash))throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');
+        }
         // Re-read DB clock after every lock/guard. Never admit known-expired hold/credential.
         if (!creationReady()) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
@@ -103,7 +149,10 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
         if (updated.affectedRows !== 1) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         return row;
       });
-    } catch { return { status: 'uncertain', code: 'PET_ORDER_UNAVAILABLE' }; }
+    } catch {
+      try{if(await rejectPrepared(localId,operationId))return {status:'not_admitted',code:'PET_ORDER_UNAVAILABLE'};}catch{/* Durable operation remains. */}
+      return { status: 'uncertain', code: 'PET_ORDER_UNAVAILABLE' };
+    }
     // A lost commit ACK above never reaches HTTP. No cleanup can erase the admission marker.
     try {
       if (!creationReady()) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');

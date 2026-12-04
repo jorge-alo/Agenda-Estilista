@@ -3,8 +3,10 @@ import { oauthMetadataScope, readLocalOAuthMetadata } from '../../mercadopago/oa
 import { BookingOperationError } from './bookingOperation';
 import { isProductionPilotParticipant, resolveProductionPilotContract, matchesFinancialScope, resolvePetBookingMode,
   resolvePetFinancialPolicy, type PetBookingMode, type PilotBookingContext } from './financial.policy';
+import type { PilotPaymentMethod } from './financial.policy';
 import type { PetDepositSettings } from './settings.types';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
+import type { RowDataPacket } from 'mysql2/promise';
 
 type Environment = Readonly<Record<string, string | undefined>>;
 export interface DepositPolicyRow { pet_deposit_enabled: number; pet_deposit_amount: string | null }
@@ -27,15 +29,30 @@ export function assertPublicBookingKey(key: string | undefined,context?:PilotBoo
 }
 
 /** The shared operational predicate. Metadata-only, including inside the creation transaction. */
-export async function readDepositIntegration(reader: Pick<PoolConnection, 'query'>, localId: number, env: Environment = process.env) {
+export async function readDepositIntegration(reader: Pick<PoolConnection, 'query'>, localId: number, env: Environment = process.env,
+  context?:PilotBookingContext) {
   const scope = oauthMetadataScope(env);
   const link = scope ? await readLocalOAuthMetadata(reader, localId, scope) : null;
   let readiness: NonNullable<PetDepositSettings['depositReadiness']> = !scope ? 'integration_unavailable' : !link?.linked ? 'not_linked'
     : !link.metadataAvailable ? 'credential_unavailable' : 'integration_unavailable';
-  let payloadProfile: 'local_test' | null = null;
+  let payloadProfile: 'local_test'|'production_pilot'|null = null;
+  let paymentMethod:PilotPaymentMethod|null=null;
   if (link?.metadataAvailable && link.receiver) {
     try {
       const policy = resolvePetFinancialPolicy(env);
+      if(policy.profile==='production_pilot'&&policy.creationEnabled&&context&&context.localId===localId
+        &&isProductionPilotParticipant(env,context)&&matchesFinancialScope(policy.scope,{local_id:localId,
+          application_id:link.receiver.applicationId,environment:link.receiver.environment,binding_id:link.receiver.bindingId,
+          seller_id:link.receiver.sellerId,cliente_original_id:context.clienteId,amount:policy.pilot.amount})){
+        const [eligible]=await reader.query<RowDataPacket[]>(`SELECT id FROM locales l WHERE l.id=? AND l.slug=?
+          AND l.business_type='PET_GROOMING' AND l.pet_deposit_enabled=1 AND l.pet_deposit_amount=?
+          AND NOT EXISTS(SELECT 1 FROM pet_booking_operations o WHERE o.local_id=l.id AND o.deposit_required=1)
+          AND NOT EXISTS(SELECT 1 FROM mp_oauth_bindings shared WHERE shared.account_id=? AND shared.local_id<>l.id)
+          AND UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3)) AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))`,
+        [localId,policy.pilot.slug,policy.pilot.amount,link.receiver.accountId,
+          policy.pilot.startsAt.replace('T',' ').replace('Z',''),policy.pilot.endsAt.replace('T',' ').replace('Z','')]);
+        if(eligible.length===1){readiness='ready';payloadProfile='production_pilot';paymentMethod=policy.paymentMethod;}
+      }
       if (resolvePetBookingMode(env) === 'required' && policy.profile === 'local_test' && policy.creationEnabled
         && matchesFinancialScope(policy.scope, { local_id: localId, application_id: link.receiver.applicationId,
           environment: link.receiver.environment, binding_id: link.receiver.bindingId, seller_id: link.receiver.sellerId })) {
@@ -44,7 +61,7 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
       }
     } catch { /* Invalid/missing operational configuration never admits money. */ }
   }
-  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile };
+  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile,paymentMethod };
 }
 
 export function effectiveDeposit(mode: PetBookingMode, row: DepositPolicyRow,context?:PilotBookingContext,env:Environment=process.env) {

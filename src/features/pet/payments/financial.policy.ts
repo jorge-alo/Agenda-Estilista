@@ -1,4 +1,5 @@
-import { localOAuthDatabaseConfigured } from '../../mercadopago/oauth/oauth.config';
+import { localOAuthDatabaseConfigured,resolveMpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.config';
+import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credentialCipher';
 import { validId, validMpId, type MpEnvironment } from '../../mercadopago/oauth/oauth.types';
 import { inspectLocalFinancialConfiguration } from './financial.configuration';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
@@ -22,10 +23,16 @@ export interface ProductionPilotContract {
   readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: 1;
 }
 export interface PilotBookingContext { localId: number; clienteId: number; slug: string }
+export interface PilotPaymentMethod { readonly id:string; readonly type:'credit_card'|'debit_card' }
+export function resolvePilotPaymentMethod(env:Environment):PilotPaymentMethod{
+  const id=env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID,type=env.PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID;
+  if(!id||!/^[a-z0-9_]{1,64}$/.test(id)||(type!=='credit_card'&&type!=='debit_card'))throw new PetFinancialConfigurationError();
+  return Object.freeze({id,type});
+}
 export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
   | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>
-  | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: false;
-      scope: FinancialOperationScope; pilot: ProductionPilotContract; predeploy: 'blocked' }>
+  | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: boolean;
+      scope: FinancialOperationScope; pilot: ProductionPilotContract; paymentMethod:PilotPaymentMethod|null;predeploy: 'operator_authorization_required' }>
   | Readonly<{ profile: 'reconciliation'; executionEnabled: true; creationEnabled: false; scope: FinancialOperationScope }>;
 
 export class PetFinancialConfigurationError extends Error {
@@ -63,7 +70,7 @@ export function isProductionPilotParticipant(env: Environment, context: PilotBoo
     && String(context.clienteId)===env.PET_FINANCIAL_PILOT_CLIENT_ID;
 }
 
-/** Pure process configuration. Local execution requires an explicit opt-in; production creation stays closed. */
+/** Technical capability only. Gates default OFF; production activation still requires operator authorization. */
 export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy {
   const profile = env.PET_FINANCIAL_PROFILE ?? (env.PET_FINANCIAL_RECONCILIATION_ENABLED === 'true' ? 'reconciliation' : 'disabled');
   const execution = env.PET_FINANCIAL_LOCAL_EXECUTION_ENABLED;
@@ -78,10 +85,14 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
     const pilot=resolveProductionPilotContract(env),reconciliation=env.PET_FINANCIAL_RECONCILIATION_ENABLED;
     const creation=env.PET_FINANCIAL_PILOT_CREATION_ENABLED;
     if((reconciliation!==undefined&&!['true','false'].includes(reconciliation))
-      ||(creation!==undefined&&creation!=='false'))throw new PetFinancialConfigurationError();
-    // Stage 1 intentionally cannot open production creation. A future predeploy decision is code-reviewed,
-    // not an environment bypass. Reconciliation is independent of dates, amount settings and creation OFF.
-    return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:false,predeploy:'blocked',pilot,
+      ||(creation!==undefined&&!['false','true'].includes(creation))||(creation==='true'&&reconciliation!=='true'))throw new PetFinancialConfigurationError();
+    // Creation-only metadata never blocks recovery when creation is OFF (including after unlink/window).
+    const paymentMethod=creation==='true'?resolvePilotPaymentMethod(env):null;
+    if(creation==='true'){
+      try{resolveMpOAuthRuntimeConfig(env);credentialCipherFromEnvironment(env);}catch{throw new PetFinancialConfigurationError();}
+    }
+    return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:creation==='true',
+      predeploy:'operator_authorization_required',paymentMethod,pilot,
       scope:Object.freeze({applicationId:pilot.applicationId,environment:'production' as const,
         local:Object.freeze({localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId}),
         pilot:Object.freeze({clienteId:pilot.clienteId,slug:pilot.slug,amount:pilot.amount})})});

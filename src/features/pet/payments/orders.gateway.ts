@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { CreateOrderRequest } from 'mercadopago/dist/clients/order/create/types';
 import { FinancialCredential } from './credentials';
 import { providerDiagnostic, type FinancialAttempt, type FinancialDiagnostics, type AttemptKind } from './financial.diagnostics';
+import type { PilotPaymentMethod } from './financial.policy';
 
 const API = 'https://api.mercadopago.com/v1/orders';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -256,10 +257,10 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
   beforeRequest?: (credential: FinancialCredential) => Promise<void>, diagnostics?:FinancialDiagnostics,
   options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot' } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ORDERS_TIMEOUT_MS) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-  async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>):Promise<T>{
+  async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>,reserved?:FinancialAttempt):Promise<T>{
     await beforeRequest?.(credential);
-    let attempt:FinancialAttempt|undefined;
-    if(diagnostics){try{attempt=await diagnostics.start(credential,kind);}catch{throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');}}
+    let attempt:FinancialAttempt|undefined=reserved;
+    if(!attempt&&diagnostics){try{attempt=await diagnostics.start(credential,kind);}catch{throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');}}
     const facts:Record<string,unknown>={outcome:'blocked'},start=Date.now();
     try{
       const result=await work(attempt,facts);
@@ -274,7 +275,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     }
   }
   async function request(path: string, credential: FinancialCredential, facts:Record<string,unknown>,attempt:FinancialAttempt|undefined,
-    method = 'GET', body?: string, key?: string): Promise<unknown> {
+    method = 'GET', body?: string, key?: string,resource:'orders'|'payment_methods'='orders'): Promise<unknown> {
     if (!(credential instanceof FinancialCredential)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     // Also runs between cancel's identity GET and its POST; no remote request bypasses runtime scope.
     await beforeRequest?.(credential);
@@ -292,7 +293,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     let response: Response | undefined;
     try {
       facts.outcome='transport_error';
-      response = await limited(fetchImpl(`${API}${path}`, { method, body, signal: controller.signal,
+      response = await limited(fetchImpl(resource==='payment_methods'?'https://api.mercadopago.com/v1/payment_methods':`${API}${path}`, { method, body, signal: controller.signal,
         redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { Accept: 'application/json',
           Authorization: credential.authorization(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(key ? { 'X-Idempotency-Key': key } : {}) } }));
@@ -348,6 +349,32 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     });
   }
   return {
+    /** Fixed metadata GET under prepared authority; no catalogue, credentials or arbitrary URLs escape. */
+    async readPaymentMethod(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt):Promise<void>{
+      if(credential.purpose!=='creation'||!/^[a-z0-9_]{1,64}$/.test(method.id)||!['credit_card','debit_card'].includes(method.type)
+        ||amountInCents(amount)<=0n)throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+      return execute(credential,'get',async(reserved,facts)=>{
+        Object.assign(facts,{stage:'payment_methods',selectedMethodId:method.id,selectedMethodType:method.type});
+        const data=await request('',credential,facts,reserved,'GET',undefined,undefined,'payment_methods');
+        if(!Array.isArray(data)||data.length>1000)throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'payment_methods.selected');
+        const selected=data.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&(row as Record<string,unknown>).id===method.id);
+        const row=selected.length===1?selected[0] as Record<string,unknown>:null;
+        const active=!!row&&row.payment_type_id===method.type&&row.status==='active';
+        let within=false;
+        try{
+          const decimal=(value:unknown)=>{
+            const text=typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=Number.MAX_SAFE_INTEGER?String(value):value;
+            if(typeof text!=='string'||!/^(0|[1-9][0-9]{0,15})(\.[0-9]{1,2})?$/.test(text))throw new Error('INVALID_LIMIT');
+            const [whole,fraction='']=text.split('.');return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
+          };
+          if(row){const min=decimal(row.min_allowed_amount),max=decimal(row.max_allowed_amount),wanted=amountInCents(amount);
+            within=min<=max&&wanted>=min&&wanted<=max;}
+        }catch{/* Missing/invalid limits never imply unlimited. */}
+        Object.assign(facts,{methodActive:active,amountWithinLimits:within});
+        if(!active||!within)throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,active?'payment_methods.limits':'payment_methods.selected');
+        facts.outcome='parsed';
+      },attempt);
+    },
     async create(credential: FinancialCredential, expected: OrderExpectation, key: string) {
       validateReference(credential, expected);
       if (credential.purpose !== 'creation' || !UUID.test(key)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
@@ -394,7 +421,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     },
   };
 }
-export type OrdersGateway = ReturnType<typeof createOrdersGateway>;
+export type OrdersGateway = Omit<ReturnType<typeof createOrdersGateway>,'readPaymentMethod'>;
 
 /** Orders search has a maximum fixed interval of 30 days; admission itself is bounded by the hold. */
 export function orderSearchRange(created:string,now=Date.now()){

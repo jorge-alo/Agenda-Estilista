@@ -11,7 +11,7 @@ import { BookingOperationError, optionalBookingKey, bookingPayloadHash, insertFr
   prepareDepositOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
 import { assertPublicBookingKey, effectiveDeposit, publicBookingMode, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
 import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
-import { isProductionPilotParticipant, resolveProductionPilotContract } from '../payments/financial.policy';
+import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 
 interface LocalRow extends RowDataPacket { id: number; slug: string; business_type: string; pet_concurrent_capacity: number }
@@ -181,13 +181,13 @@ async function crearTurnoPetTransaccional(
     const deposit = session ? effectiveDeposit(mode, locales[0],bookingContext) : { required: false, amount: null };
     let prepared = null;
     if (deposit.required) {
-      const integration = await readDepositIntegration(connection, localId);
+      const integration = await readDepositIntegration(connection,localId,process.env,bookingContext);
       if (!requestKey || !deposit.amount || integration.readiness !== 'ready' || !integration.receiver
-        || integration.payloadProfile !== 'local_test') {
+        || integration.payloadProfile === null) {
         throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
       }
       prepared = await prepareDepositOperation(connection, locales[0].slug, deposit.amount, integration.receiver,
-        process.env.FRONTEND_URL, integration.payloadProfile);
+        process.env.FRONTEND_URL,integration.payloadProfile,integration.paymentMethod??undefined);
     }
 
     const [turno] = await connection.query<ResultSetHeader>(
@@ -216,8 +216,17 @@ async function crearTurnoPetTransaccional(
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
     if (session) await comprobarVigenciaSesion(connection, session);
     if (prepared) {
-      const [deadline] = await connection.query<RowDataPacket[]>('SELECT CAST(? AS DATETIME(3))>UTC_TIMESTAMP(3) AS live', [prepared.expires]);
+      const [deadline] = await connection.query<RowDataPacket[]>(`SELECT (CAST(? AS DATETIME(3))>UTC_TIMESTAMP(3)
+        ${pilot?'AND UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3)) AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))':''}) AS live`,
+      [prepared.expires,...(pilot?[pilot.startsAt.replace('T',' ').replace('Z',''),pilot.endsAt.replace('T',' ').replace('Z','')]:[])]);
       if (deadline[0]?.live !== 1) throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
+      if(pilot){
+        try{
+          const current=resolvePetFinancialPolicy(process.env);
+          if(current.profile!=='production_pilot'||!current.creationEnabled||JSON.stringify(current.pilot)!==JSON.stringify(pilot)
+            ||current.paymentMethod?.id!==prepared.paymentMethod?.id||current.paymentMethod?.type!==prepared.paymentMethod?.type)throw new Error();
+        }catch{throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');}
+      }
     }
     await connection.commit();
     if (receipt) return { receipt, replay: false };

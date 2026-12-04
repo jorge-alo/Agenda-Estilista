@@ -93,7 +93,7 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
         'SELECT pet_deposit_enabled,pet_deposit_amount FROM locales WHERE id=?', [localId]);
       if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
       const effective = effectiveDeposit(mode, rows[0],bookingContext);
-      const available = !effective.required || (await readDepositIntegration(pool,localId)).readiness === 'ready';
+      const available = !effective.required || (await readDepositIntegration(pool,localId,process.env,bookingContext)).readiness === 'ready';
       deposit = {...effective,currency:'ARS',available};
     }
     return { servicios, extras,bookingContract:{version:1,idempotencyRequired:mode === 'required'}, deposit };

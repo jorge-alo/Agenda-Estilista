@@ -1,14 +1,21 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
-import { beforeEach, test, type TestContext } from 'node:test';
+import { randomUUID,randomBytes } from 'node:crypto';
+import { beforeEach,afterEach,test, type TestContext } from 'node:test';
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import { obtenerOpcionesReserva } from './publicBooking.service';
+import { obtenerOpcionesReserva,crearReservaPublicaIdempotente } from './publicBooking.service';
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from '../turnos/turnos.service';
 import { BookingOperationError } from '../payments/bookingOperation';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
-import { admin, body, call, context, counts, fixture, instrument, post, q, record, session,
+import { admin, body, call, context, counts, fixture, instrument, post, q, record, session,pool,
   useBookingHarness, type Fixture } from './publicBooking.turnos.test-support';
+import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
+import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
+import { createPetFinancialRuntime } from '../payments/financial.runtime';
+import { getOwnBookingReceipt } from '../payments/receipt.service';
 
+const b2Users:{id:number;localId:number}[]=[];
+// This hook precedes the shared harness's local DELETE (usuarios.local_id is NO ACTION).
+afterEach(async()=>{for(const user of b2Users.splice(0))await q('DELETE FROM usuarios WHERE id=? AND local_id=?',[user.id,user.localId]);});
 useBookingHarness('production-pilot-isolation');
 beforeEach(t=>{
   if(!('mock' in t))throw new Error('TEST_MOCKS_UNAVAILABLE');
@@ -91,4 +98,105 @@ test('production pilot: BEAUTY public local response is byte-for-byte equivalent
   await q("UPDATE locales SET business_type='BEAUTY' WHERE id=?",[beauty.localId]);
   const route=`/api/public/local/${beauty.slug}`,before=await call(route);configure(pilot);const after=await call(route);
   assert.equal(before.status,200);assert.deepEqual(after,before);
+});
+
+const b2Apps=new Set<string>();
+afterEach(async()=>{for(const app of b2Apps)await q('DELETE FROM mp_oauth_accounts WHERE application_id=?',[app]);b2Apps.clear();});
+async function b2Public(t:TestContext){
+  const f=await fixture(),key=randomBytes(32),applicationId=`9${Date.now()}${f.localId}`,sellerId='7712345';b2Apps.add(applicationId);
+  const user=await q<ResultSetHeader>("INSERT INTO usuarios(local_id,email,rol) VALUES (?,?,'admin')",[f.localId,`${f.slug}@test.invalid`]);
+  b2Users.push({id:user.insertId,localId:f.localId});
+  const store=createMpOAuthStore(pool,new CredentialCipher('v1',new Map([['v1',key]])));
+  const binding=await store.saveVerifiedGrant({localId:f.localId,userId:user.insertId,applicationId,environment:'production'},
+    {sellerId,accessToken:'fixture-protected-access',refreshToken:'fixture-protected-refresh',scopes:['read','write','offline_access'],expiresInSeconds:3600,expectedRevision:0});
+  configure(f);selectPrivateRolloutFixture(t,f.localId);
+  Object.assign(process.env,{MP_DEPOSITS_CLIENT_ID:applicationId,MP_DEPOSITS_CLIENT_SECRET:'fixture-only',FRONTEND_URL:'https://fixture.test',
+    MP_CREDENTIALS_ACTIVE_KEY_ID:'v1',MP_CREDENTIALS_ENCRYPTION_KEY_V1:key.toString('base64'),PET_FINANCIAL_PILOT_BINDING_ID:String(binding.id),
+    PET_FINANCIAL_PILOT_SELLER_ID:sellerId,PET_FINANCIAL_PILOT_CREATION_ENABLED:'true',PET_FINANCIAL_RECONCILIATION_ENABLED:'true',
+    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'visa',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'credit_card'});
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  // Project only this private fixture's slug for real SQL; never rename the existing Docker pelu2.
+  const args=(values?:unknown[])=>values?.map(value=>value==='pelu2'?f.slug:value);
+  const projected=<T>(result:[T,unknown]):[T,unknown]=>[Array.isArray(result[0])?result[0].map(row=>row&&typeof row==='object'&&row.slug===f.slug?{...row,slug:'pelu2'}:row) as T:result[0],result[1]];
+  const query=pool.query.bind(pool);
+  t.mock.method(pool,'query',(async(sql:string,values?:unknown[])=>projected(await query(sql,args(values)))) as typeof pool.query);
+  instrument(t,connection=>{const original=connection.query.bind(connection);
+    t.mock.method(connection,'query',(async(sql:string,values?:unknown[])=>projected(await original(sql,args(values)))) as PoolConnection['query']);});
+  return {f,applicationId,sellerId};
+}
+async function b2Rows(f:Fixture){return q<RowDataPacket[]>('SELECT o.*,t.estado FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.local_id=?',[f.localId]);}
+
+test('B2 public: contextual readiness -> committed hold -> chosen preflight -> one Order -> verified active receipt',async t=>{
+  const {f,applicationId,sellerId}=await b2Public(t);let active=0;const calls:string[]=[];
+  instrument(t,connection=>{
+    const begin=connection.beginTransaction.bind(connection),commit=connection.commit.bind(connection),rollback=connection.rollback.bind(connection);
+    t.mock.method(connection,'beginTransaction',async()=>{await begin();active++;});
+    t.mock.method(connection,'commit',async()=>{await commit();active--;});
+    t.mock.method(connection,'rollback',async()=>{await rollback();active=Math.max(0,active-1);});
+  });
+  let paid=false;
+  t.mock.method(globalThis,'fetch',async(url:string|URL|Request,init?:RequestInit)=>{
+    const target=String(url);assert.equal(new URL(target).hostname,'api.mercadopago.com');calls.push(`${init?.method} ${target}`);
+    assert.equal(active,0,'Provider I/O cannot run inside any booking/admission transaction');
+    const [op]=await b2Rows(f);assert.ok(op);assert.equal(op.estado,'pendiente_pago');
+    if(target.endsWith('/payment_methods')){assert.equal(op.create_admitted_at,null);assert.equal(op.financial_evidence,null);
+      return Response.json([{id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0.5,max_allowed_amount:100}]);}
+    if(init?.method==='POST'){assert.ok(op.create_admitted_at);assert.equal(init.body,op.order_payload);}
+    return Response.json({id:`ORD_${op.id}`,type:'online',user_id:sellerId,integration_data:{application_id:applicationId},external_reference:op.id,
+      currency:'ARS',total_amount:'1.00',processing_mode:'manual',capture_mode:'automatic',status:paid?'processed':'created',status_detail:paid?'accredited':'created',
+      checkout_url:'https://www.mercadopago.com.ar/checkout/v1/redirect?p=fixture',...(paid?{total_paid_amount:'1.00',transactions:{
+        payments:[{id:'PAY1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]}}:{})});
+  });
+  const caps=await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2');
+  assert.deepEqual(caps.deposit,{required:true,amount:'1.00',currency:'ARS',available:true});assert.equal(calls.length,0);
+  const key=randomUUID(),created=await crearReservaPublicaIdempotente(context(f),'pelu2',body(f),key);
+  assert.equal(created.receipt.estado,'pendiente_pago');assert.equal(created.receipt.checkout.status,'ready');assert.equal(created.receipt.deposit.paymentStatus,'none');
+  assert.deepEqual(calls,['GET https://api.mercadopago.com/v1/payment_methods','POST https://api.mercadopago.com/v1/orders']);
+  assert.equal((await b2Rows(f)).length,1);
+  const pin=await q<RowDataPacket[]>(`SELECT facts FROM pet_financial_attempt_events WHERE local_id=? AND operation_id=?
+    AND JSON_UNQUOTE(JSON_EXTRACT(facts,'$.stage'))='payment_method_selection'`,[f.localId,created.receipt.operationId]);assert.equal(pin.length,1);
+  assert.equal((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit?.available,false);
+  process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+  const replay=await crearReservaPublicaIdempotente(context(f),'pelu2',body(f),key);assert.equal(replay.replay,true);assert.equal(replay.receipt.operationId,created.receipt.operationId);
+  assert.equal(calls.length,2);paid=true;
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[created.receipt.operationId,f.localId]);
+  const runtime=createPetFinancialRuntime({db:pool,env:process.env})!;assert.equal((await runtime.reconciler.runCycle()).processed,1);
+  const final=await getOwnBookingReceipt(context(f),'pelu2',created.receipt.operationId);
+  assert.equal(final.estado,'activo');assert.equal(final.deposit.paymentStatus,'paid');assert.equal(final.checkout.status,'closed');assert.equal(calls.length,3);
+});
+
+test('B2 public: closed gates/settings, wrong amount and used quota never produce free fallback or another financial row',async t=>{
+  const {f}=await b2Public(t);let calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;throw new Error('HTTP_FORBIDDEN');});
+  for(const setting of ['gate','settings','amount','method'] as const){
+    if(setting==='gate')process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';
+    if(setting==='settings')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+    if(setting==='amount')await q("UPDATE locales SET pet_deposit_amount='2.00' WHERE id=?",[f.localId]);
+    if(setting==='method')process.env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='';
+    assert.equal((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit?.available,false);
+    await assert.rejects(crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f),randomUUID()),
+      (error:unknown)=>error instanceof BookingOperationError&&error.code==='PET_DEPOSIT_NOT_READY');
+    assert.deepEqual(await counts(f),{turnos:0,extras:0});assert.equal((await b2Rows(f)).length,0);
+    process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='true';process.env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='visa';
+    await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  }
+  const created=await crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f),randomUUID());
+  await assert.rejects(crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f,{hora:'12:00'}),randomUUID()),BookingOperationError);
+  assert.equal((await b2Rows(f)).length,1);assert.equal(created.receipt.checkout.status,'generating');assert.equal(calls,0);
+});
+
+test('B2 public: gate or chosen-method change after INSERT rolls back hold, extras and selection before COMMIT',async t=>{
+  const {f}=await b2Public(t);let change='gate';
+  instrument(t,connection=>{const query=connection.query.bind(connection);
+    t.mock.method(connection,'query',(async(sql:string,values?:unknown[])=>{
+      const result=await query(sql,values);
+      if(sql.includes('INSERT INTO pet_financial_attempt_events')){
+        if(change==='gate')process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';else process.env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='master';
+      }return result;
+    }) as PoolConnection['query']);});
+  for(change of ['gate','method']){
+    process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='true';process.env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='visa';
+    await assert.rejects(crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f,{extraIds:f.extraIds}),randomUUID()),BookingOperationError);
+    assert.deepEqual(await counts(f),{turnos:0,extras:0});assert.equal((await b2Rows(f)).length,0);
+    const [events]=await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pet_financial_attempt_events WHERE local_id=?',[f.localId]);assert.equal(Number(events.n),0);
+  }
 });
