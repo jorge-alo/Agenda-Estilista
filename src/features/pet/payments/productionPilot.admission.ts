@@ -1,7 +1,8 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import type { OAuthMetadataReceiver } from '../../mercadopago/oauth/oauth.metadata';
-import { financialScopeFilter, type FinancialOperationPhase, type ProductionPilotContract } from './financial.policy';
+import { financialScopeFilter,validPilotOperationLimit, type FinancialOperationPhase, type ProductionPilotContract } from './financial.policy';
 import { validId } from '../../mercadopago/oauth/oauth.types';
+import { productionPilotQuotaAvailable } from './productionPilot.quota';
 
 export class ProductionPilotAdmissionError extends Error {
   constructor(){super('PET_DEPOSIT_NOT_READY');}
@@ -13,7 +14,7 @@ export class ProductionPilotAdmissionError extends Error {
 export async function productionPilotCreationAllowed(reader:Pick<PoolConnection,'query'>,pilot:ProductionPilotContract,
   localId:number,operationId:string,phase:Exclude<FinancialOperationPhase,'reconciliation'>,claimId?:string):Promise<boolean>{
   const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-  if(!validId(localId)||localId!==pilot.localId||!uuid.test(operationId)||pilot.slug!=='pelu2'||pilot.operationLimit!==1
+  if(!validId(localId)||localId!==pilot.localId||!uuid.test(operationId)||pilot.slug!=='pelu2'||!validPilotOperationLimit(pilot.operationLimit)
     ||!['creation_credentials','creation_dispatch'].includes(phase)||(claimId!==undefined&&!uuid.test(claimId)))return false;
   const filter=financialScopeFilter({applicationId:pilot.applicationId,environment:'production',
     local:{localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId},
@@ -34,25 +35,23 @@ export async function productionPilotCreationAllowed(reader:Pick<PoolConnection,
       AND o.order_id IS NULL AND o.cancellation_reason IS NULL AND o.requires_review=0
       AND o.payment_state='none' AND o.accredited_amount=0 AND o.refunded_amount=0 AND o.financial_evidence IS NULL
       AND NOT EXISTS(SELECT 1 FROM mp_oauth_bindings shared WHERE shared.account_id=o.account_id AND shared.local_id<>o.local_id)
-      AND NOT EXISTS(SELECT 1 FROM pet_booking_operations occupied WHERE occupied.local_id=o.local_id
-        AND occupied.deposit_required=1 AND occupied.id<>o.id)
       AND UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3)) AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))
       ${credential} ${claimId===undefined?'':'AND o.claim_id=?'}`,
   [operationId,localId,...filter.values,pilot.startsAt.replace('T',' ').replace('Z',''),pilot.endsAt.replace('T',' ').replace('Z',''),
     ...(claimId===undefined?[]:[claimId])]);
-  return rows.length===1;
+  return rows.length===1&&await productionPilotQuotaAvailable(reader,localId,pilot.operationLimit,operationId);
 }
 
-/** Caller holds local -> turno -> operation locks. The sole quota row must be this operation, not zero. */
+/** Caller holds local -> turno -> operation locks. Own row consumes budget; all OTHER rows must be resolved. */
 export async function assertProductionPilotDispatch(connection:PoolConnection,pilot:ProductionPilotContract,
   localId:number,operationId:string):Promise<void>{
   if(!await productionPilotCreationAllowed(connection,pilot,localId,operationId,'creation_credentials'))throw new ProductionPilotAdmissionError();
 }
 
 /** Runs in the SAME transaction as the operation INSERT. Never a counter in memory or a remote call.
- * The local lock serializes all reservations. Every financial operation of this local consumes the
- * sole slot, even if canceled, rejected, expired, unadmitted or from an earlier configured window.
- * Changing customer/seller/binding/window cannot manufacture another slot. */
+ * The local lock serializes all reservations. Every historical financial row consumes budget;
+ * only resolved previous operations allow another reservation within that explicit budget.
+ * Changing customer/seller/binding/window never replenishes the historical count. */
 export async function assertProductionPilotSlot(connection:PoolConnection,pilot:ProductionPilotContract,input:{
   localId:number;clienteId:number;amount:string;receiver:OAuthMetadataReceiver;
 }):Promise<void>{
@@ -65,9 +64,7 @@ export async function assertProductionPilotSlot(connection:PoolConnection,pilot:
   const local=locals[0];
   if(locals.length!==1||local.slug!=='pelu2'||local.business_type!=='PET_GROOMING'||local.pet_deposit_enabled!==1
     ||local.pet_deposit_amount!==pilot.amount)throw new ProductionPilotAdmissionError();
-  const [slots]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
-    WHERE local_id=? AND deposit_required=1 LIMIT 1 FOR UPDATE`,[pilot.localId]);
-  if(slots.length)throw new ProductionPilotAdmissionError();
+  if(!await productionPilotQuotaAvailable(connection,pilot.localId,pilot.operationLimit))throw new ProductionPilotAdmissionError();
   // Read DB time AFTER taking the local lock, not the process clock or the client's timestamp.
   const [clock]=await connection.query<RowDataPacket[]>(`SELECT (UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3))
     AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))) AS within_window`,

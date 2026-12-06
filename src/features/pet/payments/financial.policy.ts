@@ -20,7 +20,7 @@ export interface FinancialOperationScope {
 export interface ProductionPilotContract {
   readonly localId: number; readonly clienteId: number; readonly bindingId: number;
   readonly sellerId: string; readonly applicationId: string; readonly slug: 'pelu2';
-  readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: 1;
+  readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: number;
 }
 export interface PilotBookingContext { localId: number; clienteId: number; slug: string }
 export type PilotPaymentType='credit_card'|'debit_card'|'account_money';
@@ -56,6 +56,18 @@ function configuredId(value: string | undefined): number {
   return Number(value);
 }
 
+export function validPilotOperationLimit(value:unknown):value is number{
+  return typeof value==='number'&&Number.isSafeInteger(value)&&value>0;
+}
+/** Creation-only budget. Never infer unlimited, replenish history, or block recovery with bad metadata. */
+function resolvePilotOperationLimit(env:Environment):number{
+  if(env.PET_FINANCIAL_PILOT_CREATION_ENABLED!=='true')return 1;
+  const value=env.PET_FINANCIAL_PILOT_MAX_OPERATIONS;
+  if(value===undefined)return 1;
+  if(value.length>16||!/^[1-9][0-9]*$/.test(value)||!validPilotOperationLimit(Number(value)))throw new PetFinancialConfigurationError();
+  return Number(value);
+}
+
 /** IDs are operator-supplied metadata, never inferred from OAuth test fixtures or a request body. */
 export function resolveProductionPilotContract(env: Environment): ProductionPilotContract {
   const applicationId=env.MP_DEPOSITS_CLIENT_ID,sellerId=env.PET_FINANCIAL_PILOT_SELLER_ID;
@@ -72,7 +84,7 @@ export function resolveProductionPilotContract(env: Environment): ProductionPilo
   if(localId===null)throw new PetFinancialConfigurationError();
   return Object.freeze({localId,
     clienteId:configuredId(env.PET_FINANCIAL_PILOT_CLIENT_ID),bindingId:configuredId(env.PET_FINANCIAL_PILOT_BINDING_ID),
-    sellerId,applicationId,slug:'pelu2',amount,startsAt,endsAt,operationLimit:1});
+    sellerId,applicationId,slug:'pelu2',amount,startsAt,endsAt,operationLimit:resolvePilotOperationLimit(env)});
 }
 
 /** Narrow contextual selection; no feature flag supplied by the customer and no global required mode. */

@@ -132,3 +132,27 @@ test('account money policy: eligibility does not open gates, and recovery ignore
   const off=resolvePetFinancialPolicy({...env,PET_FINANCIAL_PROFILE:'disabled',PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false'});
   assert.equal(off.executionEnabled,false);assert.equal(off.creationEnabled,false);
 });
+
+test('SQ policy: budget defaults to one, accepts ten and explicit expansion, with immutable snapshots',()=>{
+  const env={...pilotEnvironment(),PET_FINANCIAL_PILOT_CREATION_ENABLED:'true'};
+  assert.equal(resolveProductionPilotContract(env).operationLimit,1);
+  const configured={...env,PET_FINANCIAL_PILOT_MAX_OPERATIONS:'10'},pilot=resolveProductionPilotContract(configured);
+  assert.equal(pilot.operationLimit,10);assert.ok(Object.isFrozen(pilot));
+  configured.PET_FINANCIAL_PILOT_MAX_OPERATIONS='11';assert.equal(pilot.operationLimit,10);
+  assert.equal(resolveProductionPilotContract(configured).operationLimit,11);
+  for(const value of ['', '0','-1','01',' 10','10 ','1.0','1e1','Infinity','NaN','true','9007199254740992']){
+    assert.throws(()=>resolveProductionPilotContract({...env,PET_FINANCIAL_PILOT_MAX_OPERATIONS:value}),PetFinancialConfigurationError);
+  }
+});
+
+test('SQ policy: invalid creation budget cannot block recovery, alter scope or open OFF gates',async()=>{
+  const env={...pilotEnvironment(),PET_FINANCIAL_PILOT_MAX_OPERATIONS:'invalid'};
+  const off=resolvePetFinancialPolicy(env),recovery=resolvePetFinancialPolicy({...env,PET_FINANCIAL_RECONCILIATION_ENABLED:'true'});
+  assert.equal(off.profile,'production_pilot');assert.equal(off.executionEnabled,false);assert.equal(off.creationEnabled,false);
+  assert.equal(recovery.profile,'production_pilot');assert.equal(recovery.executionEnabled,true);assert.equal(recovery.creationEnabled,false);
+  assert.deepEqual(recovery.scope,off.scope);assert.doesNotMatch(financialScopeFilter(recovery.scope).sql,/quota|operationLimit/);
+  const db={query(){throw new Error('DB_FORBIDDEN');},getConnection(){throw new Error('DB_FORBIDDEN');}} as unknown as Pick<Pool,'query'|'getConnection'>;
+  const runtime=createPetFinancialRuntime({db,env,fetchImpl:async()=>{throw new Error('HTTP_FORBIDDEN');}})!;
+  assert.deepEqual(await runtime.dispatcher.dispatchCreation(10,'ignored'),{status:'disabled'});
+  assert.equal((await runtime.reconciler.runCycle()).processed,0);
+});
