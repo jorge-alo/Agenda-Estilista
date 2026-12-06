@@ -5,7 +5,7 @@ import type { Pool } from 'mysql2/promise';
 import { effectiveDeposit, publicBookingMode } from './booking.policy';
 import { createPetFinancialRuntime } from './financial.runtime';
 import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, resolveProductionPilotContract,
-  PetFinancialConfigurationError } from './financial.policy';
+  PetFinancialConfigurationError,isPilotPaymentMethod,resolvePilotPaymentMethod } from './financial.policy';
 
 function pilotEnvironment():Record<string,string|undefined>{return {
   NODE_ENV:'production',MP_DEPOSITS_LOCAL_SANDBOX:'false',MP_DEPOSITS_CLIENT_ID:'456',MP_DEPOSITS_ENVIRONMENT:'production',
@@ -101,4 +101,34 @@ test('B2 policy: creation requires recovery plus a concrete card method, capture
     {FRONTEND_URL:'http://fixture.test'}])assert.throws(()=>resolvePetFinancialPolicy({...base,...patch}),PetFinancialConfigurationError);
   const recovery=resolvePetFinancialPolicy({...base,PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'invalid'});
   assert.equal(recovery.profile,'production_pilot');assert.equal(recovery.executionEnabled,true);assert.equal(recovery.paymentMethod,null);
+});
+
+test('account money policy: only the exact pair is added, with cards preserved and wallet aliases/crossed pairs rejected',()=>{
+  for(const method of [{id:'visa',type:'credit_card'},{id:'debvisa',type:'debit_card'},{id:'account_money',type:'account_money'}]){
+    assert.equal(isPilotPaymentMethod(method),true);
+    const selected=resolvePilotPaymentMethod({PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:method.id,PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:method.type});
+    assert.deepEqual(selected,method);assert.ok(Object.isFrozen(selected));
+  }
+  for(const method of [{id:'visa',type:'account_money'},{id:'account_money',type:'credit_card'},{id:'account_money',type:'debit_card'},
+    {id:'wallet',type:'account_money'},{id:'account_money',type:'wallet'},{id:'account_money',type:'digital_wallet'},
+    {id:'account_money',type:'ticket'},{id:'../account_money',type:'account_money'}]){
+    assert.equal(isPilotPaymentMethod(method),false);
+    assert.throws(()=>resolvePilotPaymentMethod({PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:method.id,PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:method.type}),PetFinancialConfigurationError);
+  }
+  for(const value of [null,undefined,[],{},Object.create(null),{id:1,type:'account_money'},{id:'account_money',type:{}}])assert.equal(isPilotPaymentMethod(value),false);
+});
+
+test('account money policy: eligibility does not open gates, and recovery ignores missing or invalid creation-only selection',()=>{
+  const env={...pilotEnvironment(),PET_FINANCIAL_RECONCILIATION_ENABLED:'true',PET_FINANCIAL_PILOT_CREATION_ENABLED:'true',
+    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'account_money',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'account_money',
+    MP_DEPOSITS_CLIENT_SECRET:'fixture-only',FRONTEND_URL:'https://fixture.test',
+    MP_CREDENTIALS_ACTIVE_KEY_ID:'v1',MP_CREDENTIALS_ENCRYPTION_KEY_V1:randomBytes(32).toString('base64')};
+  const ready=resolvePetFinancialPolicy(env);assert.equal(ready.profile,'production_pilot');
+  assert.deepEqual(ready.paymentMethod,{id:'account_money',type:'account_money'});assert.ok(Object.isFrozen(ready.paymentMethod));
+  env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID='visa';assert.equal(ready.paymentMethod?.id,'account_money');
+  assert.throws(()=>resolvePetFinancialPolicy(env),PetFinancialConfigurationError);
+  const recovery=resolvePetFinancialPolicy({...env,PET_FINANCIAL_PILOT_CREATION_ENABLED:'false'});
+  assert.equal(recovery.profile,'production_pilot');assert.equal(recovery.creationEnabled,false);assert.equal(recovery.paymentMethod,null);
+  const off=resolvePetFinancialPolicy({...env,PET_FINANCIAL_PROFILE:'disabled',PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false'});
+  assert.equal(off.executionEnabled,false);assert.equal(off.creationEnabled,false);
 });

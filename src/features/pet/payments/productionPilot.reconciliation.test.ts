@@ -7,7 +7,7 @@ import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
 import { fixture, harness, operation, pool, q, response, state } from './financial.test-support';
 import { createPetFinancialRuntime } from './financial.runtime';
-import { resolvePetFinancialPolicy } from './financial.policy';
+import { resolvePetFinancialPolicy,type PilotPaymentMethod } from './financial.policy';
 import { createPetOrderWebhookQueue } from './webhook.service';
 import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credentialCipher';
 import { createFinancialCredentialResolver } from './credentials';
@@ -144,15 +144,15 @@ test('stage A recovery: gates closing during uncertain dispatch preserve exposur
   open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,own.id)).status,'already_admitted');assert.equal(posts,1);
 });
 
-async function b2(t:TestContext){
+async function b2(t:TestContext,method:PilotPaymentMethod={id:'visa',type:'credit_card'}){
   const c=await setup(t),{f}=c;
   const env={...c.env,PET_FINANCIAL_PILOT_CREATION_ENABLED:'true',PET_FINANCIAL_PILOT_ENDS_AT:'2099-01-01T00:00:00.000Z',
-    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'visa',PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:'credit_card'};
+    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:method.id,PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:method.type};
   await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
   const original=await operation(f),payload=buildProductionPilotOrderPayload({operationId:original.id,amount:'1.00',frontendOrigin:'https://fixture.test',slug:'pelu2'});
   const op={...original,payload};await q('UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',
     [payload,orderPayloadHash(payload),op.id,f.localId]);
-  const connection=await pool.getConnection();try{await recordPilotPaymentMethod(connection,f.localId,op.id,{id:'visa',type:'credit_card'});}finally{connection.release();}
+  const connection=await pool.getConnection();try{await recordPilotPaymentMethod(connection,f.localId,op.id,method);}finally{connection.release();}
   return {...c,env,op};
 }
 const card={id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0.5,max_allowed_amount:100};
@@ -307,3 +307,56 @@ test('B2 commit ACK: lost admission ACK sacrifices POST but keeps the durable ma
   assert.equal(requests,2);assert.deepEqual(after.create_admitted_at,saved.create_admitted_at);assert.equal(after.payment_state,'none');
   assert.equal(after.order_id,null);assert.ok(after.next_reconcile_at);assert.equal(after.mp_idempotency_key,saved.mp_idempotency_key);
 });
+
+const balanceMethod={id:'account_money',type:'account_money'} as const;
+const balanceCatalogue={id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:0.5,max_allowed_amount:100};
+test('account money runtime: pin and result persist exact balance type; one unchanged Order needs full evidence to confirm',async t=>{
+  const {f,env,db,op}=await b2(t,balanceMethod);let posts=0,gets=0,phase=0;
+  const runtime=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
+    if(String(url).endsWith('/payment_methods')){gets++;assert.equal(init?.method,'GET');assert.equal((await state(f,op)).create_admitted_at,null);return Response.json([balanceCatalogue]);}
+    assert.equal(init?.method,'POST');posts++;assert.equal(init.body,op.payload);
+    return Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic'}));
+  }})!;
+  assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,op.id)).status,'ready');
+  const [events]=await pool.query<import('mysql2/promise').RowDataPacket[]>(`SELECT facts FROM pet_financial_attempt_events
+    WHERE local_id=? AND operation_id=? AND kind='get' AND (phase='started' OR phase='result')`,[f.localId,op.id]);
+  assert.equal(events.length,3);
+  for(const event of events){const facts=typeof event.facts==='string'?JSON.parse(event.facts):event.facts;
+    assert.equal(facts.selectedMethodId,'account_money');assert.equal(facts.selectedMethodType,'account_money');
+    assert.ok(!JSON.stringify(facts).includes('fixture-protected'));}
+  const before=await state(f,op);assert.equal(before.payment_state,'none');assert.equal(before.estado,'pendiente_pago');
+  Object.assign(env,{PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:'visa'});
+  const recovery=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
+    gets++;assert.equal(init?.method,'GET');assert.ok(String(url).endsWith(`/ORD_${op.id}`));
+    return Response.json(response(f,op,{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',payer:{email:'PRIVATE_SENTINEL'},
+      transactions:{payments:[{id:'PAY_BALANCE',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',
+        payment_method:{id:'account_money',type:'account_money',token:'PRIVATE_SENTINEL'}}],refunds:[],...(phase===1?{chargebacks:[]}:{})}}));
+  }})!;
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  await recovery.reconciler.runCycle();let row=await state(f,op);
+  assert.equal(row.estado,'pendiente_pago');assert.equal(row.requires_review,1);assert.equal(row.accredited_amount,'0.00');assert.equal(row.checkout_url,null);
+  phase=1;await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+  await recovery.reconciler.runCycle();row=await state(f,op);
+  assert.equal(row.estado,'activo');assert.equal(row.payment_state,'paid');assert.equal(row.accredited_amount,'1.00');
+  assert.equal(row.requires_review,0);assert.equal(row.mp_idempotency_key,before.mp_idempotency_key);assert.equal(row.order_payload,op.payload);
+  assert.ok(!JSON.stringify(row.financial_evidence).includes('PRIVATE_SENTINEL'));assert.equal(posts,1);assert.equal(gets,3);
+  assert.deepEqual(await recovery.dispatcher.dispatchCreation(f.localId,op.id),{status:'disabled'});
+});
+
+for(const variant of ['missing','wrong_type','missing_limits'] as const){
+  test(`account money runtime: ${variant} fails before CREATE with no fallback or proof invented`,async t=>{
+    const {f,env,db,op}=await b2(t,balanceMethod);let requests=0;
+    const runtime=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
+      requests++;assert.equal(init?.method,'GET');assert.equal(String(url),'https://api.mercadopago.com/v1/payment_methods');
+      const chosen=variant==='missing'?[]:[{...balanceCatalogue,
+        ...(variant==='wrong_type'?{payment_type_id:'credit_card'}:{min_allowed_amount:null})}];
+      return Response.json([card,...chosen]);
+    }})!;
+    assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,op.id)).status,'not_admitted');const row=await state(f,op);
+    assert.equal(row.create_admitted_at,null);assert.equal(row.order_id,null);assert.equal(row.financial_evidence,null);assert.equal(row.payment_state,'none');
+    assert.equal(row.checkout_state,'rejected');assert.equal(requests,1);
+    await runtime.dispatcher.dispatchCreation(f.localId,op.id);assert.equal(requests,1);
+    const [count]=await q<import('mysql2/promise').RowDataPacket[]>('SELECT COUNT(*) AS n FROM pet_booking_operations WHERE local_id=? AND deposit_required=1',[f.localId]);
+    assert.equal(Number(count.n),1); // This existing path is AFTER the durable quota, not a pre-quota probe.
+  });
+}

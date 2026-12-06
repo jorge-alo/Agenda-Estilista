@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import type { CreateOrderRequest } from 'mercadopago/dist/clients/order/create/types';
 import { FinancialCredential } from './credentials';
 import { providerDiagnostic, type FinancialAttempt, type FinancialDiagnostics, type AttemptKind } from './financial.diagnostics';
-import type { PilotPaymentMethod } from './financial.policy';
+import { isPilotPaymentMethod,type PilotPaymentMethod } from './financial.policy';
 
 const API = 'https://api.mercadopago.com/v1/orders';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -351,7 +351,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
   return {
     /** Fixed metadata GET under prepared authority; no catalogue, credentials or arbitrary URLs escape. */
     async readPaymentMethod(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt):Promise<void>{
-      if(credential.purpose!=='creation'||!/^[a-z0-9_]{1,64}$/.test(method.id)||!['credit_card','debit_card'].includes(method.type)
+      if(credential.purpose!=='creation'||!isPilotPaymentMethod(method)
         ||amountInCents(amount)<=0n)throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       return execute(credential,'get',async(reserved,facts)=>{
         Object.assign(facts,{stage:'payment_methods',selectedMethodId:method.id,selectedMethodType:method.type});

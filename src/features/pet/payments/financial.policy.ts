@@ -23,11 +23,23 @@ export interface ProductionPilotContract {
   readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: 1;
 }
 export interface PilotBookingContext { localId: number; clienteId: number; slug: string }
-export interface PilotPaymentMethod { readonly id:string; readonly type:'credit_card'|'debit_card' }
+export type PilotPaymentType='credit_card'|'debit_card'|'account_money';
+export type PilotPaymentMethod=Readonly<{id:string;type:'credit_card'|'debit_card'}>
+  |Readonly<{id:'account_money';type:'account_money'}>;
+export function isPilotPaymentType(value:unknown):value is PilotPaymentType{
+  return value==='credit_card'||value==='debit_card'||value==='account_money';
+}
+/** Exact account-money pair; never alias another wallet or disguise balance as a card. */
+export function isPilotPaymentMethod(value:unknown):value is PilotPaymentMethod{
+  if(!value||typeof value!=='object'||Array.isArray(value))return false;
+  const row=value as Record<string,unknown>;
+  if(typeof row.id!=='string'||!/^[a-z0-9_]{1,64}$/.test(row.id)||!isPilotPaymentType(row.type))return false;
+  return row.type==='account_money'?row.id==='account_money':row.id!=='account_money';
+}
 export function resolvePilotPaymentMethod(env:Environment):PilotPaymentMethod{
-  const id=env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID,type=env.PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID;
-  if(!id||!/^[a-z0-9_]{1,64}$/.test(id)||(type!=='credit_card'&&type!=='debit_card'))throw new PetFinancialConfigurationError();
-  return Object.freeze({id,type});
+  const method={id:env.PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID,type:env.PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID};
+  if(!isPilotPaymentMethod(method))throw new PetFinancialConfigurationError();
+  return Object.freeze(method);
 }
 export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
   | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>

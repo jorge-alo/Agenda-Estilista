@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool,PoolConnection, ResultSetHeader,RowDataPacket } from 'mysql2/promise';
 import type { FinancialCredential } from './credentials';
-import type { PilotPaymentMethod } from './financial.policy';
+import { isPilotPaymentMethod,isPilotPaymentType,type PilotPaymentMethod } from './financial.policy';
 
 export type AttemptKind='create'|'get'|'search'|'cancel';
 export type AttemptPhase='headers'|'result'|'association'|'application';
@@ -139,7 +139,7 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
   if(typeof input.paymentEvidenceComplete==='boolean')out.paymentEvidenceComplete=input.paymentEvidenceComplete;
   if(input.stage==='payment_method_selection'||input.stage==='payment_methods')out.stage=input.stage;
   if(typeof input.selectedMethodId==='string'&&/^[a-z0-9_]{1,64}$/.test(input.selectedMethodId))out.selectedMethodId=input.selectedMethodId;
-  if(input.selectedMethodType==='credit_card'||input.selectedMethodType==='debit_card')out.selectedMethodType=input.selectedMethodType;
+  if(isPilotPaymentType(input.selectedMethodType))out.selectedMethodType=input.selectedMethodType;
   for(const key of ['methodActive','amountWithinLimits'])if(typeof input[key]==='boolean')out[key]=input[key];
   for(const key of ['initialNavigationCandidate','initialShapeKnown'])if(typeof input[key]==='boolean')out[key]=input[key];
   if(typeof input.processingMode==='string'&&['manual','automatic'].includes(input.processingMode))out.processingMode=input.processingMode;
@@ -221,7 +221,7 @@ export function providerDiagnostic(body:unknown){
 
 /** Metadata-only selection pinned atomically with the booking, never credentials or financial evidence. */
 export async function recordPilotPaymentMethod(reader:Pick<PoolConnection,'query'>,localId:number,operationId:string,method:PilotPaymentMethod):Promise<void>{
-  if(!/^[a-z0-9_]{1,64}$/.test(method.id)||!['credit_card','debit_card'].includes(method.type))throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
+  if(!isPilotPaymentMethod(method))throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
   const [result]=await reader.query<ResultSetHeader>(`INSERT INTO pet_financial_attempt_events
     (attempt_id,phase,local_id,operation_id,kind,credential_revision,payload_hash,facts)
     SELECT ?,'started',o.local_id,o.id,'get',a.credential_revision,o.order_payload_hash,CAST(? AS JSON)

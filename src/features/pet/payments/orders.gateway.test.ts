@@ -312,3 +312,37 @@ test('B2 metadata: duplicate method, malformed catalogue and HTTP errors fail cl
   let calls=0;const failed=createOrdersGateway(async()=>{calls++;return new Response('PRIVATE_SENTINEL',{status:503});});
   await assert.rejects(failed.readPaymentMethod(f.credential,method,'12.34',{id:randomUUID(),record:async()=>undefined}),code('PET_ORDER_UNAVAILABLE'));assert.equal(calls,1);
 });
+
+test('account money metadata: exact balance tuple is audited without returning raw catalogue or changing the payload',async()=>{
+  const f=sample();let calls=0,result:Record<string,unknown>={};
+  const payload=buildProductionPilotOrderPayload({operationId:f.id,amount:'12.34',frontendOrigin:'https://fixture.test',slug:'pelu2'});
+  const hash=orderPayloadHash(payload);
+  const gateway=createOrdersGateway(async(url,init)=>{
+    calls++;assert.equal(String(url),'https://api.mercadopago.com/v1/payment_methods');assert.equal(init?.method,'GET');assert.equal(init.body,undefined);
+    return Response.json([{id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:'0.50',max_allowed_amount:1000,
+      access_token:'PRIVATE_SENTINEL',payer:{balance:'PRIVATE_SENTINEL'}}]);
+  });
+  const outcome=await gateway.readPaymentMethod(f.credential,{id:'account_money',type:'account_money'},'12.34',{
+    id:randomUUID(),record:async(phase,facts)=>{if(phase==='result')result=diagnosticFacts(facts);}});
+  assert.equal(outcome,undefined);assert.equal(calls,1);assert.equal(result.outcome,'parsed');assert.equal(result.methodActive,true);
+  assert.equal(result.amountWithinLimits,true);assert.equal(result.selectedMethodId,'account_money');assert.equal(result.selectedMethodType,'account_money');
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
+  assert.equal(payload,buildProductionPilotOrderPayload({operationId:f.id,amount:'12.34',frontendOrigin:'https://fixture.test',slug:'pelu2'}));
+  assert.ok(hash.equals(orderPayloadHash(payload)));const body=JSON.parse(payload);
+  assert.deepEqual(body.config.payment_method,{max_installments:1,not_allowed_types:['ticket']});
+  assert.equal(body.capture_mode,'automatic');assert.equal(body.payer,undefined);assert.equal(body.transactions,undefined);
+});
+
+test('account money metadata: absent, inactive, mismatched, duplicate or insufficient limits cannot use another available method',async()=>{
+  const f=sample(),money={id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:'0.50',max_allowed_amount:'100.00'};
+  const alternatives=[{id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0,max_allowed_amount:1000}];
+  for(const chosen of [[],[{...money,status:'inactive'}],[{...money,payment_type_id:'wallet'}],[{...money,min_allowed_amount:null}],
+    [{...money,max_allowed_amount:undefined}],[{...money,min_allowed_amount:'50.00'}],[money,money]]){
+    let requests=0;const gateway=createOrdersGateway(async(url,init)=>{
+      requests++;assert.equal(String(url),'https://api.mercadopago.com/v1/payment_methods');assert.equal(init?.method,'GET');
+      return Response.json([...alternatives,...chosen]);
+    });
+    await assert.rejects(gateway.readPaymentMethod(f.credential,{id:'account_money',type:'account_money'},'12.34',{
+      id:randomUUID(),record:async()=>undefined}),code('PET_ORDER_INVALID_RESPONSE'));assert.equal(requests,1);
+  }
+});
