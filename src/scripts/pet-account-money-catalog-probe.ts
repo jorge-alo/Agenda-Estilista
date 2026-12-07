@@ -308,7 +308,7 @@ export async function inspectCatalogue(token:string,cfg:Pick<ProbeEnvironment,'m
   const metadata={httpStatus:response.status,bodyBytes:response.bodyBytes,
     contentType:contentType==='application/json'?'application/json':contentType==='unknown'||contentType===null?'unknown':'other'};
   if(response.error!==null)return {...metadata,decision:'rejected',issue:{rule:response.rule}};
-  return {...metadata,...evaluatePaymentCatalogue(response.catalogue,cfg.method,cfg.amount,mode,response.status,contentType)};
+  return {...metadata,...evaluatePaymentCatalogue(response.catalogue,cfg.method,cfg.amount,mode,response.status,contentType,true)};
 }
 
 async function main(): Promise<void> {

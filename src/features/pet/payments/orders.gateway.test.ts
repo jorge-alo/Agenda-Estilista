@@ -42,7 +42,9 @@ test('experimental balance: only strict HTTP 200 catalogue absence produces an a
   assert.equal(result.catalogueDecision,undefined);
   await read(Response.json([card,listed]));assert.equal(result.methodActive,true);assert.equal(result.amountWithinLimits,true);
   assert.equal(result.catalogueDecision,undefined);
-  for(const body of [[],{},[null],[card,{id:'broken'}],[card,card],[{...card,settings:'invalid'}],
+  await read(Response.json([card,card]));
+  assert.equal(result.catalogueDecision,'experimental_absence_allowed');
+  for(const body of [[],{},[null],[card,{id:'broken'}],[card,{...card,status:'deactive'}],[{...card,settings:'invalid'}],
     [{...card,not_allowed_types:['account_money']}],[{...card,settings:[{not_allowed_types:['account_money']}]}],
     [{...card,payment_type_id:'account_money'}],[{...card,id:'Account_Money'}],
     [listed,listed],[{...listed,payment_type_id:'credit_card'}],[{...listed,status:'inactive'}],

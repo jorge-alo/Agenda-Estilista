@@ -268,41 +268,84 @@ function catalogueLimit(value:unknown):bigint{
   const [whole,fraction='']=text.split('.');return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
 }
 type CatalogueRule='catalogue_not_array'|'catalogue_too_many_rows'|'catalogue_empty'|'row_not_object'|'row_id_invalid'
-  |'row_type_invalid'|'row_status_invalid'|'balance_signal'|'duplicate_id'|'unknown_field'|'field_type_invalid'
+  |'row_type_invalid'|'row_status_invalid'|'balance_signal'|'duplicate_conflict'|'duplicate_range_inverted'|'unknown_field'|'field_type_invalid'
   |'accreditation_time_invalid'|'row_limit_invalid'|'row_limits_inverted'|'method_absent'|'method_duplicate'
   |'method_type_mismatch'|'method_inactive'|'method_limits_invalid'|'method_amount_outside_limits'
   |'experimental_disabled'|'http_not_200'|'content_type_not_json';
 type CatalogueIssue={rule:CatalogueRule;rowIndex?:number;field?:string};
-function absentCatalogueIssue(rows:unknown[]):CatalogueIssue|null{
-  // Only known catalogue fields; do not treat unrecognized restriction metadata as absence.
-  const seen=new Set<string>();
-  if(!rows.length)return {rule:'catalogue_empty'};
+type CatalogueDiagnostics={issueCount:number;issuesByRule:Partial<Record<CatalogueRule,number>>;issues:CatalogueIssue[]};
+type CatalogueAssessment={decision:'strict_pass'|'experimental_absence_allowed'|'rejected';rowCount:number|null;
+  selectedCount:number|null;methodActive?:boolean;amountWithinLimits?:boolean;issue?:CatalogueIssue;diagnostics?:CatalogueDiagnostics};
+const catalogueObject=(value:unknown):value is Record<string,unknown>=>!!value&&typeof value==='object'&&!Array.isArray(value);
+const emptyCatalogueObject=(value:unknown)=>catalogueObject(value)&&Object.keys(value).length===0;
+const catalogueStatus=new Set(['active','inactive','deactive','temporally_deactive']);
+const balanceTag=/account[_ -]*money/i;
+function hasCatalogueBalanceSignal(entry:unknown):boolean{
+  // Inspect decoded keys and values, even in fields the structural checks reject.
+  const pending=[entry];
+  while(pending.length){
+    const value=pending.pop();
+    if(typeof value==='string'&&balanceTag.test(value))return true;
+    if(value&&typeof value==='object')for(const [key,child] of Object.entries(value)){
+      if(balanceTag.test(key))return true;
+      pending.push(child);
+    }
+  }
+  return false;
+}
+function* absentCatalogueIssues(rows:unknown[]):Generator<CatalogueIssue>{
+  const seen=new Map<string,{status:string;min:bigint|null;max:bigint|null}>();
+  if(!rows.length)yield {rule:'catalogue_empty'};
   for(const [rowIndex,entry] of rows.entries()){
     const fail=(rule:CatalogueRule,field?:string)=>({rule,rowIndex,field});
-    if(!entry||typeof entry!=='object'||Array.isArray(entry))return fail('row_not_object');
-    const row=entry as Record<string,unknown>,{id,payment_type_id:type,status}=row;
-    if(typeof id!=='string'||!methodTag.test(id))return fail('row_id_invalid');
-    if(typeof type!=='string'||!methodTag.test(type))return fail('row_type_invalid');
-    if(typeof status!=='string'||!['active','inactive','deactive'].includes(status))return fail('row_status_invalid');
-    if(/account[_ -]*money/i.test(JSON.stringify(row)))return fail('balance_signal');
-    if(seen.has(id))return fail('duplicate_id');
-    if(!Object.keys(row).every(key=>catalogueFields.has(key)))return fail('unknown_field');
-    const badField=['name','secure_thumbnail','thumbnail','deferred_capture'].find(key=>row[key]!=null&&typeof row[key]!=='string')
-      ??['settings','financial_institutions'].find(key=>row[key]!=null&&(!Array.isArray(row[key])
-        ||!(row[key] as unknown[]).every(item=>item&&typeof item==='object'&&!Array.isArray(item))))
-      ??['additional_info_needed','processing_modes'].find(key=>row[key]!=null&&(!Array.isArray(row[key])
-        ||!(row[key] as unknown[]).every(item=>typeof item==='string')));
-    if(badField)return fail('field_type_invalid',badField);
+    if(!catalogueObject(entry)){
+      yield fail('row_not_object');
+      if(hasCatalogueBalanceSignal(entry))yield fail('balance_signal');
+      continue;
+    }
+    const row=entry,{id,payment_type_id:type,status}=row;
+    const validId=typeof id==='string'&&methodTag.test(id),validType=typeof type==='string'&&methodTag.test(type);
+    const validStatus=typeof status==='string'&&catalogueStatus.has(status);
+    if(!validId)yield fail('row_id_invalid');
+    if(!validType)yield fail('row_type_invalid');
+    if(!validStatus)yield fail('row_status_invalid');
+    if(hasCatalogueBalanceSignal(row))yield fail('balance_signal');
+    // Do not treat unrecognized restriction metadata as absence or emit unknown field names.
+    if(!Object.keys(row).every(key=>catalogueFields.has(key)))yield fail('unknown_field');
+    for(const key of ['name','secure_thumbnail','thumbnail','deferred_capture']){
+      if(row[key]!=null&&typeof row[key]!=='string')yield fail('field_type_invalid',key);
+    }
+    // Accept the object/empty-object forms illustrated in the official response alongside existing arrays.
+    const {settings,financial_institutions:institutions,additional_info_needed:info,processing_modes:modes}=row;
+    if(settings!=null&&!catalogueObject(settings)&&!(Array.isArray(settings)&&settings.every(catalogueObject)))
+      yield fail('field_type_invalid','settings');
+    if(institutions!=null&&!emptyCatalogueObject(institutions)&&!(Array.isArray(institutions)&&institutions.every(catalogueObject)))
+      yield fail('field_type_invalid','financial_institutions');
+    if(info!=null&&!(Array.isArray(info)&&(info.every(item=>typeof item==='string')||info.every(emptyCatalogueObject))))
+      yield fail('field_type_invalid','additional_info_needed');
+    if(modes!=null&&typeof modes!=='string'&&!(Array.isArray(modes)&&modes.every(item=>typeof item==='string')))
+      yield fail('field_type_invalid','processing_modes');
     if(row.accreditation_time!=null&&!((typeof row.accreditation_time==='number'||typeof row.accreditation_time==='string')
-        &&/^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(String(row.accreditation_time))))return fail('accreditation_time_invalid');
-    try{
-      const min=row.min_allowed_amount==null?null:catalogueLimit(row.min_allowed_amount);
-      const max=row.max_allowed_amount==null?null:catalogueLimit(row.max_allowed_amount);
-      if(min!==null&&max!==null&&min>max)return fail('row_limits_inverted');
-    }catch{return fail('row_limit_invalid');}
-    seen.add(id);
+        &&/^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(String(row.accreditation_time))))yield fail('accreditation_time_invalid');
+    let min:bigint|null=null,max:bigint|null=null,validLimits=true;
+    try{if(row.min_allowed_amount!=null)min=catalogueLimit(row.min_allowed_amount);}
+    catch{validLimits=false;yield fail('row_limit_invalid','min_allowed_amount');}
+    try{if(row.max_allowed_amount!=null)max=catalogueLimit(row.max_allowed_amount);}
+    catch{validLimits=false;yield fail('row_limit_invalid','max_allowed_amount');}
+    if(min!==null&&max!==null&&min>max){validLimits=false;yield fail('row_limits_inverted');}
+    if(!validId||!validType||!validStatus||!validLimits)continue;
+    // Accumulate the intersection of explicit bounds for this id/type; no row wins.
+    const key=`${id}:${type}`,previous=seen.get(key);
+    if(!previous){seen.set(key,{status,min,max});continue;}
+    if(previous.status!==status)yield fail('duplicate_conflict','status');
+    if(previous.min!==null&&min!==null&&previous.min!==min)yield fail('duplicate_conflict','min_allowed_amount');
+    if(previous.max!==null&&max!==null&&previous.max!==max)yield fail('duplicate_conflict','max_allowed_amount');
+    const wasInverted=previous.min!==null&&previous.max!==null&&previous.min>previous.max;
+    if(min!==null&&(previous.min===null||min>previous.min))previous.min=min;
+    if(max!==null&&(previous.max===null||max<previous.max))previous.max=max;
+    if(!wasInverted&&previous.min!==null&&previous.max!==null&&previous.min>previous.max)
+      yield fail('duplicate_range_inverted');
   }
-  return null;
 }
 
 export const PAYMENT_METHODS_URL='https://api.mercadopago.com/v1/payment_methods';
@@ -310,18 +353,29 @@ export function isExperimentalCatalogueRead(allow:boolean,method:PilotPaymentMet
   return allow&&method.type==='account_money'&&amount==='100.00'&&environment==='production';
 }
 export function evaluatePaymentCatalogue(data:unknown,method:PilotPaymentMethod,amount:string,experimental:boolean,
-  httpStatus:unknown,contentType:unknown){
+  httpStatus:unknown,contentType:unknown,collectIssues=false):CatalogueAssessment{
   const rowCount=Array.isArray(data)?data.length:null;
-  if(!Array.isArray(data)||data.length>1000)return {decision:'rejected' as const,rowCount,selectedCount:null,
-    issue:{rule:(Array.isArray(data)?'catalogue_too_many_rows':'catalogue_not_array') as CatalogueRule}};
+  if(!Array.isArray(data)||data.length>1000)return {decision:'rejected',rowCount,selectedCount:null,
+    issue:{rule:Array.isArray(data)?'catalogue_too_many_rows':'catalogue_not_array'}};
   const selected=data.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&(row as Record<string,unknown>).id===method.id);
   const selectedCount=selected.length;
   const row=selectedCount===1?selected[0] as Record<string,unknown>:null;
   let absenceIssue:CatalogueIssue|null=null;
+  let diagnostics:CatalogueDiagnostics|undefined;
   if(selectedCount===0){
     absenceIssue=!experimental?{rule:'experimental_disabled'}:httpStatus!==200?{rule:'http_not_200'}:
-      contentType!=='application/json'?{rule:'content_type_not_json'}:absentCatalogueIssue(data);
-    if(!absenceIssue)return {decision:'experimental_absence_allowed' as const,rowCount,selectedCount};
+      contentType!=='application/json'?{rule:'content_type_not_json'}:null;
+    if(!absenceIssue){
+      if(collectIssues)diagnostics={issueCount:0,issuesByRule:{},issues:[]};
+      for(const issue of absentCatalogueIssues(data)){
+        absenceIssue??=issue;
+        if(!diagnostics)break;
+        diagnostics.issueCount++;
+        diagnostics.issuesByRule[issue.rule]=(diagnostics.issuesByRule[issue.rule]??0)+1;
+        if(diagnostics.issues.length<32)diagnostics.issues.push(issue);
+      }
+    }
+    if(!absenceIssue)return {decision:'experimental_absence_allowed',rowCount,selectedCount};
   }
   const active=!!row&&row.payment_type_id===method.type&&row.status==='active';
   let within=false,limitRule:CatalogueRule='method_limits_invalid';
@@ -330,8 +384,8 @@ export function evaluatePaymentCatalogue(data:unknown,method:PilotPaymentMethod,
       within=min<=max&&wanted>=min&&wanted<=max;
       if(min<=max)limitRule='method_amount_outside_limits';}
   }catch{/* Missing/invalid limits never imply unlimited. */}
-  return {decision:active&&within?'strict_pass' as const:'rejected' as const,rowCount,selectedCount,
-    methodActive:active,amountWithinLimits:within,issue:active&&within?undefined:absenceIssue??{rule:
+  return {decision:active&&within?'strict_pass':'rejected',rowCount,selectedCount,
+    methodActive:active,amountWithinLimits:within,...(diagnostics?{diagnostics}:{}),issue:active&&within?undefined:absenceIssue??{rule:
       !row?(selectedCount===0?'method_absent':'method_duplicate'):row.payment_type_id!==method.type?'method_type_mismatch':!active?'method_inactive':limitRule}};
 }
 function parseOrder(value: unknown, credential: FinancialCredential, expected: OrderExpectation, id?: string): OrderSnapshot {
