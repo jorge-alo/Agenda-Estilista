@@ -11,16 +11,19 @@ import { credentialCipherFromEnvironment, type CredentialCipher } from '../featu
 import { createMpOAuthStore } from '../features/mercadopago/oauth/oauth.store';
 import { hasRequiredOAuthScopes } from '../features/mercadopago/oauth/oauth.scopes';
 import { validId, validMpId } from '../features/mercadopago/oauth/oauth.types';
-import { isPilotPaymentMethod } from '../features/pet/payments/financial.policy';
-import { amountInCents, ORDERS_MAX_BYTES, ORDERS_TIMEOUT_MS } from '../features/pet/payments/orders.gateway';
+import { accountMoneyExperimentBlocker, isPilotPaymentMethod, resolvePetFinancialPolicy, resolvePilotPaymentMethod } from '../features/pet/payments/financial.policy';
+import { amountInCents, evaluatePaymentCatalogue, isExperimentalCatalogueRead, ORDERS_TIMEOUT_MS,
+  PAYMENT_METHODS_URL, readBoundedGatewayJson } from '../features/pet/payments/orders.gateway';
 
-const CATALOGUE_URL = 'https://api.mercadopago.com/v1/payment_methods';
 const FINANCIAL_GATES = ['PET_FINANCIAL_LOCAL_EXECUTION_ENABLED', 'PET_FINANCIAL_LOCAL_QUERY_ENABLED',
   'PET_FINANCIAL_RECONCILIATION_ENABLED', 'PET_FINANCIAL_PILOT_CREATION_ENABLED'] as const;
 const SCOPE_SQL = `SELECT b.id AS binding_id, b.local_id, b.account_id, b.application_id, b.environment,
   b.connected_by, a.seller_id, a.credential_revision, a.scopes, a.credential_state,
   DATE_FORMAT(a.expires_at, '%Y-%m-%dT%H:%i:%s.%fZ') AS expires_at,
-  l.slug, l.business_type
+   l.slug, l.business_type, l.pet_deposit_enabled,
+   DATE_FORMAT(UTC_TIMESTAMP(3), '%Y-%m-%dT%H:%i:%s.%fZ') AS db_utc,
+   EXISTS(SELECT 1 FROM mp_oauth_bindings other_binding WHERE other_binding.account_id=a.id
+     AND other_binding.local_id<>b.local_id) AS shared_binding
  FROM mp_oauth_bindings b
  JOIN mp_oauth_accounts a ON a.id=b.account_id AND a.application_id=b.application_id AND a.environment=b.environment
  JOIN locales l ON l.id=b.local_id
@@ -41,6 +44,7 @@ export interface ProbeEnvironment {
   applicationId: string;
   amount: string;
   method: AccountMoneyMethod;
+  diagnostic?:ReturnType<typeof resolveDiagnosticEligibility>;
   db: { host: string; port: number; user: string; name: string; password: string };
 }
 
@@ -58,6 +62,9 @@ export interface PersistedScopeRow extends RowDataPacket {
   connected_by: number;
   slug: string;
   business_type: string;
+  pet_deposit_enabled?:number;
+  db_utc?:string;
+  shared_binding?:number;
 }
 
 export type CatalogueConclusion = 'catalogue_signal_ok' | 'not_verified_absent' | 'not_verified_ambiguous'
@@ -83,8 +90,9 @@ function configuredId(value: string | undefined): number {
 }
 
 /** All relevant financial gates must be OFF and the pilot scope must be explicitly configured. */
-export function resolveProbeEnvironment(env: Readonly<Record<string, string | undefined>>): ProbeEnvironment {
+export function resolveProbeEnvironment(env: Readonly<Record<string, string | undefined>>,diagnostic=false): ProbeEnvironment {
   for (const gate of FINANCIAL_GATES) {
+    if(diagnostic&&gate==='PET_FINANCIAL_RECONCILIATION_ENABLED')continue;
     if (env[gate] !== undefined && env[gate] !== 'false') throw new ProbeError('PROBE_GATE_ENABLED');
   }
   if (env.PET_FINANCIAL_PROFILE === 'local_test') throw new ProbeError('PROBE_GATE_ENABLED');
@@ -115,6 +123,7 @@ export function resolveProbeEnvironment(env: Readonly<Record<string, string | un
       || configuredMethod.type !== 'account_money') throw new ProbeError('PROBE_CONFIG_INVALID');
   }
   const method: AccountMoneyMethod = Object.freeze({ id: 'account_money', type: 'account_money' });
+  const eligibility=diagnostic?resolveDiagnosticEligibility(env):undefined;
 
   const host = env.DB_HOST, port = env.DB_PORT, user = env.DB_USER, name = env.DB_NAME, password = env.DB_PASSWORD;
   if (!host || !port || !/^[0-9]+$/.test(port) || !user || !name || password === undefined) {
@@ -124,7 +133,20 @@ export function resolveProbeEnvironment(env: Readonly<Record<string, string | un
   if (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535) throw new ProbeError('PROBE_CONFIG_INVALID');
 
   return { localId, bindingId, sellerId: env.PET_FINANCIAL_PILOT_SELLER_ID, applicationId: env.MP_DEPOSITS_CLIENT_ID,
-    amount, method, db: { host, port: portNumber, user, name, password } };
+    amount, method, diagnostic:eligibility, db: { host, port: portNumber, user, name, password } };
+}
+
+function resolveDiagnosticEligibility(env:Readonly<Record<string,string|undefined>>){
+  try{
+    const policy=resolvePetFinancialPolicy(env);
+    if(policy.profile!=='production_pilot'||policy.creationEnabled)throw new Error();
+    const method=resolvePilotPaymentMethod(env);
+    return {reconciliationEnabled:policy.executionEnabled,
+      effectiveExceptionEnabled:policy.allowAccountMoneyCatalogueAbsence,
+      effectiveBlocker:'creation_off' as const,
+      configuredExceptionBlocker:accountMoneyExperimentBlocker(env,policy.pilot,method),
+      startsAt:policy.pilot.startsAt,endsAt:policy.pilot.endsAt};
+  }catch{throw new ProbeError('PROBE_CONFIG_INVALID');}
 }
 
 /** Defense in depth over the SQL filter: the persisted row must match every configured identity exactly. */
@@ -139,6 +161,8 @@ export function validatePersistedScope(row: PersistedScopeRow, cfg: ProbeEnviron
     || typeof row.expires_at !== 'string' || !row.expires_at.length
     || !hasRequiredOAuthScopes(String(row.scopes).split(' '))) throw new ProbeError('PROBE_CREDENTIAL_UNAVAILABLE');
   if (!validId(row.connected_by)) throw new ProbeError('PROBE_SCOPE_MISMATCH');
+  if(cfg.diagnostic&&row.pet_deposit_enabled!==0)throw new ProbeError('PROBE_DEPOSITS_NOT_OFF');
+  if(cfg.diagnostic&&row.shared_binding!==0)throw new ProbeError('PROBE_SHARED_BINDING');
 }
 
 function displayAmount(value: unknown): string | null {
@@ -152,36 +176,23 @@ function stringArray(value: unknown): string[] | null {
   return value.slice(0, 10) as string[];
 }
 
-/** Same decimal rule as the B2 preflight; missing or invalid limits never imply unlimited. */
-function limitCents(value: unknown): bigint {
-  const text = typeof value === 'number' && Number.isFinite(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER
-    ? String(value) : value;
-  if (typeof text !== 'string' || !/^(0|[1-9][0-9]{0,15})(\.[0-9]{1,2})?$/.test(text)) throw new Error('INVALID_LIMIT');
-  const [whole, fraction = ''] = text.split('.');
-  return BigInt(whole) * 100n + BigInt(fraction.padEnd(2, '0'));
-}
-
-/** Mirrors the B2 preflight criteria in orders.gateway.ts:353-377 without writing diagnostics or Orders. */
+/** Legacy presence summary; the diagnostic mode reports the shared strict decision instead. */
 export function summarizeAccountMoney(catalogue: unknown, method: AccountMoneyMethod, amount: string): CatalogueSummary {
-  if (!Array.isArray(catalogue) || catalogue.length > 1000) throw new ProbeError('PROBE_CATALOGUE_INVALID');
-  const selected = catalogue.filter(row => row && typeof row === 'object' && !Array.isArray(row)
-    && (row as Record<string, unknown>).id === method.id);
+  const assessment=evaluatePaymentCatalogue(catalogue,method,amount,false,undefined,undefined);
+  const count=assessment.selectedCount;
+  if(!Array.isArray(catalogue)||count===null)throw new ProbeError('PROBE_CATALOGUE_INVALID');
   const empty: Omit<CatalogueSummary, 'conclusion'> = {
-    accountMoneyPresent: selected.length > 0, accountMoneyCount: selected.length,
+    accountMoneyPresent: count > 0, accountMoneyCount: count,
     status: null, paymentTypeId: null, minAllowedAmount: null, maxAllowedAmount: null,
     processingModes: null, additionalInfoNeeded: null, amountWithinLimits: false,
   };
-  if (selected.length !== 1) {
-    return { ...empty, conclusion: selected.length === 0 ? 'not_verified_absent' : 'not_verified_ambiguous' };
+  if (count !== 1) {
+    return { ...empty, conclusion: count === 0 ? 'not_verified_absent' : 'not_verified_ambiguous' };
   }
-  const row = selected[0] as Record<string, unknown>;
+  const row = catalogue.find(row=>row&&typeof row==='object'&&!Array.isArray(row)&&row.id===method.id) as Record<string,unknown>;
   const status = typeof row.status === 'string' ? row.status : null;
   const paymentTypeId = typeof row.payment_type_id === 'string' ? row.payment_type_id : null;
-  let amountWithinLimits = false;
-  try {
-    const min = limitCents(row.min_allowed_amount), max = limitCents(row.max_allowed_amount), wanted = amountInCents(amount);
-    amountWithinLimits = min <= max && wanted >= min && wanted <= max;
-  } catch { /* invalid/missing limits never imply unlimited */ }
+  const amountWithinLimits=assessment.amountWithinLimits===true;
   const conclusion: CatalogueConclusion = paymentTypeId !== method.type ? 'not_verified_type'
     : status !== 'active' ? 'not_verified_inactive'
       : !amountWithinLimits ? 'not_verified_limits' : 'catalogue_signal_ok';
@@ -233,7 +244,7 @@ async function readExactScope(readonly: Pick<Pool, 'getConnection'>, cfg: ProbeE
 }
 
 /** Reads exact persisted identity and a fresh token; the pool is closed before any HTTP call. */
-async function readScopeAndToken(cfg: ProbeEnvironment, cipher: CredentialCipher): Promise<string> {
+async function readScopeAndToken(cfg: ProbeEnvironment, cipher: CredentialCipher) {
   const pool = createPool({ host: cfg.db.host, port: cfg.db.port, user: cfg.db.user, password: cfg.db.password,
     database: cfg.db.name, connectionLimit: 1, connectTimeout: 5000, multipleStatements: false, timezone: 'Z' });
   try {
@@ -248,56 +259,74 @@ async function readScopeAndToken(cfg: ProbeEnvironment, cipher: CredentialCipher
       throw new ProbeError('PROBE_REVISION_CHANGED');
     }
     const current = await readExactScope(readonly, cfg);
-    if (current.credential_revision !== access.credentialRevision || current.expires_at !== access.expiresAt) {
+    if (current.account_id!==persisted.account_id||current.credential_revision !== access.credentialRevision || current.expires_at !== access.expiresAt) {
       throw new ProbeError('PROBE_REVISION_CHANGED');
     }
-    return access.accessToken;
+    const dbClock=Date.parse(current.db_utc??'');
+    if(cfg.diagnostic&&!Number.isFinite(dbClock))throw new ProbeError('PROBE_CLOCK_INVALID');
+    return {token:access.accessToken,windowOpen:cfg.diagnostic
+      ?dbClock>=Date.parse(cfg.diagnostic.startsAt)&&dbClock<Date.parse(cfg.diagnostic.endsAt):null};
   } finally {
     await pool.end().catch(() => undefined);
   }
 }
 
-async function fetchCatalogue(token: string): Promise<{ status: number; catalogue: unknown }> {
+async function fetchCatalogue(token:string,strictUtf8:boolean,fetchImpl:typeof fetch=fetch){
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ORDERS_TIMEOUT_MS);
-  let response: Response | undefined, reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let timer:ReturnType<typeof setTimeout>|undefined;
+  const timeout=new Promise<never>((_,reject)=>{timer=setTimeout(()=>{
+    reject(new ProbeError('PROBE_TIMEOUT'));controller.abort();
+  },ORDERS_TIMEOUT_MS);});
+  const limited=<T>(promise:Promise<T>)=>Promise.race([promise,timeout]);
+  const facts:Record<string,unknown>={};
+  let status:number|null=null,contentType:string|null=null;
   try {
-    response = await fetch(CATALOGUE_URL, { method: 'GET', redirect: 'error', credentials: 'omit', cache: 'no-store',
-      signal: controller.signal, headers: { Accept: 'application/json', Authorization: `Bearer ${token}` } });
-    const length = response.headers.get('content-length');
-    if (length && (!/^\d+$/.test(length) || Number(length) > ORDERS_MAX_BYTES)) throw new ProbeError('PROBE_BODY_LIMIT');
-    if (!response.body) throw new ProbeError('PROBE_BODY_UNAVAILABLE');
-    reader = response.body.getReader();
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    for (;;) {
-      const part = await reader.read();
-      if (part.done) break;
-      bytes += part.value.byteLength;
-      if (bytes > ORDERS_MAX_BYTES) throw new ProbeError('PROBE_BODY_LIMIT');
-      chunks.push(Buffer.from(part.value));
-    }
+    const response=await limited(fetchImpl(PAYMENT_METHODS_URL,{method:'GET',redirect:'error',credentials:'omit',cache:'no-store',
+      signal:controller.signal,headers:{Accept:'application/json',Authorization:`Bearer ${token}`}}));
+    status=response.status;
+    contentType=response.headers.get('content-type')?.split(';')[0]??'unknown';
+    const catalogue=await readBoundedGatewayJson(response,strictUtf8,facts,limited,()=>new ProbeError('PROBE_HTTP_ERROR'));
     if (!response.ok) throw new ProbeError('PROBE_HTTP_ERROR');
-    let parsed: unknown;
-    try { parsed = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw new ProbeError('PROBE_INVALID_JSON'); }
-    return { status: response.status, catalogue: parsed };
+    return {status,contentType,bodyBytes:typeof facts.bodyBytes==='number'?facts.bodyBytes:0,catalogue,error:null};
   } catch (error) {
-    if (error instanceof ProbeError) throw error;
-    if (controller.signal.aborted) throw new ProbeError('PROBE_TIMEOUT');
-    throw new ProbeError('PROBE_HTTP_ERROR');
+    const legacyCode=controller.signal.aborted?'PROBE_TIMEOUT':facts.outcome==='body_limit'?'PROBE_BODY_LIMIT':
+      facts.bodyRule==='body_missing'?'PROBE_BODY_UNAVAILABLE':status!==null&&status>=200&&status<300&&facts.outcome==='invalid_json'
+        ?'PROBE_INVALID_JSON':'PROBE_HTTP_ERROR';
+    return {status,contentType,bodyBytes:typeof facts.bodyBytes==='number'?facts.bodyBytes:0,error:legacyCode,
+      rule:controller.signal.aborted?'timeout':status!==null&&(status<200||status>=300)?'http_error':
+        typeof facts.bodyRule==='string'?facts.bodyRule:error instanceof ProbeError?'http_error':'transport_or_read_error'};
   } finally {
     clearTimeout(timer);
-    if (reader) { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
-    else if (response?.body) void response.body.cancel().catch(() => undefined);
   }
 }
 
+/** Diagnostic-only what-if: no gateway authority, journal or financial operation. */
+export async function inspectCatalogue(token:string,cfg:Pick<ProbeEnvironment,'method'|'amount'>,fetchImpl?:typeof fetch){
+  const mode=isExperimentalCatalogueRead(true,cfg.method,cfg.amount,'production');
+  const response=await fetchCatalogue(token,mode,fetchImpl);
+  const contentType=response.contentType;
+  const metadata={httpStatus:response.status,bodyBytes:response.bodyBytes,
+    contentType:contentType==='application/json'?'application/json':contentType==='unknown'||contentType===null?'unknown':'other'};
+  if(response.error!==null)return {...metadata,decision:'rejected',issue:{rule:response.rule}};
+  return {...metadata,...evaluatePaymentCatalogue(response.catalogue,cfg.method,cfg.amount,mode,response.status,contentType)};
+}
+
 async function main(): Promise<void> {
-  const cfg = resolveProbeEnvironment(process.env);
+  const args=process.argv.slice(2);
+  const diagnostic=args.length===1&&args[0]==='--diagnose-preflight';
+  if(args.length&&!diagnostic)throw new ProbeError('PROBE_CONFIG_INVALID');
+  const cfg = resolveProbeEnvironment(process.env,diagnostic);
   let cipher: CredentialCipher;
   try { cipher = credentialCipherFromEnvironment(process.env); } catch { throw new ProbeError('PROBE_CONFIG_INVALID'); }
-  const token = await readScopeAndToken(cfg, cipher);
-  const { status, catalogue } = await fetchCatalogue(token);
+  const {token,windowOpen}=await readScopeAndToken(cfg,cipher);
+  if(cfg.diagnostic){
+    const {startsAt,endsAt,...eligibility}=cfg.diagnostic;
+    process.stdout.write(JSON.stringify({eligibility:{...eligibility,windowOpen,depositsOff:true,oauthScopeVerified:true},
+      catalogueWhatIf:await inspectCatalogue(token,cfg)},null,2)+'\n');
+    return;
+  }
+  const {status,catalogue,error}=await fetchCatalogue(token,false);
+  if(error!==null)throw new ProbeError(error);
   const summary = summarizeAccountMoney(catalogue, cfg.method, cfg.amount);
   process.stdout.write(JSON.stringify({
     source: 'railway_inherited_env',

@@ -8,6 +8,39 @@ const API = 'https://api.mercadopago.com/v1/orders';
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const ORDER_ID = /^[A-Za-z0-9_-]{1,64}$/;
 export const ORDERS_MAX_BYTES = 65536, ORDERS_TIMEOUT_MS = 5000;
+/** Shared bounded response reader; callers own timeout and HTTP error mapping. */
+export async function readBoundedGatewayJson(response:Response,strictUtf8:boolean,facts:Record<string,unknown>,
+  read:<T>(promise:Promise<T>)=>Promise<T>,httpError:()=>Error):Promise<unknown>{
+  let reader:ReadableStreamDefaultReader<Uint8Array>|undefined;
+  const reject=(outcome:string,bodyRule:string)=>{
+    facts.outcome=outcome;facts.bodyRule=bodyRule;
+    throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();
+  };
+  try{
+    const length=response.headers.get('content-length');
+    if(length&&!/^\d+$/.test(length))return reject('body_limit','content_length_invalid');
+    if(length&&Number(length)>ORDERS_MAX_BYTES)return reject('body_limit','content_length_over_limit');
+    if(!response.body)return reject(response.ok?'parser_rejected':'http_error','body_missing');
+    reader=response.body.getReader();
+    const chunks:Buffer[]=[];
+    let bytes=0;
+    for(;;){
+      const chunk=await read(reader.read());
+      if(chunk.done)break;
+      bytes+=chunk.value.byteLength;facts.bodyBytes=bytes;
+      if(bytes>ORDERS_MAX_BYTES)return reject('body_limit','body_over_limit');
+      chunks.push(Buffer.from(chunk.value));
+    }
+    const raw=Buffer.concat(chunks);
+    let text:string;
+    try{text=strictUtf8?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(raw):raw.toString('utf8');}
+    catch{return reject('invalid_json','utf8_invalid');}
+    try{return JSON.parse(text);}catch{return reject('invalid_json','json_invalid');}
+  }finally{
+    if(reader){void reader.cancel().catch(()=>undefined);reader.releaseLock();}
+    else if(response.body)void response.body.cancel().catch(()=>undefined);
+  }
+}
 const LEGACY_BLOCKED_TYPES = ['ticket','atm','bank_transfer','digital_currency','voucher','consumer_credits'] as const;
 const LOCAL_TEST_BLOCKED_TYPES = ['ticket'] as const;
 
@@ -234,30 +267,72 @@ function catalogueLimit(value:unknown):bigint{
   if(typeof text!=='string'||!/^(0|[1-9][0-9]{0,15})(\.[0-9]{1,2})?$/.test(text))throw new Error('INVALID_LIMIT');
   const [whole,fraction='']=text.split('.');return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
 }
-function validAbsentBalanceCatalogue(rows:unknown[]):boolean{
+type CatalogueRule='catalogue_not_array'|'catalogue_too_many_rows'|'catalogue_empty'|'row_not_object'|'row_id_invalid'
+  |'row_type_invalid'|'row_status_invalid'|'balance_signal'|'duplicate_id'|'unknown_field'|'field_type_invalid'
+  |'accreditation_time_invalid'|'row_limit_invalid'|'row_limits_inverted'|'method_absent'|'method_duplicate'
+  |'method_type_mismatch'|'method_inactive'|'method_limits_invalid'|'method_amount_outside_limits'
+  |'experimental_disabled'|'http_not_200'|'content_type_not_json';
+type CatalogueIssue={rule:CatalogueRule;rowIndex?:number;field?:string};
+function absentCatalogueIssue(rows:unknown[]):CatalogueIssue|null{
   // Only known catalogue fields; do not treat unrecognized restriction metadata as absence.
   const seen=new Set<string>();
-  return rows.length>0&&rows.every(entry=>{
-    if(!entry||typeof entry!=='object'||Array.isArray(entry))return false;
+  if(!rows.length)return {rule:'catalogue_empty'};
+  for(const [rowIndex,entry] of rows.entries()){
+    const fail=(rule:CatalogueRule,field?:string)=>({rule,rowIndex,field});
+    if(!entry||typeof entry!=='object'||Array.isArray(entry))return fail('row_not_object');
     const row=entry as Record<string,unknown>,{id,payment_type_id:type,status}=row;
-    if(typeof id!=='string'||!methodTag.test(id)||typeof type!=='string'||!methodTag.test(type)
-      ||typeof status!=='string'||!['active','inactive','deactive'].includes(status)
-      ||/account[_ -]*money/i.test(JSON.stringify(row))||seen.has(id)
-      ||!Object.keys(row).every(key=>catalogueFields.has(key)))return false;
-    if(['name','secure_thumbnail','thumbnail','deferred_capture'].some(key=>row[key]!=null&&typeof row[key]!=='string')
-      ||['settings','financial_institutions'].some(key=>row[key]!=null&&(!Array.isArray(row[key])
+    if(typeof id!=='string'||!methodTag.test(id))return fail('row_id_invalid');
+    if(typeof type!=='string'||!methodTag.test(type))return fail('row_type_invalid');
+    if(typeof status!=='string'||!['active','inactive','deactive'].includes(status))return fail('row_status_invalid');
+    if(/account[_ -]*money/i.test(JSON.stringify(row)))return fail('balance_signal');
+    if(seen.has(id))return fail('duplicate_id');
+    if(!Object.keys(row).every(key=>catalogueFields.has(key)))return fail('unknown_field');
+    const badField=['name','secure_thumbnail','thumbnail','deferred_capture'].find(key=>row[key]!=null&&typeof row[key]!=='string')
+      ??['settings','financial_institutions'].find(key=>row[key]!=null&&(!Array.isArray(row[key])
         ||!(row[key] as unknown[]).every(item=>item&&typeof item==='object'&&!Array.isArray(item))))
-      ||['additional_info_needed','processing_modes'].some(key=>row[key]!=null&&(!Array.isArray(row[key])
-        ||!(row[key] as unknown[]).every(item=>typeof item==='string')))
-      ||(row.accreditation_time!=null&&!((typeof row.accreditation_time==='number'||typeof row.accreditation_time==='string')
-        &&/^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(String(row.accreditation_time)))))return false;
+      ??['additional_info_needed','processing_modes'].find(key=>row[key]!=null&&(!Array.isArray(row[key])
+        ||!(row[key] as unknown[]).every(item=>typeof item==='string')));
+    if(badField)return fail('field_type_invalid',badField);
+    if(row.accreditation_time!=null&&!((typeof row.accreditation_time==='number'||typeof row.accreditation_time==='string')
+        &&/^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(String(row.accreditation_time))))return fail('accreditation_time_invalid');
     try{
       const min=row.min_allowed_amount==null?null:catalogueLimit(row.min_allowed_amount);
       const max=row.max_allowed_amount==null?null:catalogueLimit(row.max_allowed_amount);
-      if(min!==null&&max!==null&&min>max)return false;
-    }catch{return false;}
-    seen.add(id);return true;
-  });
+      if(min!==null&&max!==null&&min>max)return fail('row_limits_inverted');
+    }catch{return fail('row_limit_invalid');}
+    seen.add(id);
+  }
+  return null;
+}
+
+export const PAYMENT_METHODS_URL='https://api.mercadopago.com/v1/payment_methods';
+export function isExperimentalCatalogueRead(allow:boolean,method:PilotPaymentMethod,amount:string,environment:string):boolean{
+  return allow&&method.type==='account_money'&&amount==='100.00'&&environment==='production';
+}
+export function evaluatePaymentCatalogue(data:unknown,method:PilotPaymentMethod,amount:string,experimental:boolean,
+  httpStatus:unknown,contentType:unknown){
+  const rowCount=Array.isArray(data)?data.length:null;
+  if(!Array.isArray(data)||data.length>1000)return {decision:'rejected' as const,rowCount,selectedCount:null,
+    issue:{rule:(Array.isArray(data)?'catalogue_too_many_rows':'catalogue_not_array') as CatalogueRule}};
+  const selected=data.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&(row as Record<string,unknown>).id===method.id);
+  const selectedCount=selected.length;
+  const row=selectedCount===1?selected[0] as Record<string,unknown>:null;
+  let absenceIssue:CatalogueIssue|null=null;
+  if(selectedCount===0){
+    absenceIssue=!experimental?{rule:'experimental_disabled'}:httpStatus!==200?{rule:'http_not_200'}:
+      contentType!=='application/json'?{rule:'content_type_not_json'}:absentCatalogueIssue(data);
+    if(!absenceIssue)return {decision:'experimental_absence_allowed' as const,rowCount,selectedCount};
+  }
+  const active=!!row&&row.payment_type_id===method.type&&row.status==='active';
+  let within=false,limitRule:CatalogueRule='method_limits_invalid';
+  try{
+    if(row){const min=catalogueLimit(row.min_allowed_amount),max=catalogueLimit(row.max_allowed_amount),wanted=amountInCents(amount);
+      within=min<=max&&wanted>=min&&wanted<=max;
+      if(min<=max)limitRule='method_amount_outside_limits';}
+  }catch{/* Missing/invalid limits never imply unlimited. */}
+  return {decision:active&&within?'strict_pass' as const:'rejected' as const,rowCount,selectedCount,
+    methodActive:active,amountWithinLimits:within,issue:active&&within?undefined:absenceIssue??{rule:
+      !row?(selectedCount===0?'method_absent':'method_duplicate'):row.payment_type_id!==method.type?'method_type_mismatch':!active?'method_inactive':limitRule}};
 }
 function parseOrder(value: unknown, credential: FinancialCredential, expected: OrderExpectation, id?: string): OrderSnapshot {
   const row = object(value), integration = object(row.integration_data,'integration_data');
@@ -358,11 +433,10 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
         if (controller.signal.aborted) aborted();
       });
     }
-    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let response: Response | undefined;
     try {
       facts.outcome='transport_error';
-      response = await limited(fetchImpl(resource==='payment_methods'?'https://api.mercadopago.com/v1/payment_methods':`${API}${path}`, { method, body, signal: controller.signal,
+      response = await limited(fetchImpl(resource==='payment_methods'?PAYMENT_METHODS_URL:`${API}${path}`, { method, body, signal: controller.signal,
         redirect: 'error', credentials: 'omit', cache: 'no-store', headers: { Accept: 'application/json',
           Authorization: credential.authorization(), ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
           ...(key ? { 'X-Idempotency-Key': key } : {}) } }));
@@ -374,25 +448,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       await attempt?.record('headers',facts).catch(()=>undefined);
       const httpError=()=>new OrdersGatewayError(response!.status===404?'PET_ORDER_NOT_FOUND':response!.status===409?'PET_ORDER_CONFLICT':'PET_ORDER_UNAVAILABLE',
         Number.isSafeInteger(milliseconds)?milliseconds:null);
-      const length = response.headers.get('content-length');
-      if (length && (!/^\d+$/.test(length) || Number(length) > ORDERS_MAX_BYTES)) {facts.outcome='body_limit';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
-      if (!response.body) {facts.outcome=response.ok?'parser_rejected':'http_error';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
-      reader = response.body.getReader();
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      for (;;) {
-        const chunk = await limited(reader.read());
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        facts.bodyBytes=bytes;
-        if (bytes > ORDERS_MAX_BYTES) {facts.outcome='body_limit';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
-        chunks.push(Buffer.from(chunk.value));
-      }
-      let parsed:unknown;
-      try{
-        const raw=Buffer.concat(chunks);
-        parsed=JSON.parse(strictUtf8?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(raw):raw.toString('utf8'));
-      }catch{facts.outcome='invalid_json';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
+      const parsed=await readBoundedGatewayJson(response,strictUtf8,facts,limited,httpError);
       if(!response.ok){Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});throw httpError();}
       // Quarantined hint only. It is NOT used for association or money unless the complete parser succeeds.
       if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))facts.candidateOrderId=(parsed as Record<string,unknown>).id;
@@ -400,8 +456,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     } catch (error) { throw error instanceof OrdersGatewayError ? error : new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE'); }
     finally {
       clearTimeout(timer);
-      if (reader) { void reader.cancel().catch(() => undefined); reader.releaseLock(); }
-      else if (response?.body) void response.body.cancel().catch(() => undefined);
+      if(response?.body&&!response.bodyUsed&&!response.body.locked)void response.body.cancel().catch(()=>undefined);
     }
   }
   function validateReference(credential: FinancialCredential, expected: OrderExpectation) {
@@ -433,25 +488,16 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
         ||amountInCents(amount)<=0n)throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       return execute(credential,'get',async(reserved,facts)=>{
         Object.assign(facts,{stage:'payment_methods',selectedMethodId:method.id,selectedMethodType:method.type});
-        const experimental=allowAccountMoneyCatalogueAbsence&&method.type==='account_money'
-          &&amount==='100.00'&&credential.environment==='production';
+        const experimental=isExperimentalCatalogueRead(allowAccountMoneyCatalogueAbsence,method,amount,credential.environment);
         const data=await request('',credential,facts,reserved,'GET',undefined,undefined,'payment_methods',experimental);
-        if(!Array.isArray(data)||data.length>1000)throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'payment_methods.selected');
-        const selected=data.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&(row as Record<string,unknown>).id===method.id);
-        if(experimental&&selected.length===0&&facts.httpStatus===200
-          &&facts.contentType==='application/json'&&validAbsentBalanceCatalogue(data)){
+        const assessment=evaluatePaymentCatalogue(data,method,amount,experimental,facts.httpStatus,facts.contentType);
+        if(assessment.decision==='experimental_absence_allowed'){
           Object.assign(facts,{outcome:'parsed',catalogueConclusion:'not_verified_absent',catalogueDecision:'experimental_absence_allowed'});
           return;
         }
-        const row=selected.length===1?selected[0] as Record<string,unknown>:null;
-        const active=!!row&&row.payment_type_id===method.type&&row.status==='active';
-        let within=false;
-        try{
-          if(row){const min=catalogueLimit(row.min_allowed_amount),max=catalogueLimit(row.max_allowed_amount),wanted=amountInCents(amount);
-            within=min<=max&&wanted>=min&&wanted<=max;}
-        }catch{/* Missing/invalid limits never imply unlimited. */}
-        Object.assign(facts,{methodActive:active,amountWithinLimits:within});
-        if(!active||!within)throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,active?'payment_methods.limits':'payment_methods.selected');
+        if(assessment.selectedCount!==null)Object.assign(facts,{methodActive:assessment.methodActive,amountWithinLimits:assessment.amountWithinLimits});
+        if(assessment.decision==='rejected')throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,
+          assessment.methodActive?'payment_methods.limits':'payment_methods.selected');
         facts.outcome='parsed';
       },attempt);
     },

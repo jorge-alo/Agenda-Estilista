@@ -44,6 +44,12 @@ export function resolvePilotPaymentMethod(env:Environment):PilotPaymentMethod{
 export function isAccountMoneyExperimentCohort(pilot:ProductionPilotContract):boolean{
   return pilot.localId===8&&pilot.clienteId===15&&pilot.bindingId===1&&pilot.slug==='pelu2'&&pilot.amount==='100.00';
 }
+export function accountMoneyExperimentBlocker(env:Environment,pilot:ProductionPilotContract,method:PilotPaymentMethod|null){
+  if(env.PET_FINANCIAL_PILOT_ALLOW_ACCOUNT_MONEY_CATALOG_ABSENCE!=='true')return 'flag_not_true';
+  if(method?.type!=='account_money')return 'method_not_account_money';
+  if(!isAccountMoneyExperimentCohort(pilot))return 'cohort_mismatch';
+  return null;
+}
 export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
   | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>
   | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: boolean;
@@ -121,8 +127,7 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
     }
     return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:creation==='true',
       predeploy:'operator_authorization_required',paymentMethod,pilot,
-      allowAccountMoneyCatalogueAbsence:env.PET_FINANCIAL_PILOT_ALLOW_ACCOUNT_MONEY_CATALOG_ABSENCE==='true'
-        &&paymentMethod?.type==='account_money'&&isAccountMoneyExperimentCohort(pilot),
+      allowAccountMoneyCatalogueAbsence:accountMoneyExperimentBlocker(env,pilot,paymentMethod)===null,
       scope:Object.freeze({applicationId:pilot.applicationId,environment:'production' as const,
         local:Object.freeze({localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId}),
         pilot:Object.freeze({clienteId:pilot.clienteId,slug:pilot.slug,amount:pilot.amount})})});
