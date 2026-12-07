@@ -140,6 +140,10 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
   if(input.stage==='payment_method_selection'||input.stage==='payment_methods')out.stage=input.stage;
   if(typeof input.selectedMethodId==='string'&&/^[a-z0-9_]{1,64}$/.test(input.selectedMethodId))out.selectedMethodId=input.selectedMethodId;
   if(isPilotPaymentType(input.selectedMethodType))out.selectedMethodType=input.selectedMethodType;
+  if(input.stage==='payment_methods'&&input.httpStatus===200&&input.outcome==='parsed'
+    &&input.catalogueConclusion==='not_verified_absent'&&input.catalogueDecision==='experimental_absence_allowed'){
+    out.catalogueConclusion=input.catalogueConclusion;out.catalogueDecision=input.catalogueDecision;
+  }
   for(const key of ['methodActive','amountWithinLimits'])if(typeof input[key]==='boolean')out[key]=input[key];
   for(const key of ['initialNavigationCandidate','initialShapeKnown'])if(typeof input[key]==='boolean')out[key]=input[key];
   if(typeof input.processingMode==='string'&&['manual','automatic'].includes(input.processingMode))out.processingMode=input.processingMode;

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID,randomBytes } from 'node:crypto';
 import { beforeEach,afterEach,test, type TestContext } from 'node:test';
 import type { PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import jwt from 'jsonwebtoken';
 import { obtenerOpcionesReserva,crearReservaPublicaIdempotente } from './publicBooking.service';
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from '../turnos/turnos.service';
 import { BookingOperationError } from '../payments/bookingOperation';
@@ -122,9 +123,57 @@ async function b2Public(t:TestContext){
   t.mock.method(pool,'query',(async(sql:string,values?:unknown[])=>projected(await query(sql,args(values)))) as typeof pool.query);
   instrument(t,connection=>{const original=connection.query.bind(connection);
     t.mock.method(connection,'query',(async(sql:string,values?:unknown[])=>projected(await original(sql,args(values)))) as PoolConnection['query']);});
-  return {f,applicationId,sellerId};
+  return {f,applicationId,sellerId,userId:user.insertId};
 }
 async function b2Rows(f:Fixture){return q<RowDataPacket[]>('SELECT o.*,t.estado FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.local_id=?',[f.localId]);}
+
+test('experimental balance: admin pause preserves own Checkout and reconciliation; resume uses the same runtime and history',async t=>{
+  const {f,applicationId,sellerId,userId}=await b2Public(t);
+  process.env.PET_FINANCIAL_PILOT_MAX_OPERATIONS='10';
+  const localFetch=globalThis.fetch;
+  let paid=false,posts=0;
+  const provider:typeof fetch=async(url,init)=>{
+    const target=new URL(String(url));
+    if(target.hostname==='127.0.0.1')return localFetch(url,init);
+    assert.equal(target.hostname,'api.mercadopago.com');
+    if(target.pathname==='/v1/payment_methods')return Response.json([{id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0.5,max_allowed_amount:100}]);
+    const id=init?.method==='POST'?JSON.parse(String(init.body)).external_reference:target.pathname.slice(target.pathname.lastIndexOf('/')+5);
+    if(init?.method==='POST')posts++;
+    return Response.json({id:`ORD_${id}`,type:'online',user_id:sellerId,integration_data:{application_id:applicationId},external_reference:id,
+      currency:'ARS',total_amount:'1.00',processing_mode:'manual',capture_mode:'automatic',status:paid?'processed':'created',status_detail:paid?'accredited':'created',
+      checkout_url:`https://www.mercadopago.com.ar/checkout/v1/redirect?p=${id}`,...(paid?{total_paid_amount:'1.00',transactions:{
+        payments:[{id:'PAY1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]}}:{})});
+  };
+  t.mock.method(globalThis,'fetch',provider);
+  const runtime=createPetFinancialRuntime({db:pool,env:process.env,fetchImpl:provider})!;
+  const created=await crearReservaPublicaIdempotente(context(f),'pelu2',body(f),randomUUID());
+  const first=created.receipt;assert.equal(first.checkout.status,'ready');
+  const second=()=>crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f,{hora:'12:00'}),randomUUID());
+  const denied=(error:unknown)=>error instanceof BookingOperationError&&error.code==='PET_DEPOSIT_NOT_READY';
+  await assert.rejects(second(),denied); // Sequential slot, even with settings ON.
+  const auth=jwt.sign({userId,localId:f.localId,rol:'admin'},process.env.JWT_SECRET!,{expiresIn:'1m'});
+  const settings=async(enabled:boolean)=>{
+    const result=await call('/api/pet/admin/payments/settings',{method:'PUT',headers:{Authorization:`Bearer ${auth}`,'Content-Type':'application/json'},
+      body:JSON.stringify({pet_deposit_enabled:enabled,pet_deposit_amount:'1.00'})});
+    assert.equal(result.status,200);assert.equal(record(result).pet_deposit_enabled,enabled);assert.equal(record(result).pet_deposit_amount,'1.00');
+  };
+  await settings(false);await assert.rejects(second(),denied);
+  assert.deepEqual((await getOwnBookingReceipt(context(f),'pelu2',first.operationId)).checkout,first.checkout);
+  paid=true;await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE local_id=? AND id=?',[f.localId,first.operationId]);
+  assert.equal((await runtime.reconciler.runOperation(f.localId,first.operationId)).status,'processed');
+  const done=await getOwnBookingReceipt(context(f),'pelu2',first.operationId);
+  assert.equal(done.deposit.paymentStatus,'paid');assert.equal(done.checkout.status,'closed');
+  await assert.rejects(second(),denied);assert.equal((await b2Rows(f)).length,1);
+  await settings(true);const next=await second();assert.equal(next.receipt.checkout.status,'generating');
+  paid=false;assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,next.receipt.operationId)).status,'ready');
+  assert.equal(posts,2);assert.equal((await b2Rows(f)).length,2);
+  await settings(false);
+  await q(`UPDATE pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+    SET o.created_at=TIMESTAMPADD(SECOND,-901,UTC_TIMESTAMP(3)),o.expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3)),
+      t.pet_deposit_expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3)) WHERE o.local_id=? AND o.id=?`,[f.localId,next.receipt.operationId]);
+  const expired=await getOwnBookingReceipt(context(f),'pelu2',next.receipt.operationId);
+  assert.equal(expired.checkout.status,'closed');assert.equal(expired.checkout.url,null);
+});
 
 test('B2 public: contextual readiness -> committed hold -> chosen preflight -> one Order -> verified active receipt',async t=>{
   const {f,applicationId,sellerId}=await b2Public(t);let active=0;const calls:string[]=[];

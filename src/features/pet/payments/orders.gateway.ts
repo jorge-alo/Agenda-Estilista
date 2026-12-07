@@ -62,11 +62,13 @@ export function buildProductionPilotOrderPayload(input:OrderPayloadInput):string
 
 export interface OrderExpectation { externalReference: string; amount: string; payload?: string; payloadHash?: Buffer }
 export type OrderSearchResult=({kind:'inconclusive_empty'|'ambiguous'}|{kind:'found';order:OrderSnapshot})&{diagnosticAttemptId?:string};
+export type ObservedPaymentMethod='account_money'|'other'|'indeterminate';
 export interface OrderSnapshot {
   diagnosticAttemptId?: string;
   id: string; sellerId: string; applicationId: string; externalReference: string; amount: string; currency: 'ARS';
   status: string; statusDetail: string | null; checkoutUrl: string | null; updatedAt: string | null;
   totalPaidAmount: string | null;
+  observedPaymentMethod?:ObservedPaymentMethod;
   processingMode?:string|null; captureMode?:string|null; initialShapeKnown?:boolean;
   // Empty normalized arrays are NOT proof of absence unless their presence is explicit.
   evidencePresence: { payments: boolean; refunds: boolean; chargebacks: boolean };
@@ -190,6 +192,73 @@ function evidence(value: unknown,field:string): Record<string, string>[] {
     return result;
   });
 }
+const rejectionDetails=new Set(['rejected','rejected_by_issuer','rejected_by_bank','high_risk','insufficient_amount',
+  'cc_rejected_bad_filled_card_number','cc_rejected_bad_filled_date','cc_rejected_bad_filled_other',
+  'cc_rejected_bad_filled_security_code','cc_rejected_blacklist','cc_rejected_call_for_authorize',
+  'cc_rejected_card_disabled','cc_rejected_card_error','cc_rejected_duplicated_payment','cc_rejected_high_risk',
+  'cc_rejected_insufficient_amount','cc_rejected_invalid_installments','cc_rejected_max_attempts',
+  'cc_rejected_other_reason','cc_rejected_time_out']);
+const cancellationDetails=new Set(['canceled','cancelled','expired']);
+function isClosedUnpaidMethodAttempt(payment:Record<string,string>):boolean{
+  // Only recognized terminal pairs may be ignored for method attribution. A missing detail
+  // is supported for a terminal status, but an explicit unknown or incompatible detail is not.
+  const {status,status_detail:detail,paid_amount:paid,refunded_amount:refunded}=payment;
+  const allowed=status==='rejected'?rejectionDetails:status==='canceled'||status==='cancelled'?cancellationDetails:null;
+  return allowed!==null&&(detail===undefined||allowed.has(detail))
+    &&[paid,refunded].every(amount=>amount===undefined||/^0(?:\.0{1,2})?$/.test(amount));
+}
+function observedAccreditedMethod(raw:unknown, payments:Record<string,string>[]):ObservedPaymentMethod{
+  if(!Array.isArray(raw)||raw.length!==payments.length)return 'indeterminate';
+  let observed:ObservedPaymentMethod|undefined;
+  for(const [index,payment] of payments.entries()){
+    if(payment.status!=='processed'||payment.status_detail!=='accredited'){
+      if(!isClosedUnpaidMethodAttempt(payment))return 'indeterminate';
+      continue;
+    }
+    const rawMethod=(raw[index] as Record<string,unknown>).payment_method;
+    const method=rawMethod&&typeof rawMethod==='object'&&!Array.isArray(rawMethod)?rawMethod as Record<string,unknown>:null;
+    const id=method?.id,type=method?.type;
+    if(typeof id!=='string'||typeof type!=='string'||!methodTag.test(id)||!methodTag.test(type))return 'indeterminate';
+    if((id==='account_money')!==(type==='account_money'))return 'indeterminate';
+    const current=id==='account_money'?'account_money':'other';
+    if(observed!==undefined&&observed!==current)return 'indeterminate';
+    observed=current;
+  }
+  return observed??'indeterminate';
+}
+const methodTag=/^[a-z0-9_]{1,64}$/;
+const catalogueFields=new Set(['id','name','payment_type_id','status','secure_thumbnail','thumbnail','deferred_capture',
+  'settings','additional_info_needed','min_allowed_amount','max_allowed_amount','accreditation_time','financial_institutions','processing_modes']);
+function catalogueLimit(value:unknown):bigint{
+  const text=typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=Number.MAX_SAFE_INTEGER?String(value):value;
+  if(typeof text!=='string'||!/^(0|[1-9][0-9]{0,15})(\.[0-9]{1,2})?$/.test(text))throw new Error('INVALID_LIMIT');
+  const [whole,fraction='']=text.split('.');return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
+}
+function validAbsentBalanceCatalogue(rows:unknown[]):boolean{
+  // Only known catalogue fields; do not treat unrecognized restriction metadata as absence.
+  const seen=new Set<string>();
+  return rows.length>0&&rows.every(entry=>{
+    if(!entry||typeof entry!=='object'||Array.isArray(entry))return false;
+    const row=entry as Record<string,unknown>,{id,payment_type_id:type,status}=row;
+    if(typeof id!=='string'||!methodTag.test(id)||typeof type!=='string'||!methodTag.test(type)
+      ||typeof status!=='string'||!['active','inactive','deactive'].includes(status)
+      ||/account[_ -]*money/i.test(JSON.stringify(row))||seen.has(id)
+      ||!Object.keys(row).every(key=>catalogueFields.has(key)))return false;
+    if(['name','secure_thumbnail','thumbnail','deferred_capture'].some(key=>row[key]!=null&&typeof row[key]!=='string')
+      ||['settings','financial_institutions'].some(key=>row[key]!=null&&(!Array.isArray(row[key])
+        ||!(row[key] as unknown[]).every(item=>item&&typeof item==='object'&&!Array.isArray(item))))
+      ||['additional_info_needed','processing_modes'].some(key=>row[key]!=null&&(!Array.isArray(row[key])
+        ||!(row[key] as unknown[]).every(item=>typeof item==='string')))
+      ||(row.accreditation_time!=null&&!((typeof row.accreditation_time==='number'||typeof row.accreditation_time==='string')
+        &&/^[0-9]{1,16}(?:\.[0-9]{1,2})?$/.test(String(row.accreditation_time)))))return false;
+    try{
+      const min=row.min_allowed_amount==null?null:catalogueLimit(row.min_allowed_amount);
+      const max=row.max_allowed_amount==null?null:catalogueLimit(row.max_allowed_amount);
+      if(min!==null&&max!==null&&min>max)return false;
+    }catch{return false;}
+    seen.add(id);return true;
+  });
+}
 function parseOrder(value: unknown, credential: FinancialCredential, expected: OrderExpectation, id?: string): OrderSnapshot {
   const row = object(value), integration = object(row.integration_data,'integration_data');
   const sellerId = providerId(row.user_id,'user_id'), applicationId = providerId(integration.application_id,'integration_data.application_id');
@@ -255,7 +324,7 @@ function validatePayload(expected: OrderExpectation, allowLocalTestPayload: bool
 /** Explicit injected transport, fixed API origin, no import-time calls and no retry loop. */
 export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_TIMEOUT_MS,
   beforeRequest?: (credential: FinancialCredential) => Promise<void>, diagnostics?:FinancialDiagnostics,
-  options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot' } = {}) {
+  options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot'; observeAccreditedMethod?:boolean } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ORDERS_TIMEOUT_MS) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
   async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>,reserved?:FinancialAttempt):Promise<T>{
     await beforeRequest?.(credential);
@@ -275,7 +344,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     }
   }
   async function request(path: string, credential: FinancialCredential, facts:Record<string,unknown>,attempt:FinancialAttempt|undefined,
-    method = 'GET', body?: string, key?: string,resource:'orders'|'payment_methods'='orders'): Promise<unknown> {
+    method = 'GET', body?: string, key?: string,resource:'orders'|'payment_methods'='orders',strictUtf8=false): Promise<unknown> {
     if (!(credential instanceof FinancialCredential)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     // Also runs between cancel's identity GET and its POST; no remote request bypasses runtime scope.
     await beforeRequest?.(credential);
@@ -320,7 +389,10 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
         chunks.push(Buffer.from(chunk.value));
       }
       let parsed:unknown;
-      try{parsed=JSON.parse(Buffer.concat(chunks).toString('utf8'));}catch{facts.outcome='invalid_json';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
+      try{
+        const raw=Buffer.concat(chunks);
+        parsed=JSON.parse(strictUtf8?new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(raw):raw.toString('utf8'));
+      }catch{facts.outcome='invalid_json';throw response.ok?new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'body'):httpError();}
       if(!response.ok){Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});throw httpError();}
       // Quarantined hint only. It is NOT used for association or money unless the complete parser succeeds.
       if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))facts.candidateOrderId=(parsed as Record<string,unknown>).id;
@@ -338,36 +410,44 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     }
   }
-  async function get(credential:FinancialCredential,expected:OrderExpectation,id:string,options:InspectionDiagnosticOptions={}){
+  async function get(credential:FinancialCredential,expected:OrderExpectation,id:string,inspection:InspectionDiagnosticOptions={}){
     validateReference(credential,expected);
     if(!ORDER_ID.test(id))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     return execute(credential,'get',async(attempt,facts)=>{
-      const result=parseOrder(await request(`/${encodeURIComponent(id)}`,credential,facts,attempt),credential,expected,id);
+      const body=await request(`/${encodeURIComponent(id)}`,credential,facts,attempt);
+      const result=parseOrder(body,credential,expected,id);
+      if(options.observeAccreditedMethod&&credential.purpose==='reconciliation'){
+        const transactions=object(body).transactions;
+        result.observedPaymentMethod=observedAccreditedMethod(transactions==null?undefined:object(transactions).payments,result.transactions.payments);
+      }
       Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result),
-        options.includeOrderSummary?inspectionDiagnosticFacts(result):{});
+        inspection.includeOrderSummary?inspectionDiagnosticFacts(result):{});
       result.diagnosticAttemptId=attempt?.id;return result;
     });
   }
   return {
     /** Fixed metadata GET under prepared authority; no catalogue, credentials or arbitrary URLs escape. */
-    async readPaymentMethod(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt):Promise<void>{
+    async readPaymentMethod(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt,
+      allowAccountMoneyCatalogueAbsence=false):Promise<void>{
       if(credential.purpose!=='creation'||!isPilotPaymentMethod(method)
         ||amountInCents(amount)<=0n)throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       return execute(credential,'get',async(reserved,facts)=>{
         Object.assign(facts,{stage:'payment_methods',selectedMethodId:method.id,selectedMethodType:method.type});
-        const data=await request('',credential,facts,reserved,'GET',undefined,undefined,'payment_methods');
+        const experimental=allowAccountMoneyCatalogueAbsence&&method.type==='account_money'
+          &&amount==='100.00'&&credential.environment==='production';
+        const data=await request('',credential,facts,reserved,'GET',undefined,undefined,'payment_methods',experimental);
         if(!Array.isArray(data)||data.length>1000)throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'payment_methods.selected');
         const selected=data.filter(row=>row&&typeof row==='object'&&!Array.isArray(row)&&(row as Record<string,unknown>).id===method.id);
+        if(experimental&&selected.length===0&&facts.httpStatus===200
+          &&facts.contentType==='application/json'&&validAbsentBalanceCatalogue(data)){
+          Object.assign(facts,{outcome:'parsed',catalogueConclusion:'not_verified_absent',catalogueDecision:'experimental_absence_allowed'});
+          return;
+        }
         const row=selected.length===1?selected[0] as Record<string,unknown>:null;
         const active=!!row&&row.payment_type_id===method.type&&row.status==='active';
         let within=false;
         try{
-          const decimal=(value:unknown)=>{
-            const text=typeof value==='number'&&Number.isFinite(value)&&Math.abs(value)<=Number.MAX_SAFE_INTEGER?String(value):value;
-            if(typeof text!=='string'||!/^(0|[1-9][0-9]{0,15})(\.[0-9]{1,2})?$/.test(text))throw new Error('INVALID_LIMIT');
-            const [whole,fraction='']=text.split('.');return BigInt(whole)*100n+BigInt(fraction.padEnd(2,'0'));
-          };
-          if(row){const min=decimal(row.min_allowed_amount),max=decimal(row.max_allowed_amount),wanted=amountInCents(amount);
+          if(row){const min=catalogueLimit(row.min_allowed_amount),max=catalogueLimit(row.max_allowed_amount),wanted=amountInCents(amount);
             within=min<=max&&wanted>=min&&wanted<=max;}
         }catch{/* Missing/invalid limits never imply unlimited. */}
         Object.assign(facts,{methodActive:active,amountWithinLimits:within});

@@ -13,7 +13,9 @@ import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credent
 import { createFinancialCredentialResolver } from './credentials';
 import { createOrdersGateway,buildProductionPilotOrderPayload,orderPayloadHash } from './orders.gateway';
 import { createPetOrderDispatcher } from './orders.dispatch';
-import { recordPilotPaymentMethod } from './financial.diagnostics';
+import { createFinancialDiagnostics,recordPilotPaymentMethod } from './financial.diagnostics';
+import { createPetOrderReconciler } from './orders.reconcile';
+import { productionPilotQuotaAvailable } from './productionPilot.quota';
 
 harness();
 async function setup(t:TestContext){
@@ -144,14 +146,14 @@ test('stage A recovery: gates closing during uncertain dispatch preserve exposur
   open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,own.id)).status,'already_admitted');assert.equal(posts,1);
 });
 
-async function b2(t:TestContext,method:PilotPaymentMethod={id:'visa',type:'credit_card'}){
+async function b2(t:TestContext,method:PilotPaymentMethod={id:'visa',type:'credit_card'},amount='1.00'){
   const c=await setup(t),{f}=c;
   const env={...c.env,PET_FINANCIAL_PILOT_CREATION_ENABLED:'true',PET_FINANCIAL_PILOT_ENDS_AT:'2099-01-01T00:00:00.000Z',
-    PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:method.id,PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:method.type};
-  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
-  const original=await operation(f),payload=buildProductionPilotOrderPayload({operationId:original.id,amount:'1.00',frontendOrigin:'https://fixture.test',slug:'pelu2'});
-  const op={...original,payload};await q('UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',
-    [payload,orderPayloadHash(payload),op.id,f.localId]);
+    PET_FINANCIAL_PILOT_AMOUNT:amount,PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:method.id,PET_FINANCIAL_PILOT_PAYMENT_TYPE_ID:method.type};
+  await q('UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount=? WHERE id=?',[amount,f.localId]);
+  const original=await operation(f),payload=buildProductionPilotOrderPayload({operationId:original.id,amount,frontendOrigin:'https://fixture.test',slug:'pelu2'});
+  const op={...original,payload};await q('UPDATE pet_booking_operations SET amount=?,order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',
+    [amount,payload,orderPayloadHash(payload),op.id,f.localId]);
   const connection=await pool.getConnection();try{await recordPilotPaymentMethod(connection,f.localId,op.id,method);}finally{connection.release();}
   return {...c,env,op};
 }
@@ -310,6 +312,79 @@ test('B2 commit ACK: lost admission ACK sacrifices POST but keeps the durable ma
 
 const balanceMethod={id:'account_money',type:'account_money'} as const;
 const balanceCatalogue={id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:0.5,max_allowed_amount:100};
+
+for(const scenario of ['race','journal failure','pause during GET','payload changed during GET'] as const){
+  test(`experimental balance: durable admission with private fixtures (${scenario})`,async t=>{
+    const c=await b2(t,balanceMethod,'100.00'),{f,env,op}=c;
+    const db=scenario==='journal failure'?{...c.db,query:((sql:string,args?:unknown[])=>{
+      if(sql.includes('INSERT INTO pet_financial_attempt_events')&&args?.[1]==='result'&&args?.[2]==='get')throw new Error('SIMULATED_RESULT_FAILURE');
+      return c.db.query(sql,args);
+    }) as Pool['query']}:c.db;
+    // Inject only the runtime-selected experimental capability; policy's fixed IDs are tested offline.
+    const policy=resolvePetFinancialPolicy(env);assert.equal(policy.profile,'production_pilot');
+    const resolver=createFinancialCredentialResolver(db,credentialCipherFromEnvironment(env),f.config,
+      {exchangeAuthorizationCode:async()=>{throw new Error('AUTH_CODE_FORBIDDEN');},refreshCredentials:async()=>{throw new Error('REFRESH_FORBIDDEN');}},()=>true);
+    const diagnostics=createFinancialDiagnostics(db);
+    let gets=0,posts=0,unblock!:()=>void;
+    const barrier=new Promise<void>(resolve=>{unblock=resolve;});
+    const metadata=createOrdersGateway(async(url,init)=>{
+      assert.ok(String(url).endsWith('/payment_methods'));assert.equal(init?.method,'GET');gets++;
+      if(scenario==='race'){if(gets===2)unblock();await barrier;}
+      if(scenario==='pause during GET')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+      if(scenario==='payload changed during GET'){
+        const changed=buildProductionPilotOrderPayload({operationId:op.id,amount:'100.00',frontendOrigin:'https://alternate.fixture.test',slug:'pelu2'});
+        await q('UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=? WHERE id=? AND local_id=?',
+          [changed,orderPayloadHash(changed),op.id,f.localId]);
+      }
+      return Response.json([card]);
+    });
+    const gateway=createOrdersGateway(async(url,init)=>{
+      assert.equal(String(url),'https://api.mercadopago.com/v1/orders');assert.equal(init?.method,'POST');posts++;
+      assert.equal(init.body,op.payload);assert.ok((await state(f,op)).create_admitted_at);
+      return Response.json(response(f,op,{total_amount:'100.00',processing_mode:'manual',capture_mode:'automatic'}));
+    },5000,undefined,undefined,{payloadProfile:'production_pilot'});
+    const dispatcher=createPetOrderDispatcher(db,resolver,gateway,()=>true,diagnostics,policy.pilot,
+      {method:balanceMethod,read:metadata.readPaymentMethod,allowAccountMoneyCatalogueAbsence:true});
+    const dispatch=()=>dispatcher.dispatchCreation(f.localId,op.id);
+    if(scenario!=='race'){
+      const result=await dispatch();assert.equal(result.status,'not_admitted');assert.equal(gets,1);assert.equal(posts,0);
+      const row=await state(f,op);assert.equal(row.create_admitted_at,null);
+      if(scenario==='payload changed during GET'){
+        assert.equal(result.code,'PET_ORDER_UNAVAILABLE'); // Dispatch intentionally sanitizes pre-admission failures.
+        const events=await q<import('mysql2/promise').RowDataPacket[]>(`SELECT started.payload_hash AS start_hash,finished.payload_hash AS result_hash,
+          JSON_UNQUOTE(JSON_EXTRACT(finished.facts,'$.catalogueDecision')) AS decision FROM pet_financial_attempt_events started
+          JOIN pet_financial_attempt_events finished ON finished.attempt_id=started.attempt_id AND finished.local_id=started.local_id
+          AND finished.operation_id=started.operation_id AND finished.kind=started.kind AND finished.phase='result'
+          WHERE started.local_id=? AND started.operation_id=? AND started.kind='get' AND started.phase='started'`,[f.localId,op.id]);
+        assert.equal(events.length,1);assert.deepEqual(events[0].start_hash,orderPayloadHash(op.payload));
+        assert.deepEqual(events[0].result_hash,row.order_payload_hash);assert.notDeepEqual(events[0].start_hash,events[0].result_hash);
+        assert.equal(events[0].decision,'experimental_absence_allowed');
+      }
+      return;
+    }
+    const results=await Promise.all([dispatch(),dispatch()]);assert.equal(results.filter(result=>result.status==='ready').length,1);
+    assert.equal(posts,1);assert.equal(gets,2);assert.equal((await dispatch()).status,'already_admitted');
+    const events=await q<import('mysql2/promise').RowDataPacket[]>(`SELECT facts FROM pet_financial_attempt_events
+      WHERE local_id=? AND operation_id=? AND kind='get' AND phase='result'`,[f.localId,op.id]);
+    assert.equal(events.length,2);
+    for(const event of events){const facts=typeof event.facts==='string'?JSON.parse(event.facts):event.facts;
+      assert.equal(facts.catalogueConclusion,'not_verified_absent');assert.equal(facts.catalogueDecision,'experimental_absence_allowed');
+      assert.equal(facts.methodActive,undefined);assert.equal(facts.amountWithinLimits,undefined);}
+    await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+    const recoverGateway=createOrdersGateway(async(url,init)=>{
+      assert.ok(String(url).endsWith(`/ORD_${op.id}`));assert.equal(init?.method,'GET');
+      return Response.json(response(f,op,{total_amount:'100.00',status:'processed',status_detail:'accredited',total_paid_amount:'100.00',
+        transactions:{payments:[{id:'PAY1',status:'processed',status_detail:'accredited',amount:'100.00',paid_amount:'100.00',
+          payment_method:{id:'account_money',type:'account_money',token:'PRIVATE_SENTINEL'}}],refunds:[],chargebacks:[]}}));
+    },5000,undefined,undefined,{observeAccreditedMethod:true});
+    const recovery=createPetOrderReconciler({db,resolver,gateway:recoverGateway,scope:policy.scope,dispatcher:{dispatchCreation:async()=>({status:'disabled'})}});
+    await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+    assert.equal((await recovery.runOperation(f.localId,op.id)).status,'processed');
+    const row=await state(f,op);assert.equal(row.payment_state,'paid');assert.equal(row.estado,'activo');
+    assert.equal(row.financial_evidence.observedPaymentMethod,'account_money');assert.ok(!JSON.stringify(row.financial_evidence).includes('PRIVATE_SENTINEL'));
+    assert.equal(await productionPilotQuotaAvailable(db,f.localId,10),true);
+  });
+}
 test('account money runtime: pin and result persist exact balance type; one unchanged Order needs full evidence to confirm',async t=>{
   const {f,env,db,op}=await b2(t,balanceMethod);let posts=0,gets=0,phase=0;
   const runtime=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{

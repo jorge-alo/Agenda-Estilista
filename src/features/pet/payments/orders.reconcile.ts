@@ -374,6 +374,10 @@ export function createPetOrderReconciler(input: {
       }
       let safeEvidence=assessment.incomplete||contradictsHistory
         ? retainEvidence(row.financial_evidence,assessment.safeEvidence):assessment.safeEvidence;
+      if(snapshot.observedPaymentMethod&&assessment.paymentState==='paid'&&!assessment.review&&!assessment.open
+        &&assessment.accredited===cents(row.amount)&&assessment.refunded===0n){
+        safeEvidence=JSON.stringify({...financialEvidenceObject(safeEvidence),observedPaymentMethod:snapshot.observedPaymentMethod});
+      }
       const navigationAllowed=allowed&&assessment.awaitingPayer===true&&assessment.review===null;
       if(b1)safeEvidence=withInitialNavigation(safeEvidence,navigationAllowed,row.financial_evidence);
       const financialMismatch=assessment.review==='FINANCIAL_MISMATCH';

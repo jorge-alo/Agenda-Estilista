@@ -54,6 +54,8 @@ function summary(value:unknown):Record<string,unknown>|null{
   if(typeof data.initialNavigation==='string'&&['awaiting_payer','blocked'].includes(data.initialNavigation))result.initialNavigation=data.initialNavigation;
   const latest=data.lastObservation&&typeof data.lastObservation==='object'&&!Array.isArray(data.lastObservation)
     ?data.lastObservation as Record<string,unknown>:data;
+  if(latest===data&&(data.observedPaymentMethod==='account_money'||data.observedPaymentMethod==='other'
+    ||data.observedPaymentMethod==='indeterminate'))result.observedPaymentMethod=data.observedPaymentMethod;
   const presence=latest.evidencePresence;
   if(presence&&typeof presence==='object'&&!Array.isArray(presence)){
     const safe:Record<string,boolean>={};

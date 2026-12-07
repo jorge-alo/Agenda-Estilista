@@ -41,10 +41,14 @@ export function resolvePilotPaymentMethod(env:Environment):PilotPaymentMethod{
   if(!isPilotPaymentMethod(method))throw new PetFinancialConfigurationError();
   return Object.freeze(method);
 }
+export function isAccountMoneyExperimentCohort(pilot:ProductionPilotContract):boolean{
+  return pilot.localId===8&&pilot.clienteId===15&&pilot.bindingId===1&&pilot.slug==='pelu2'&&pilot.amount==='100.00';
+}
 export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
   | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>
   | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: boolean;
-      scope: FinancialOperationScope; pilot: ProductionPilotContract; paymentMethod:PilotPaymentMethod|null;predeploy: 'operator_authorization_required' }>
+      scope: FinancialOperationScope; pilot: ProductionPilotContract; paymentMethod:PilotPaymentMethod|null;
+      allowAccountMoneyCatalogueAbsence:boolean;predeploy: 'operator_authorization_required' }>
   | Readonly<{ profile: 'reconciliation'; executionEnabled: true; creationEnabled: false; scope: FinancialOperationScope }>;
 
 export class PetFinancialConfigurationError extends Error {
@@ -117,6 +121,8 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
     }
     return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:creation==='true',
       predeploy:'operator_authorization_required',paymentMethod,pilot,
+      allowAccountMoneyCatalogueAbsence:env.PET_FINANCIAL_PILOT_ALLOW_ACCOUNT_MONEY_CATALOG_ABSENCE==='true'
+        &&paymentMethod?.type==='account_money'&&isAccountMoneyExperimentCohort(pilot),
       scope:Object.freeze({applicationId:pilot.applicationId,environment:'production' as const,
         local:Object.freeze({localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId}),
         pilot:Object.freeze({clienteId:pilot.clienteId,slug:pilot.slug,amount:pilot.amount})})});

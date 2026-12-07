@@ -5,6 +5,7 @@ import { FinancialCredential } from './credentials';
 import { buildLocalTestOrderPayload, buildOrderPayload, buildProductionPilotOrderPayload,createOrdersGateway, orderPayloadHash, OrdersGatewayError,
   isProductionPilotOrderPayload,isAwaitingPayerObservation,hasVerifiedUnpaidEvidence,initialNavigationHistoryAllows,withInitialNavigation } from './orders.gateway';
 import { diagnosticFacts } from './financial.diagnostics';
+import { assessOrder } from './orders.reconcile';
 
 beforeEach(t => {
   if (!('mock' in t)) throw new Error('FINANCIAL_MOCK_UNAVAILABLE');
@@ -19,6 +20,104 @@ function sample() {
   return {id,payload,credential,expected,row};
 }
 const code=(value:string)=>(e:unknown)=>e instanceof OrdersGatewayError&&e.code===value&&!('cause'in e);
+
+test('experimental balance: only strict HTTP 200 catalogue absence produces an auditable exception',async()=>{
+  const f=sample(),balance={id:'account_money',type:'account_money'} as const;
+  const credential=new FinancialCredential(8,f.id,'creation','123','production',2,1,'456',1,'2099-01-01T00:00:00.000Z','fixture-only');
+  const card={id:'visa',payment_type_id:'credit_card',status:'active',name:'PRIVATE_SENTINEL'};
+  const listed={id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:1,max_allowed_amount:100};
+  let result:Record<string,unknown>={};
+  const attempt={id:randomUUID(),record:async(phase:string,facts:Record<string,unknown>)=>{if(phase==='result')result=diagnosticFacts(facts);}};
+  const read=(response:Response,allow=true,cred=credential,amount='100.00')=>createOrdersGateway(async()=>response)
+    .readPaymentMethod(cred,balance,amount,attempt,allow);
+  await read(Response.json([card]));
+  assert.equal(result.catalogueConclusion,'not_verified_absent');assert.equal(result.catalogueDecision,'experimental_absence_allowed');
+  assert.equal(result.httpStatus,200);assert.equal(result.methodActive,undefined);assert.equal(result.amountWithinLimits,undefined);
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
+  const malformed=Buffer.from(JSON.stringify([card]));
+  malformed[malformed.indexOf('PRIVATE_SENTINEL')]=0xff;
+  await assert.rejects(read(new Response(malformed,{headers:{'Content-Type':'application/json'}})),code('PET_ORDER_INVALID_RESPONSE'));
+  assert.equal(result.catalogueDecision,undefined);
+  await assert.rejects(read(Response.json([{...card,min_allowed_amount:'10.01',max_allowed_amount:10}])),code('PET_ORDER_INVALID_RESPONSE'));
+  assert.equal(result.catalogueDecision,undefined);
+  await read(Response.json([card,listed]));assert.equal(result.methodActive,true);assert.equal(result.amountWithinLimits,true);
+  assert.equal(result.catalogueDecision,undefined);
+  for(const body of [[],{},[null],[card,{id:'broken'}],[card,card],[{...card,settings:'invalid'}],
+    [{...card,not_allowed_types:['account_money']}],[{...card,settings:[{not_allowed_types:['account_money']}]}],
+    [{...card,payment_type_id:'account_money'}],[{...card,id:'Account_Money'}],
+    [listed,listed],[{...listed,payment_type_id:'credit_card'}],[{...listed,status:'inactive'}],
+    [{...listed,max_allowed_amount:99}],[{...listed,min_allowed_amount:null}]]){
+    await assert.rejects(read(Response.json(body)),code('PET_ORDER_INVALID_RESPONSE'));assert.equal(result.catalogueDecision,undefined);
+  }
+  for(const status of [201,206,400,401,403,429,500]){
+    await assert.rejects(read(Response.json([card],{status})));assert.equal(result.catalogueDecision,undefined);
+  }
+  await assert.rejects(read(Response.json([card]),false));
+  await assert.rejects(read(Response.json([card]),true,f.credential));
+  await assert.rejects(read(Response.json([card]),true,credential,'99.99'));
+  await assert.rejects(read(new Response('{',{headers:{'Content-Type':'application/json'}})));
+  await assert.rejects(read(new Response(JSON.stringify([card]))));
+  await assert.rejects(createOrdersGateway(async()=>new Promise<Response>(()=>{}),10)
+    .readPaymentMethod(credential,balance,'100.00',attempt,true),code('PET_ORDER_TIMEOUT'));
+});
+
+test('experimental balance: verified GET observes credited payments only and keeps raw methods out of snapshots',async()=>{
+  const f=sample(),credential=new FinancialCredential(8,f.id,'reconciliation','123','production',2,1,'456',1,
+    '2099-01-01T00:00:00.000Z','fixture-only');
+  const paid={id:'PAY1',status:'processed',status_detail:'accredited',amount:'12.34',paid_amount:'12.34'};
+  const balance={id:'account_money',type:'account_money',token:'PRIVATE_SENTINEL'},card={id:'visa',type:'credit_card'};
+  for(const [payments,expected] of [[[{...paid,payment_method:balance},{id:'PAY2',status:'rejected',payment_method:card}],'account_money'],
+    [[{...paid,payment_method:card}],'other'],[[paid],'indeterminate'],[[{...paid,payment_method:JSON.stringify(balance)}],'indeterminate'],
+    [[{...paid,payment_method:{...balance,type:'wallet'}}],'indeterminate'],
+    [[{...paid,payment_method:balance},{...paid,id:'PAY2',payment_method:card}],'indeterminate'],
+    [[{...paid,payment_method:balance},{id:'PAY2',status:'canceled',status_detail:'pending_capture'}],'indeterminate']] as const){
+    const gateway=createOrdersGateway(async()=>Response.json({...f.row,transactions:{payments,refunds:[],chargebacks:[]}}),
+      5000,undefined,undefined,{observeAccreditedMethod:true});
+    const snapshot=await gateway.get(credential,f.expected,f.row.id);
+    assert.equal(snapshot.observedPaymentMethod,expected);assert.ok(!JSON.stringify(snapshot).includes('PRIVATE_SENTINEL'));
+  }
+  const foreign=createOrdersGateway(async()=>Response.json({...f.row,user_id:'777'}),5000,undefined,undefined,{observeAccreditedMethod:true});
+  await assert.rejects(foreign.get(credential,f.expected,f.row.id),code('PET_ORDER_IDENTITY_MISMATCH'));
+});
+
+test('experimental balance: an additional attempt must be coherently terminal and unpaid to confirm balance',async t=>{
+  const f=sample(),credential=new FinancialCredential(8,f.id,'reconciliation','123','production',2,1,'456',1,
+    '2099-01-01T00:00:00.000Z','fixture-only');
+  const cases=[
+    ['rejection without optional detail',{status:'rejected'},'account_money'],
+    ['issuer rejection',{status:'rejected',status_detail:'rejected_by_issuer',paid_amount:'0.00'},'account_money'],
+    ['known card rejection',{status:'rejected',status_detail:'cc_rejected_bad_filled_security_code'},'account_money'],
+    ['cancellation',{status:'canceled',status_detail:'cancelled',refunded_amount:'0'},'account_money'],
+    ['expiration',{status:'cancelled',status_detail:'expired'},'account_money'],
+    ['rejected but accredited',{status:'rejected',status_detail:'accredited',paid_amount:'0.00'},'indeterminate'],
+    ['rejected but awaiting capture',{status:'rejected',status_detail:'waiting_capture',paid_amount:'0.00'},'indeterminate'],
+    ['canceled but pending capture',{status:'canceled',status_detail:'pending_capture'},'indeterminate'],
+    ['canceled but under review',{status:'cancelled',status_detail:'pending_review_manual'},'indeterminate'],
+    ['canceled but refunded',{status:'canceled',status_detail:'refunded'},'indeterminate'],
+    ['canceled with rejection detail',{status:'cancelled',status_detail:'rejected_by_issuer'},'indeterminate'],
+    ['unknown explicit detail',{status:'rejected',status_detail:'new_provider_state'},'indeterminate'],
+    ['unknown rejection code',{status:'rejected',status_detail:'cc_rejected_new_reason'},'indeterminate'],
+    ['unknown status',{status:'new_provider_state',status_detail:'rejected_by_issuer'},'indeterminate'],
+    ['rejected with money paid',{status:'rejected',status_detail:'rejected_by_issuer',paid_amount:'0.01'},'indeterminate'],
+    ['canceled with money refunded',{status:'canceled',status_detail:'canceled',refunded_amount:'0.01'},'indeterminate'],
+  ] as const;
+  for(const [name,attempt,expected] of cases)await t.test(name,async()=>{
+    const gateway=createOrdersGateway(async()=>Response.json({...f.row,status:'processed',status_detail:'accredited',
+      total_paid_amount:'12.34',transactions:{payments:[
+        {id:'PAY1',status:'processed',status_detail:'accredited',amount:'12.34',paid_amount:'12.34',
+          payment_method:{id:'account_money',type:'account_money'}},
+        {id:'PAY2',...attempt,payment_method:{id:'visa',type:'credit_card'}},
+      ],refunds:[],chargebacks:[]}}),5000,undefined,undefined,{observeAccreditedMethod:true});
+    const snapshot=await gateway.get(credential,f.expected,f.row.id);
+    assert.equal(snapshot.observedPaymentMethod,expected);
+    // The two reported contradictions affect attribution only, not monetary assessment.
+    if('status_detail'in attempt&&(attempt.status_detail==='accredited'||attempt.status_detail==='waiting_capture')){
+      const assessment=assessOrder(snapshot,f.expected.amount);
+      assert.equal(assessment.paymentState,'paid');assert.equal(assessment.accredited,1234n);
+      assert.equal(assessment.review,null);assert.equal(assessment.open,false);
+    }
+  });
+});
 
 test('Orders: exact canonical bytes/key, URLs without identity and deferred-method restriction; no SDK retry or raw payer output',async()=>{
   const f=sample(), key=randomUUID(); let calls=0;

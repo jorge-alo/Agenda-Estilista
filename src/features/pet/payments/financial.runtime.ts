@@ -7,7 +7,7 @@ import { createFinancialCredentialResolver, type FinancialCredential } from './c
 import { createPetOrderDispatcher } from './orders.dispatch';
 import { createOrdersGateway, OrdersGatewayError } from './orders.gateway';
 import { createPetOrderReconciler } from './orders.reconcile';
-import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, PetFinancialConfigurationError, type FinancialOperationScope } from './financial.policy';
+import { financialScopeFilter, isAccountMoneyExperimentCohort, matchesFinancialScope, resolvePetFinancialPolicy, PetFinancialConfigurationError, type FinancialOperationScope } from './financial.policy';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResult } from './orders.inspection';
@@ -110,7 +110,8 @@ export function createPetFinancialRuntime(input: {
   const diagnostics=createFinancialDiagnostics(input.db);
   const gateway = createOrdersGateway(transport, 5000, check, diagnostics,
     { allowLocalTestPayload: policy.profile === 'local_test' && policy.creationEnabled,
-      ...(policy.profile==='production_pilot'?{payloadProfile:'production_pilot' as const}:{}) });
+      ...(policy.profile==='production_pilot'?{payloadProfile:'production_pilot' as const,
+        observeAccreditedMethod:isAccountMoneyExperimentCohort(policy.pilot)}:{}) });
   const metadataTransport:typeof fetch=async(url,init)=>{
     if(init?.method!=='GET'||String(url)!=='https://api.mercadopago.com/v1/payment_methods')throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
     return transport(url,init);
@@ -119,7 +120,8 @@ export function createPetFinancialRuntime(input: {
     if(credential.purpose!=='creation'||!await authorizePrepared(credential.localId,credential.operationId))throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
   },diagnostics);
   const preflight=policy.profile==='production_pilot'&&policy.creationEnabled&&policy.paymentMethod
-    ?{method:policy.paymentMethod,read:metadataGateway.readPaymentMethod}:undefined;
+    ?{method:policy.paymentMethod,read:metadataGateway.readPaymentMethod,
+      allowAccountMoneyCatalogueAbsence:policy.allowAccountMoneyCatalogueAbsence}:undefined;
   const dispatcher = createPetOrderDispatcher(input.db, resolver, gateway, creationReady,diagnostics,
     policy.profile==='production_pilot'?policy.pilot:undefined,preflight);
   // Existing exposure must remain recoverable with creation OFF; recovery must never create a prepared Order.
