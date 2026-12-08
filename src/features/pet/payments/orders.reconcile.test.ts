@@ -466,8 +466,9 @@ async function b1Due(context:Awaited<ReturnType<typeof b1Fixture>>){
 }
 function navigation(row:RowDataPacket){return financialEvidenceObject(row.financial_evidence)?.initialNavigation;}
 
-test('B1 persistence: repeated created observations await buyer without inventing money, review or deadlines',async()=>{
-  const c=await b1Fixture(),before=await state(c.f,c.op),worker=b1Worker(c,async()=>({checkout_url:undefined}));
+test('B1 persistence: partial created reads keep the associated link without inventing money, review or deadlines',async()=>{
+  const c=await b1Fixture(),before=await state(c.f,c.op),worker=b1Worker(c,async()=>({checkout_url:undefined,
+    status_detail:undefined,processing_mode:undefined,capture_mode:undefined,transactions:{future_field:[]}}));
   for(let i=0;i<2;i++){
     await b1Due(c);await worker.runCycle();const row=await state(c.f,c.op);
     assert.equal(navigation(row),'awaiting_payer');assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');
@@ -480,14 +481,158 @@ test('B1 persistence: repeated created observations await buyer without inventin
   }
 });
 
-for(const activity of ['processing','positive_incomplete','pending_transaction','unknown_shape'] as const){
+test('B1 recovery: live clean association can obtain a previously missing URL; historical rejection cannot',async()=>{
+  for(const prior of ['uncertain','rejected']){
+    const c=await b1Fixture();
+    await q(`UPDATE pet_booking_operations SET checkout_state=?,checkout_url=NULL,
+      financial_evidence=JSON_OBJECT('initialNavigation','awaiting_payer') WHERE id=? AND local_id=?`,[prior,c.op.id,c.f.localId]);
+    const worker=b1Worker(c,async()=>({status_detail:undefined}));
+    assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+    const row=await state(c.f,c.op);assert.equal(row.order_id,`ORD_${c.op.id}`);assert.equal(row.payment_state,'none');
+    assert.equal(navigation(row),prior==='uncertain'?'awaiting_payer':'blocked');
+    assert.equal(row.checkout_state,prior==='uncertain'?'ready':'rejected');
+    assert.equal(row.checkout_url,prior==='uncertain'?response(c.f,c.op).checkout_url:null);
+  }
+});
+
+for(const dated of [true,false])test(`B1 rework: undated GET only fills a missing URL (prior date: ${dated})`,async()=>{
+  const c=await b1Fixture(),date=dated?new Date().toISOString():undefined,original=response(c.f,c.op).checkout_url;
+  await q(`UPDATE pet_booking_operations SET checkout_state='uncertain',checkout_url=NULL WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
+  let reply:Record<string,unknown>={last_updated_date:date,checkout_url:undefined};
+  const worker=b1Worker(c,async()=>reply);
+  const run=async()=>{await b1Due(c);assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');return state(c.f,c.op);};
+  const before=await run();assert.equal(before.provider_updated_at!==null,dated);assert.equal(before.checkout_url,null);
+  reply={checkout_url:original,status_detail:undefined,total_paid_amount:'0.00',transactions:emptyEvidence};
+  const after=await run();assert.equal(after.checkout_url,original);assert.equal(after.checkout_state,'ready');
+  for(const key of ['financial_evidence','provider_updated_at','provider_status','provider_status_detail','verified_at',
+    'payment_state','accredited_amount','refunded_amount','requires_review','estado','expires_at','order_id','reconcile_generation']){
+    assert.deepEqual(after[key],before[key],key);
+  }
+  assert.equal(after.claim_id,null);assert.ok(after.next_reconcile_at);
+  reply={checkout_url:`${original}-other`};assert.equal((await run()).checkout_url,original);
+});
+
+for(const reason of ['REMOTE_UNCERTAIN','CREDENTIAL_UNAVAILABLE','UNKNOWN_PROVIDER_STATE'] as const)
+for(const missingUrl of [true,false]){
+  test(`B1 rework: undated compatible GET resolves ${reason} without financial mutation (URL ${missingUrl?'missing':'present'})`,async()=>{
+    const c=await b1Fixture(),at=new Date(Date.now()-60000).toISOString(),original=response(c.f,c.op).checkout_url;
+    const verified=JSON.stringify({initialNavigation:'awaiting_payer',order:{id:`ORD_${c.op.id}`,status:'created',status_detail:null,
+      total_amount:'1.00',total_paid_amount:null,currency:'ARS',updated_at:at,processing_mode:'manual',capture_mode:'automatic'},
+      evidencePresence:{payments:false,refunds:false,chargebacks:false},payments:[],refunds:[],chargebacks:[]});
+    await q(`UPDATE pet_booking_operations SET provider_status='created',provider_status_detail=NULL,provider_updated_at=?,
+      verified_at=UTC_TIMESTAMP(3),requires_review=1,review_reason=?,review_opened_at=UTC_TIMESTAMP(3),
+      last_error_code='PET_ORDER_INVALID_RESPONSE',checkout_state=?,checkout_url=?,financial_evidence=CAST(? AS JSON),
+      next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+      [at.slice(0,23).replace('T',' '),reason,missingUrl?'uncertain':'ready',missingUrl?null:original,verified,c.op.id,c.f.localId]);
+    const before=await state(c.f,c.op);
+    const worker=b1Worker(c,async()=>({checkout_url:original,status_detail:undefined}));
+    assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+    const row=await state(c.f,c.op);
+    for(const key of ['financial_evidence','provider_status','provider_status_detail','provider_updated_at','verified_at',
+      'payment_state','accredited_amount','refunded_amount','order_id','estado','expires_at'])assert.deepEqual(row[key],before[key],key);
+    assert.equal(row.requires_review,0);assert.equal(row.review_reason,null);assert.equal(row.review_opened_at,null);
+    assert.ok(row.review_resolved_at);assert.equal(row.review_acknowledged_at,null);assert.equal(row.review_actor_user_id,null);
+    assert.equal(row.last_error_code,null);assert.equal(row.checkout_url,original);assert.equal(row.checkout_state,'ready');
+    assert.equal(row.claim_id,null);assert.ok(row.next_reconcile_at);
+  });
+}
+
+for(const reason of ['PAYMENT_LATE','FINANCIAL_MISMATCH','DISPUTED','PARTIAL_REFUND'] as const){
+  test(`B1 rework: undated compatible GET cannot resolve ${reason}`,async()=>{
+    const c=await b1Fixture(),at=new Date(Date.now()-60000).toISOString();
+    await q(`UPDATE pet_booking_operations SET provider_status='created',provider_updated_at=?,verified_at=UTC_TIMESTAMP(3),
+      requires_review=1,review_reason=?,review_opened_at=UTC_TIMESTAMP(3),checkout_state='uncertain',checkout_url=NULL,
+      next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+      [at.slice(0,23).replace('T',' '),reason,c.op.id,c.f.localId]);
+    const before=await state(c.f,c.op);
+    const worker=b1Worker(c,async()=>({checkout_url:response(c.f,c.op).checkout_url,status_detail:undefined}));
+    assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+    const row=await state(c.f,c.op);
+    assert.equal(row.requires_review,1);assert.equal(row.review_reason,reason);assert.equal(row.checkout_url,null);
+    assert.equal(row.checkout_state,'uncertain');assert.deepEqual(row.provider_updated_at,before.provider_updated_at);
+    assert.deepEqual(row.financial_evidence,before.financial_evidence);assert.ok(row.next_reconcile_at);
+  });
+}
+
+test('B1 rework: undated compatible GET cannot resolve UNKNOWN_PROVIDER_STATE across an identity conflict',async()=>{
+  const c=await b1Fixture(),at=new Date(Date.now()-60000).toISOString();
+  await q(`UPDATE pet_booking_operations SET provider_status='created',provider_updated_at=?,verified_at=UTC_TIMESTAMP(3),
+    requires_review=1,review_reason='UNKNOWN_PROVIDER_STATE',review_opened_at=UTC_TIMESTAMP(3),checkout_state='uncertain',
+    checkout_url=NULL,next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+    [at.slice(0,23).replace('T',' '),c.op.id,c.f.localId]);
+  const before=await state(c.f,c.op);
+  const worker=b1Worker(c,async()=>({id:`ORD_${randomUUID()}`,checkout_url:response(c.f,c.op).checkout_url,status_detail:undefined}));
+  assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+  const row=await state(c.f,c.op);
+  assert.equal(row.requires_review,1);assert.equal(row.review_reason,'FINANCIAL_MISMATCH');
+  assert.equal(row.last_error_code,'PET_ORDER_IDENTITY_MISMATCH');assert.equal(row.checkout_url,null);
+  assert.notEqual(row.checkout_state,'ready');assert.equal(row.order_id,before.order_id);
+  assert.deepEqual(row.provider_updated_at,before.provider_updated_at);assert.deepEqual(row.financial_evidence,before.financial_evidence);
+});
+
+test('B1 rework: undated GET cannot resolve UNKNOWN_PROVIDER_STATE across contradictory financial activity',async()=>{
+  const c=await b1Fixture(),at=new Date(Date.now()-60000).toISOString();
+  await q(`UPDATE pet_booking_operations SET provider_status='created',provider_updated_at=?,verified_at=UTC_TIMESTAMP(3),
+    requires_review=1,review_reason='UNKNOWN_PROVIDER_STATE',review_opened_at=UTC_TIMESTAMP(3),checkout_state='uncertain',
+    checkout_url=NULL,next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+    [at.slice(0,23).replace('T',' '),c.op.id,c.f.localId]);
+  const before=await state(c.f,c.op);
+  const worker=b1Worker(c,async()=>({total_paid_amount:'0.25',checkout_url:response(c.f,c.op).checkout_url,status_detail:undefined}));
+  assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+  const row=await state(c.f,c.op);
+  assert.equal(row.requires_review,1);assert.equal(row.review_reason,'UNKNOWN_PROVIDER_STATE');
+  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.notEqual(row.checkout_state,'ready');
+  assert.deepEqual(row.provider_updated_at,before.provider_updated_at);
+  assert.notDeepEqual(row.financial_evidence,before.financial_evidence);
+  assert.ok(financialEvidenceObject(row.financial_evidence)?.lastObservation);
+});
+
+for(const fence of ['older','generation','lost_claim','different_order','blocked','expired'] as const){
+  test(`B1 rework: URL recovery cannot bypass ${fence}`,async()=>{
+    const c=await b1Fixture(fence==='expired'?-1:900),now=Date.now(),otherClaim=randomUUID();
+    await q(`UPDATE pet_booking_operations SET checkout_state='uncertain',checkout_url=NULL,
+      provider_status='created',provider_updated_at=?,financial_evidence=JSON_OBJECT('initialNavigation',?) WHERE id=? AND local_id=?`,
+    [new Date(now).toISOString().slice(0,23).replace('T',' '),fence==='blocked'?'blocked':'awaiting_payer',c.op.id,c.f.localId]);
+    const before=await state(c.f,c.op);
+    if(fence==='different_order')await q(`UPDATE pet_booking_operations SET checkout_state='ready',checkout_url=?
+      WHERE id=? AND local_id=?`,[response(c.f,c.op).checkout_url,c.op.id,c.f.localId]);
+    let first=true;
+    const worker=b1Worker(c,async()=>{
+      if(!first)return {checkout_url:undefined,last_updated_date:new Date(now+1000).toISOString()};
+      first=false;
+      if(fence==='generation')await q('UPDATE pet_booking_operations SET reconcile_generation=reconcile_generation+1 WHERE id=? AND local_id=?',[c.op.id,c.f.localId]);
+      if(fence==='lost_claim')await q(`UPDATE pet_booking_operations SET claim_id=? WHERE id=? AND local_id=?`,[otherClaim,c.op.id,c.f.localId]);
+      return {status_detail:undefined,
+        ...(fence==='older'?{last_updated_date:new Date(now-1000).toISOString()}:{}),
+        ...(fence==='different_order'?{id:`ORD_${randomUUID()}`}:{})};
+    });
+    assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+    const row=await state(c.f,c.op);
+    if(fence==='different_order'){
+      assert.equal(row.checkout_url,response(c.f,c.op).checkout_url);assert.equal(row.checkout_state,'ready');
+      assert.deepEqual(row.financial_evidence,before.financial_evidence);assert.equal(row.review_reason,'FINANCIAL_MISMATCH');
+      assert.equal(row.last_error_code,'PET_ORDER_IDENTITY_MISMATCH');
+    }else{assert.equal(row.checkout_url,null);assert.notEqual(row.checkout_state,'ready');}
+    assert.equal(row.order_id,before.order_id);assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');
+    assert.deepEqual(row.provider_updated_at,before.provider_updated_at);
+    if(fence==='lost_claim')assert.equal(row.claim_id,otherClaim);
+    if(fence==='blocked')assert.equal(navigation(row),'blocked');
+    if(fence==='different_order'){
+      await b1Due(c);assert.equal((await worker.runOperation(c.f.localId,c.op.id)).status,'processed');
+      const reread=await state(c.f,c.op);assert.equal(reread.checkout_url,row.checkout_url);
+      assert.equal(navigation(reread),'awaiting_payer');assert.equal(reread.review_reason,'FINANCIAL_MISMATCH');
+    }
+  });
+}
+
+for(const activity of ['processing','positive_incomplete','pending_transaction','contradictory_detail'] as const){
   test(`B1 persistence: ${activity} permanently blocks navigation across later created and cleared technical review`,async()=>{
     const c=await b1Fixture();let reply:Record<string,unknown>={};
     const worker=b1Worker(c,async()=>reply);await worker.runCycle();assert.equal(navigation(await state(c.f,c.op)),'awaiting_payer');
     reply=activity==='processing'?{status:'processing',status_detail:'in_process',total_paid_amount:'0.00',transactions:emptyEvidence}
       :activity==='positive_incomplete'?{total_paid_amount:'0.25',transactions:{payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'0.25'}]}}
       :activity==='pending_transaction'?{total_paid_amount:'0.00',transactions:{...emptyEvidence,payments:[{id:'p1',status:'pending'}]}}
-      :{transactions:{unknown_financial_activity:[]}};
+       :{status_detail:'expired'};
     await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
     assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.notEqual(row.checkout_state,'ready');assert.ok(row.next_reconcile_at);
     for(const later of [{},{total_paid_amount:'0.00',transactions:emptyEvidence}]){
@@ -499,27 +644,45 @@ for(const activity of ['processing','positive_incomplete','pending_transaction',
 }
 
 for(const reason of ['CREDENTIAL_UNAVAILABLE','PAYMENT_LATE','PARTIAL_REFUND','DISPUTED','FINANCIAL_MISMATCH'] as const){
-  test(`B1 history: preexisting ${reason} cannot obtain initial navigation`,async()=>{
+  test(`B1 history: ${reason} alone is not an irreversible navigation block`,async()=>{
     const c=await b1Fixture();
     await q(`UPDATE pet_booking_operations SET requires_review=1,review_reason=?,review_opened_at=UTC_TIMESTAMP(3)
       WHERE id=? AND local_id=?`,[reason,c.op.id,c.f.localId]);
     const worker=b1Worker(c,async()=>({}));await worker.runCycle();
-    let row=await state(c.f,c.op);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.equal(row.requires_review,1);
-    // Fixture-only simulation of clearing all flags/dates; the persisted latch must be independent.
-    await q(`UPDATE pet_booking_operations SET requires_review=0,review_reason=NULL,review_opened_at=NULL,review_acknowledged_at=NULL,
-      review_resolved_at=NULL,next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
-    await worker.runCycle();row=await state(c.f,c.op);assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);
+    const row=await state(c.f,c.op);assert.equal(navigation(row),'awaiting_payer');assert.ok(row.checkout_url);
+    assert.equal(row.review_reason,reason==='CREDENTIAL_UNAVAILABLE'?null:reason);assert.equal(row.payment_state,'none');
   });
 }
 
-test('B1 history: malformed observation closes navigation before any later valid created response',async()=>{
-  const c=await b1Fixture();let bad=false;
-  const worker=b1Worker(c,async()=>bad?{total_paid_amount:'PRIVATE_INVALID'}:{});
-  await worker.runCycle();bad=true;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
-  assert.equal(navigation(row),'blocked');assert.equal(row.last_error_code,'PET_ORDER_INVALID_RESPONSE');assert.equal(row.checkout_url,null);
-  bad=false;await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
-  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
-});
+for(const failure of ['malformed_amount','foreign_id_before_parse','transport'] as const){
+  test(`B1 parser isolation: GET ${failure} preserves navigation and recovers on a valid read`,async()=>{
+    const c=await b1Fixture();let bad=false;
+    const worker=b1Worker(c,async()=>{
+      if(!bad)return {checkout_url:undefined,status_detail:undefined};
+      if(failure==='transport')throw new Error('LOCAL_TRANSPORT_FAILURE');
+      return failure==='malformed_amount'?{total_paid_amount:'PRIVATE_INVALID'}:{id:`ORD_${randomUUID()}`,integration_data:null};
+    });
+    await worker.runCycle();
+    await q(`UPDATE pet_booking_operations SET create_admitted_at=TIMESTAMPADD(SECOND,-90,UTC_TIMESTAMP(3))
+      WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
+    const before=await state(c.f,c.op);assert.equal(navigation(before),'awaiting_payer');assert.ok(before.checkout_url);
+    bad=true;await b1Due(c);await worker.runCycle();let row=await state(c.f,c.op);
+    for(const key of ['order_id','checkout_url','checkout_state','financial_evidence','verified_at','payment_state','accredited_amount','estado']){
+      assert.deepEqual(row[key],before[key],key);
+    }
+    assert.equal(row.last_error_code,failure==='transport'?'PET_ORDER_UNAVAILABLE':'PET_ORDER_INVALID_RESPONSE');
+    assert.equal(row.review_reason,failure==='transport'?'REMOTE_UNCERTAIN':'UNKNOWN_PROVIDER_STATE');
+    assert.equal(row.requires_review,1);assert.equal(row.claim_id,null);assert.ok(row.next_reconcile_at);
+    bad=false;
+    for(let i=0;i<2;i++){
+      await b1Due(c);await worker.runCycle();row=await state(c.f,c.op);
+      assert.equal(navigation(row),'awaiting_payer');assert.equal(row.checkout_url,before.checkout_url);
+      assert.equal(row.checkout_state,'ready');assert.equal(row.requires_review,0);assert.equal(row.review_reason,null);
+      assert.equal(row.review_opened_at,null);
+      assert.equal(row.payment_state,'none');assert.equal(row.estado,'pendiente_pago');assert.ok(row.next_reconcile_at);
+    }
+  });
+}
 
 for(const fence of ['generation','remote_time','lost_claim'] as const){
   test(`B1 fences: activity discarded by ${fence} still closes navigation without applying money or stealing claims`,async()=>{
@@ -550,11 +713,13 @@ for(const fence of ['generation','remote_time','lost_claim'] as const){
 
 test('B1 recovery: a composition without pilot permission cannot erase the latch or acquire initial navigation',async()=>{
   const c=await b1Fixture(),scoped=b1Worker(c,async()=>({}));await scoped.runCycle();
-  assert.equal(navigation(await state(c.f,c.op)),'awaiting_payer');
+  await q(`UPDATE pet_booking_operations SET checkout_state='uncertain',checkout_url=NULL WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
   const legacy=b1Worker(c,async()=>({total_paid_amount:'0.00',transactions:emptyEvidence}),false);
   await b1Due(c);await legacy.runCycle();const row=await state(c.f,c.op);
-  assert.equal(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
-  await b1Due(c);await scoped.runCycle();assert.equal((await state(c.f,c.op)).checkout_url,null);
+  assert.notEqual(navigation(row),'blocked');assert.equal(row.checkout_url,null);assert.ok(row.next_reconcile_at);
+  await b1Due(c);await scoped.runCycle();assert.equal((await state(c.f,c.op)).checkout_url,response(c.f,c.op).checkout_url);
+  await q(`UPDATE pet_booking_operations SET checkout_state='rejected',checkout_url=NULL WHERE id=? AND local_id=?`,[c.op.id,c.f.localId]);
+  await b1Due(c);await legacy.runCycle();assert.equal(navigation(await state(c.f,c.op)),'blocked');
 });
 
 test('B1 money: only complete accreditation still confirms; missing financial fields after processing stay in review',async()=>{

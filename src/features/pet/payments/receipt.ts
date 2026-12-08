@@ -15,6 +15,7 @@ export interface BookingOperationReceipt {
 export interface ReceiptRow extends RowDataPacket {
   id:string;turno_id:number;request_payload_hash:Buffer;deposit_required:number;amount:string;currency:string;
   checkout_state:string;payment_state:PaymentStatus;checkout_url:string|null;last_error_code:string|null;
+  order_id:string|null;initial_navigation:string|null;
   cancellation_reason:BookingOperationReceipt['cancellationReason'];requires_review:number;review_reason:string|null;
   fecha:string;hora:string;hora_fin:string|null;estado:string;created:string;expires:string|null;turn_expires:string|null;
   mascota_id:number|null;estilista_id:number|null;
@@ -41,7 +42,8 @@ export async function readReceiptRow(connection:PoolConnection,localId:number,cl
   if(refs.length!==1)return null;
   await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR SHARE',[refs[0].turno_id,localId]);
   const [rows]=await connection.query<ReceiptRow[]>(`SELECT o.id,o.turno_id,o.request_payload_hash,o.deposit_required,
-    o.amount,o.currency,o.checkout_state,o.payment_state,o.checkout_url,o.last_error_code,o.cancellation_reason,
+     o.amount,o.currency,o.checkout_state,o.payment_state,o.checkout_url,o.last_error_code,o.cancellation_reason,o.order_id,
+     JSON_UNQUOTE(JSON_EXTRACT(o.financial_evidence,'$.initialNavigation')) AS initial_navigation,
     o.requires_review,o.review_reason,DATE_FORMAT(t.fecha,'%Y-%m-%d') AS fecha,TIME_FORMAT(t.hora,'%H:%i') AS hora,
     TIME_FORMAT(t.hora_fin,'%H:%i') AS hora_fin,t.estado,t.mascota_id,t.estilista_id,
     DATE_FORMAT(t.pet_deposit_expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS turn_expires,
@@ -79,8 +81,8 @@ export function projectReceipt(row:ReceiptRow,clock:string):BookingOperationRece
     receipt.checkout={status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'};return receipt;
   }
   const url=safeCheckoutUrl(row.checkout_url);
-  receipt.checkout=row.checkout_state==='ready'&&url?{status:'ready',url,code:null}
-    :row.checkout_state==='rejected'?{status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'}
+  receipt.checkout=row.checkout_state==='ready'&&row.order_id&&url&&row.initial_navigation!=='blocked'?{status:'ready',url,code:null}
+    :row.checkout_state==='rejected'||row.initial_navigation==='blocked'?{status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'}
       :{status:'generating',url:null,code:row.last_error_code?'PET_PAYMENT_VERIFICATION_DELAYED':null};
   return receipt;
 }

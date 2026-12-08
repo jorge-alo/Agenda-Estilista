@@ -2,12 +2,13 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financial-authority';
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
-import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, initialNavigationHistoryAllows,
+import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, checkoutAlreadyBlocked,
   isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import type { ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
+import { safeCheckoutUrl } from './receipt';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
@@ -145,29 +146,30 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
     } catch (error) {
       if(received?.diagnosticAttemptId)await diagnostics?.association(credential,received.diagnosticAttemptId,'association_failed').catch(()=>undefined);
       const safe = error instanceof OrdersGatewayError ? error : new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+      let code=safe.code;
       try {
         await locked(db, localId, operationId, async (connection, row) => {
           if (!matches(row, credential)) return;
-          const b1=isB1Operation(row);
-          const evidence=b1?withInitialNavigation(JSON.stringify({...financialEvidenceObject(row.financial_evidence),
-            ...(received?{lastObservation:JSON.parse(boundedOrderObservation(received)) as unknown}:{})}),false,row.financial_evidence):null;
-          if(row.claim_id!==claimId){
-            if(b1)await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),checkout_url=NULL,
-              checkout_state='rejected',next_reconcile_at=UTC_TIMESTAMP(3),
-              reconcile_generation=reconcile_generation+1,version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
-            [evidence,operationId,localId]);
-            return;
+          if(received&&row.order_id!==null&&received.id!==row.order_id)code='PET_ORDER_IDENTITY_MISMATCH';
+          // A failed request is not an observation; even after rollback only an associated snapshot can block Checkout.
+          if(code!=='PET_ORDER_IDENTITY_MISMATCH'&&received?.id===row.order_id&&isB1Operation(row)&&!isAwaitingPayerObservation(received)){
+            await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),checkout_url=NULL,
+              checkout_state='rejected',next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
+              version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[withInitialNavigation(JSON.stringify({
+                ...financialEvidenceObject(row.financial_evidence),lastObservation:JSON.parse(boundedOrderObservation(received))
+              }),true),operationId,localId]);
           }
+          if(row.claim_id!==claimId)return;
           await connection.query(`UPDATE pet_booking_operations SET
-            checkout_state=${b1?"'rejected'":"IF(checkout_state='dispatched','uncertain',checkout_state)"},
+            checkout_state=IF(order_id IS NULL AND checkout_state='dispatched','uncertain',checkout_state),
             claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,last_error_code=?,
             next_reconcile_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)),reconcile_generation=reconcile_generation+1,
             updated_at=UTC_TIMESTAMP(3),version=version+1
-            ${b1?",financial_evidence=CAST(? AS JSON),checkout_url=NULL":''} WHERE id=? AND local_id=? AND claim_id=?`,
-            [safe.code, Math.max(15000, safe.retryAfterMs ?? 0) * 1000,...(b1?[evidence]:[]),operationId,localId,claimId]);
+            WHERE id=? AND local_id=? AND claim_id=?`,
+            [code, Math.max(15000, safe.retryAfterMs ?? 0) * 1000,operationId,localId,claimId]);
         });
       } catch { /* Persisted admission/due survive; no second POST, no raw errors or secrets. */ }
-      return { status: 'uncertain', code: safe.code };
+      return { status: 'uncertain', code };
     }
   } };
 }
@@ -185,23 +187,31 @@ async function associate(db: Database, localId: number, operationId: string, cre
       || result.applicationId !== row.application_id || result.sellerId !== row.seller_id
       || (row.order_id !== null && row.order_id !== result.id)) throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
     const [time] = await connection.query<RowDataPacket[]>(`SELECT (t.estado='pendiente_pago' AND o.expires_at>UTC_TIMESTAMP(3)
-      AND t.pet_deposit_expires_at=o.expires_at AND o.requires_review=0) AS live
+      AND t.pet_deposit_expires_at=o.expires_at AND o.requires_review=0 AND o.cancellation_reason IS NULL) AS live
       FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
       WHERE o.id=? AND o.local_id=?`, [operationId, localId]);
-    const b1=isB1Operation(row),allowed=Boolean(pilot)&&isProductionPilotOrderPayload({externalReference:row.external_reference,
-      amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash})&&isAwaitingPayerObservation(result)&&initialNavigationHistoryAllows(row);
-    const evidence=b1?withInitialNavigation(allowed?boundedOrderObservation(result):JSON.stringify({
-      ...financialEvidenceObject(row.financial_evidence),lastObservation:JSON.parse(boundedOrderObservation(result)) as unknown}),allowed,row.financial_evidence):null;
-    const ready = time[0]?.live === 1 && result.checkoutUrl !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state)
-      &&(!b1||allowed);
+    const b1=isB1Operation(row),blocked=b1&&(checkoutAlreadyBlocked(row)||!isAwaitingPayerObservation(result));
+    if(b1&&row.claim_id!==claimId&&isAwaitingPayerObservation(result)){
+      // Identity only: a late CREATE cannot publish, replace or erase the link.
+      if(row.order_id===null)await connection.query(blocked?`UPDATE pet_booking_operations SET order_id=?,
+        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`:`UPDATE pet_booking_operations SET order_id=?,next_reconcile_at=UTC_TIMESTAMP(3),
+        reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[result.id,operationId,localId]);
+      return false;
+    }
+    const evidence=b1?withInitialNavigation(blocked?JSON.stringify({...financialEvidenceObject(row.financial_evidence),
+      lastObservation:JSON.parse(boundedOrderObservation(result))}):boundedOrderObservation(result),blocked):null;
+    const url=result.checkoutUrl??(b1&&row.order_id===result.id?safeCheckoutUrl(row.checkout_url):null);
+    const ready = time[0]?.live === 1 && url !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state)
+      &&(!b1||(!blocked&&Boolean(pilot)&&isProductionPilotOrderPayload({externalReference:row.external_reference,
+        amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash})));
     await connection.query(`UPDATE pet_booking_operations SET order_id=COALESCE(order_id,?),
-      checkout_url=IF(?,?,NULL),checkout_state=IF(?,'ready',IF(?,'rejected',checkout_state)),
+      checkout_url=IF(?,?,IF(?,NULL,checkout_url)),checkout_state=COALESCE(?,checkout_state),
       provider_status=COALESCE(provider_status,?),provider_status_detail=COALESCE(provider_status_detail,?),
       claim_action=IF(claim_id=?,NULL,claim_action),claim_expires_at=IF(claim_id=?,NULL,claim_expires_at),
       claim_id=IF(claim_id=?,NULL,claim_id),next_reconcile_at=LEAST(COALESCE(next_reconcile_at,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3)),
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1
       ${b1?',financial_evidence=CAST(? AS JSON)':''}
-      WHERE id=? AND local_id=?`, [result.id,ready,result.checkoutUrl,ready,b1,result.status,result.statusDetail,
+      WHERE id=? AND local_id=?`, [result.id,ready,url,blocked||!b1,ready?'ready':blocked?'rejected':b1&&row.checkout_state==='dispatched'?'uncertain':null,result.status,result.statusDetail,
       claimId,claimId,claimId,...(b1?[evidence]:[]),operationId,localId]);
     // No payment evidence, money or booking state is inferred from a creation response.
     return ready;

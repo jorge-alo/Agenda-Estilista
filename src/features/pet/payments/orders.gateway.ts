@@ -102,35 +102,32 @@ export interface OrderSnapshot {
   status: string; statusDetail: string | null; checkoutUrl: string | null; updatedAt: string | null;
   totalPaidAmount: string | null;
   observedPaymentMethod?:ObservedPaymentMethod;
-  processingMode?:string|null; captureMode?:string|null; initialShapeKnown?:boolean;
+  unexpectedMarketplaceFee?:boolean;
+  processingMode?:string|null; captureMode?:string|null;
   // Empty normalized arrays are NOT proof of absence unless their presence is explicit.
   evidencePresence: { payments: boolean; refunds: boolean; chargebacks: boolean };
   transactions: { payments: Record<string, string>[]; refunds: Record<string, string>[]; chargebacks: Record<string, string>[] };
 }
 export interface InitialNavigationHistory {
+  checkout_state:string;
   financial_evidence:unknown;provider_status:string|null;provider_status_detail:string|null;
-  payment_state:string;accredited_amount:string;refunded_amount:string;requires_review:number;review_reason:string|null;
-  review_opened_at?:unknown;review_acknowledged_at?:unknown;review_resolved_at?:unknown;paid_at?:unknown;
+  payment_state:string;accredited_amount:string;refunded_amount:string;paid_at?:unknown;
 }
 export function financialEvidenceObject(value:unknown):Record<string,unknown>|null{
   try{const parsed:unknown=typeof value==='string'?JSON.parse(value):value;
     return parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)?parsed as Record<string,unknown>:null;
   }catch{return null;}
 }
-export function initialNavigationHistoryAllows(row:InitialNavigationHistory):boolean{
-  try{
-    return row.requires_review===0&&row.review_reason===null
-      &&[row.review_opened_at,row.review_acknowledged_at,row.review_resolved_at,row.paid_at].every(value=>value==null)
-      &&['none','pending'].includes(row.payment_state)&&amountInCents(row.accredited_amount)===0n&&amountInCents(row.refunded_amount)===0n
-      &&(row.provider_status===null||row.provider_status==='created')
-      &&(row.provider_status_detail===null||row.provider_status_detail==='created')
-      &&(row.financial_evidence===null||financialEvidenceObject(row.financial_evidence)?.initialNavigation==='awaiting_payer');
-  }catch{return false;}
+export function checkoutAlreadyBlocked(row:InitialNavigationHistory):boolean{
+  return row.checkout_state==='rejected'||financialEvidenceObject(row.financial_evidence)?.initialNavigation==='blocked'
+    ||row.paid_at!=null||!['none','pending'].includes(row.payment_state)||amountInCents(row.accredited_amount)>0n||amountInCents(row.refunded_amount)>0n
+    ||(row.provider_status!==null&&row.provider_status!=='created')||(row.provider_status_detail!==null&&row.provider_status_detail!=='created');
 }
 /** Capability to await the buyer, NEVER evidence of no payment, capture, cancellation or closure. */
 export function isAwaitingPayerObservation(order:OrderSnapshot):boolean{
-  try{return order.currency==='ARS'&&amountInCents(order.amount)>0n&&order.status==='created'&&order.statusDetail==='created'&&order.processingMode==='manual'
-    &&order.captureMode==='automatic'&&order.initialShapeKnown===true
+  try{return order.currency==='ARS'&&amountInCents(order.amount)>0n&&order.status==='created'
+    &&(order.statusDetail===null||order.statusDetail==='created')
+    &&!order.unexpectedMarketplaceFee
     &&(order.totalPaidAmount===null||amountInCents(order.totalPaidAmount)===0n)
     &&order.transactions.payments.length===0&&order.transactions.refunds.length===0&&order.transactions.chargebacks.length===0;
   }catch{return false;}
@@ -150,10 +147,8 @@ export function boundedOrderObservation(order:OrderSnapshot):string{
       chargebacks:order.evidencePresence.chargebacks?order.transactions.chargebacks.length:null}});
 }
 /** blocked is absorbing. All B1 writers carry this marker even when replacing/retaining financial facts. */
-export function withInitialNavigation(evidence:string,allowed:boolean,previous:unknown):string{
-  const saved=financialEvidenceObject(evidence);
-  return JSON.stringify({...saved,initialNavigation:allowed&&saved?.initialNavigation!=='blocked'
-    &&financialEvidenceObject(previous)?.initialNavigation!=='blocked'?'awaiting_payer':'blocked'});
+export function withInitialNavigation(evidence:string,blocked:boolean):string{
+  return JSON.stringify({...financialEvidenceObject(evidence),initialNavigation:blocked?'blocked':'awaiting_payer'});
 }
 export function hasCompleteOrderEvidence(order: OrderSnapshot): boolean {
   return typeof order.totalPaidAmount === 'string'
@@ -169,7 +164,7 @@ export function hasVerifiedUnpaidEvidence(order: OrderSnapshot): boolean {
 function evidenceDiagnosticFacts(order: OrderSnapshot): Record<string, unknown> {
   return { evidencePresence: { ...order.evidencePresence, totalPaidAmount: order.totalPaidAmount !== null },
     paymentEvidenceComplete: hasCompleteOrderEvidence(order),initialNavigationCandidate:isAwaitingPayerObservation(order),
-    processingMode:order.processingMode,captureMode:order.captureMode,initialShapeKnown:order.initialShapeKnown };
+    processingMode:order.processingMode,captureMode:order.captureMode };
 }
 export interface InspectionDiagnosticOptions { includeOrderSummary?: boolean }
 const MAX_INSPECTION_TRANSACTION_STATES=20;
@@ -411,19 +406,16 @@ function parseOrder(value: unknown, credential: FinancialCredential, expected: O
   const updatedAt = row.last_updated_date;
   if (updatedAt !== undefined && (typeof updatedAt !== 'string' || updatedAt.length > 40
     || !Number.isFinite(Date.parse(updatedAt)))) throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'last_updated_date');
-  const knownKeys=new Set(['id','type','processing_mode','capture_mode','status','status_detail','external_reference','total_amount',
-    'total_paid_amount','marketplace_fee','checkout_url','expiration_time','country_code','user_id','currency','client_token',
-    'created_date','last_updated_date','checkout_available_at','version','payer','integration_data','config','items','description','additional_info','transactions']);
-  let initialShapeKnown=Object.keys(row).every(key=>knownKeys.has(key))
-    &&Object.keys(transactions).every(key=>['payments','refunds','chargebacks'].includes(key));
-  for(const key of ['payer','config','additional_info'])if(row[key]!=null&&(typeof row[key]!=='object'||Array.isArray(row[key])))initialShapeKnown=false;
-  if(row.items!=null&&!Array.isArray(row.items))initialShapeKnown=false;
-  if(row.marketplace_fee!=null){try{initialShapeKnown=initialShapeKnown&&amountInCents(row.marketplace_fee)===0n;}catch{initialShapeKnown=false;}}
+  const fee=row.marketplace_fee;
+  let feeCents=0n;
+  // Fee is a checkout condition, not evidence for payment or refund decisions.
+  try{if(row.status==='created'&&fee!=null)feeCents=amountInCents(typeof fee==='number'?String(fee):fee);}catch{throw new OrdersGatewayError('PET_ORDER_INVALID_RESPONSE',null,'marketplace_fee');}
   return { id: row.id, sellerId, applicationId, externalReference: expected.externalReference, amount: expected.amount,
     currency: 'ARS', status: tag(row.status, 32,'status'), statusDetail: row.status_detail == null ? null : tag(row.status_detail, 64,'status_detail'),
     checkoutUrl: checkoutUrl(row.checkout_url), updatedAt: typeof updatedAt === 'string' ? updatedAt : null,
+    unexpectedMarketplaceFee:feeCents>0n,
     totalPaidAmount,processingMode:row.processing_mode==null?null:tag(row.processing_mode,32,'processing_mode'),
-    captureMode:row.capture_mode==null?null:tag(row.capture_mode,32,'capture_mode'),initialShapeKnown,
+    captureMode:row.capture_mode==null?null:tag(row.capture_mode,32,'capture_mode'),
     evidencePresence: { payments: transactions.payments != null,
       refunds: transactions.refunds != null, chargebacks: transactions.chargebacks != null },
     transactions: { payments: evidence(transactions.payments,'transactions.payments'), refunds: evidence(transactions.refunds,'transactions.refunds'), chargebacks: evidence(transactions.chargebacks,'transactions.chargebacks') } };

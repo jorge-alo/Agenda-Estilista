@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import { FinancialCredential } from './credentials';
 import { buildLocalTestOrderPayload, buildOrderPayload, buildProductionPilotOrderPayload,createOrdersGateway, orderPayloadHash, OrdersGatewayError,
-  isProductionPilotOrderPayload,isAwaitingPayerObservation,hasVerifiedUnpaidEvidence,initialNavigationHistoryAllows,withInitialNavigation } from './orders.gateway';
+  isProductionPilotOrderPayload,isAwaitingPayerObservation,hasVerifiedUnpaidEvidence,checkoutAlreadyBlocked } from './orders.gateway';
 import { diagnosticFacts } from './financial.diagnostics';
 import { assessOrder } from './orders.reconcile';
 
@@ -318,26 +318,39 @@ test('B1 payload: exact productive canonical form is distinct, immutable and clo
   await assert.rejects(selected.create(f.credential,f.expected,randomUUID()),code('PET_ORDER_INVALID_PAYLOAD'));assert.equal(requests,1);
 });
 
-test('B1 observation: created with unknown financial fields can await buyer but never proves unpaid',async()=>{
-  const f=sample(),base={...f.row,status_detail:'created',processing_mode:'manual',capture_mode:'automatic'};
-  for(const patch of [{},{version:1},{transactions:null,total_paid_amount:null},{total_paid_amount:'0.00'},
+test('B1 observation: created can await buyer without detail, modes or full evidence',async()=>{
+  const f=sample(),base={...f.row,status_detail:undefined,processing_mode:undefined,capture_mode:undefined};
+  for(const patch of [{},{marketplace_fee:null},{marketplace_fee:'0.00'},{marketplace_fee:0},
+    {status_detail:null,capture_mode:'automatic_async'},
+    {transactions:{adjustments:[]},future_field:'PRIVATE_SENTINEL',config:'PRIVATE_SENTINEL'},
+    {transactions:null,total_paid_amount:null},{total_paid_amount:'0.00'},
     {total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:[]}}]){
     const snapshot=await createOrdersGateway(async()=>Response.json({...base,...patch})).get(f.credential,f.expected,f.row.id);
     assert.equal(isAwaitingPayerObservation(snapshot),true);
-    if(!('transactions'in patch)||patch.transactions===null)assert.equal(hasVerifiedUnpaidEvidence(snapshot),false);
+    assert.ok(!JSON.stringify(snapshot).includes('PRIVATE_SENTINEL'));
+    if(!('total_paid_amount'in patch)||!patch.transactions)assert.equal(hasVerifiedUnpaidEvidence(snapshot),false);
   }
   // GET need not repeat the creation URL; the stored, validated URL remains the receipt's authority.
   const noUrl=await createOrdersGateway(async()=>Response.json({...base,checkout_url:undefined})).get(f.credential,f.expected,f.row.id);
   assert.equal(noUrl.checkoutUrl,null);assert.equal(isAwaitingPayerObservation(noUrl),true);
 });
 
+test('B1 rework: explicit nonzero marketplace fee denies navigation without changing unpaid evidence checks',async()=>{
+  const f=sample();
+  for(const fee of ['0.01',0.01,'1.00']){
+    const snapshot=await createOrdersGateway(async()=>Response.json({...f.row,marketplace_fee:fee,
+      total_paid_amount:'0.00',transactions:{payments:[],refunds:[],chargebacks:[]}})).get(f.credential,f.expected,f.row.id);
+    assert.equal(isAwaitingPayerObservation(snapshot),false);
+    assert.equal(hasVerifiedUnpaidEvidence(snapshot),true);
+  }
+  await assert.rejects(createOrdersGateway(async()=>Response.json({...f.row,marketplace_fee:'not_an_amount'})).get(f.credential,f.expected,f.row.id),code('PET_ORDER_INVALID_RESPONSE'));
+});
+
 for(const [name,patch] of [
-  ['async mode',{capture_mode:'automatic_async'}],['missing mode',{capture_mode:undefined}],['other state',{status:'processing'}],
+  ['other state',{status:'processing'}],
   ['other detail',{status_detail:'accredited'}],['positive total',{total_paid_amount:'0.01'}],
   ['payment activity',{transactions:{payments:[{id:'p1',status:'created',amount:'12.34'}]}}],
   ['refund activity',{transactions:{refunds:[{id:'r1',amount:'0.01'}]}}],['chargeback activity',{transactions:{chargebacks:[{id:'c1'}]}}],
-  ['unknown transactions',{transactions:{adjustments:[]}}],['unknown root field',{extra_financial_amount:'0'}],
-  ['unexpected fee',{marketplace_fee:'0.01'}],['malformed optional container',{config:'PRIVATE_SENTINEL'}],
 ] as const){
   test(`B1 observation: ${name} cannot authorize initial navigation`,async()=>{
     const f=sample(),parsed=await createOrdersGateway(async()=>Response.json({...f.row,status_detail:'created',
@@ -346,17 +359,16 @@ for(const [name,patch] of [
   });
 }
 
-test('B1 history: old reviews, money and a closed latch cannot become a fresh navigation entitlement',()=>{
-  const row={financial_evidence:null as unknown,provider_status:null as string|null,provider_status_detail:null as string|null,
+test('B1 history: only a historical block or verified activity closes navigation',()=>{
+  const row={checkout_state:'ready',financial_evidence:null as unknown,provider_status:null as string|null,provider_status_detail:null as string|null,
     payment_state:'none',accredited_amount:'0.00',refunded_amount:'0.00',requires_review:0,review_reason:null as string|null};
-  assert.equal(initialNavigationHistoryAllows(row),true);
-  assert.equal(initialNavigationHistoryAllows({...row,financial_evidence:{initialNavigation:'awaiting_payer'}}),true);
-  for(const patch of [{payment_state:'processing'},{accredited_amount:'0.01'},{refunded_amount:'0.01'},{requires_review:1},
-    {review_reason:'REMOTE_UNCERTAIN'},{review_opened_at:new Date()},{review_acknowledged_at:new Date()},{review_resolved_at:new Date()},
-    {paid_at:new Date()},{provider_status:'processing'},{financial_evidence:{initialNavigation:'blocked'}},{financial_evidence:{payments:[]}}]){
-    assert.equal(initialNavigationHistoryAllows({...row,...patch}),false);
+  assert.equal(checkoutAlreadyBlocked(row),false);
+  assert.equal(checkoutAlreadyBlocked({...row,requires_review:1} as typeof row),false);
+  for(const patch of [{payment_state:'processing'},{accredited_amount:'0.01'},{refunded_amount:'0.01'},
+    {paid_at:new Date()},{provider_status:'processing'},{checkout_state:'rejected'},
+    {financial_evidence:{initialNavigation:'blocked'}}]){
+    assert.equal(checkoutAlreadyBlocked({...row,...patch}),true);
   }
-  assert.equal(JSON.parse(withInitialNavigation('{}',true,{initialNavigation:'blocked'})).initialNavigation,'blocked');
 });
 
 test('B1 diagnostics: only bounded navigation/mode metadata survives, never payer, credentials or raw unknown values',async()=>{
@@ -367,7 +379,7 @@ test('B1 diagnostics: only bounded navigation/mode metadata survives, never paye
   });
   await gateway.get(f.credential,f.expected,f.row.id);
   assert.equal(result.initialNavigationCandidate,true);assert.equal(result.paymentEvidenceComplete,false);
-  assert.equal(result.processingMode,'manual');assert.equal(result.captureMode,'automatic');assert.equal(result.initialShapeKnown,true);
+  assert.equal(result.processingMode,'manual');assert.equal(result.captureMode,'automatic');assert.equal(result.initialShapeKnown,undefined);
   assert.ok(!JSON.stringify(result).includes('PRIVATE_SENTINEL'));
   const unsafe=diagnosticFacts({initialNavigationCandidate:'PRIVATE_SENTINEL',initialShapeKnown:'PRIVATE_SENTINEL',
     processingMode:'PRIVATE_SENTINEL',captureMode:'PRIVATE_SENTINEL',authorization:'PRIVATE_SENTINEL'});

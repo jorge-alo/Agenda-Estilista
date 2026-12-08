@@ -145,7 +145,7 @@ export function diagnosticFacts(input:Record<string,unknown>):Record<string,unkn
     out.catalogueConclusion=input.catalogueConclusion;out.catalogueDecision=input.catalogueDecision;
   }
   for(const key of ['methodActive','amountWithinLimits'])if(typeof input[key]==='boolean')out[key]=input[key];
-  for(const key of ['initialNavigationCandidate','initialShapeKnown'])if(typeof input[key]==='boolean')out[key]=input[key];
+  if(typeof input.initialNavigationCandidate==='boolean')out.initialNavigationCandidate=input.initialNavigationCandidate;
   if(typeof input.processingMode==='string'&&['manual','automatic'].includes(input.processingMode))out.processingMode=input.processingMode;
   if(typeof input.captureMode==='string'&&['automatic','automatic_async','manual'].includes(input.captureMode))out.captureMode=input.captureMode;
   const providerOrder=record(input.providerOrder);

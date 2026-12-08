@@ -178,6 +178,20 @@ test('B1 observability: owner sees unknown evidence and navigation latch, custom
   assert.equal((record(await call(publicPath,own.token)).checkout as Record<string,unknown>).status,'unavailable');
 });
 
+test('B1 receipt: a valid URL without durable association or with a blocked marker is never exposed',async()=>{
+  const f=await fixture(),op=await operation(f),own=await session(f),path=`/api/pet/public/${f.slug}/reservas/${op.id}`;
+  const url='https://www.mercadopago.com.ar/checkout/v1/redirect?p=fixture';
+  await q(`UPDATE pet_booking_operations SET checkout_state='ready',checkout_url=? WHERE id=? AND local_id=?`,[url,op.id,f.localId]);
+  const unassociated=await call(path,own.token);assert.equal(unassociated.status,200);
+  assert.equal((record(unassociated).checkout as Record<string,unknown>).url,null);
+  await q(`UPDATE pet_booking_operations SET order_id=?,create_admitted_at=created_at,provider_status='created',
+    financial_evidence=JSON_OBJECT('initialNavigation','awaiting_payer') WHERE id=? AND local_id=?`,[`ORD_${op.id}`,op.id,f.localId]);
+  assert.deepEqual(record(await call(path,own.token)).checkout,{status:'ready',url,code:null});
+  await q(`UPDATE pet_booking_operations SET financial_evidence=JSON_OBJECT('initialNavigation','blocked')
+    WHERE id=? AND local_id=?`,[op.id,f.localId]);
+  assert.deepEqual(record(await call(path,own.token)).checkout,{status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'});
+});
+
 test('B1 review: administrative money projection omits malformed amounts without losing valid facts or raw evidence',async()=>{
   const f=await fixture(),op=await operation(f);
   const valid={id:'verified-payment',amount:'1.00',paid_amount:'1.00',refunded_amount:'0.00'};
