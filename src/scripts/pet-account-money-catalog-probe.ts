@@ -142,7 +142,7 @@ function resolveDiagnosticEligibility(env:Readonly<Record<string,string|undefine
     if(policy.profile!=='production_pilot'||policy.creationEnabled)throw new Error();
     const method=resolvePilotPaymentMethod(env);
     return {reconciliationEnabled:policy.executionEnabled,
-      effectiveExceptionEnabled:policy.allowAccountMoneyCatalogueAbsence,
+       effectiveExceptionEnabled:false,
       effectiveBlocker:'creation_off' as const,
       configuredExceptionBlocker:accountMoneyExperimentBlocker(env,policy.pilot,method),
       startsAt:policy.pilot.startsAt,endsAt:policy.pilot.endsAt};

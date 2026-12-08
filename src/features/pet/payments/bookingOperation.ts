@@ -4,9 +4,8 @@ import type { OAuthMetadataReceiver } from '../../mercadopago/oauth/oauth.metada
 import { buildLocalTestOrderPayload,buildProductionPilotOrderPayload, orderPayloadHash } from './orders.gateway';
 import type { SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { projectReceipt, readReceiptRow, receiptClock, type BookingOperationReceipt } from './receipt';
-import { resolveProductionPilotContract, type PilotPaymentMethod,type ProductionPilotContract } from './financial.policy';
+import { resolveProductionPilotContract, type ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotSlot } from './productionPilot.admission';
-import { recordPilotPaymentMethod } from './financial.diagnostics';
 export type { BookingOperationReceipt } from './receipt';
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -60,18 +59,16 @@ export async function insertFreeBookingOperation(
 export interface PreparedDepositOperation {
   id: string; amount: string; receiver: OAuthMetadataReceiver; created: string; expires: string;
   mpKey: string; payload: string; payloadHash: Buffer;
-  paymentMethod?:PilotPaymentMethod;
 }
 
 /** No credentials or remote calls. Capture the DB instant once, only after slot/config locks. */
 export async function prepareDepositOperation(connection: PoolConnection, slug: string, amount: string,
   receiver: OAuthMetadataReceiver, frontendOrigin: string | undefined,
-  payloadProfile: 'local_test'|'production_pilot',paymentMethod?:PilotPaymentMethod): Promise<PreparedDepositOperation> {
+   payloadProfile: 'local_test'|'production_pilot'): Promise<PreparedDepositOperation> {
   const id = randomUUID(), mpKey = randomUUID();
   let payload: string;
   try {
     if(!['local_test','production_pilot'].includes(payloadProfile))throw new Error('PET_ORDER_PAYLOAD_PROFILE_UNSUPPORTED');
-    if(payloadProfile==='production_pilot'&&!paymentMethod)throw new Error('PET_ORDER_PAYLOAD_PROFILE_UNSUPPORTED');
     const build=payloadProfile==='production_pilot'?buildProductionPilotOrderPayload:buildLocalTestOrderPayload;
     payload=build({operationId:id,amount,slug,frontendOrigin:frontendOrigin??''});
   }
@@ -82,7 +79,7 @@ export async function prepareDepositOperation(connection: PoolConnection, slug: 
   if (!times[0] || ![times[0].created, times[0].expires].every(value => typeof value === 'string'
     && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(value))) throw new Error('PET_OPERATION_CLOCK_INVALID');
   return { id, amount, receiver, created: times[0].created, expires: times[0].expires,
-    mpKey,payload,payloadHash:orderPayloadHash(payload),...(payloadProfile==='production_pilot'?{paymentMethod}:{} ) };
+     mpKey,payload,payloadHash:orderPayloadHash(payload) };
 }
 
 export async function insertDepositBookingOperation(connection: PoolConnection, localId: number, clienteId: number,
@@ -104,7 +101,6 @@ export async function insertDepositBookingOperation(connection: PoolConnection, 
   [prepared.id,localId,turnoId,clienteId,key,hash,prepared.amount,prepared.created,prepared.created,prepared.expires,
     receiver.applicationId,receiver.environment,receiver.accountId,receiver.bindingId,receiver.sellerId,
      prepared.id,prepared.mpKey,prepared.payload,prepared.payloadHash,prepared.created]);
-  if(prepared.paymentMethod)await recordPilotPaymentMethod(connection,localId,prepared.id,prepared.paymentMethod);
   const receipt = await readBookingOperation(connection,localId,clienteId,key,hash);
   if (!receipt) throw new Error('PET_OPERATION_NOT_PERSISTED');
   return receipt;

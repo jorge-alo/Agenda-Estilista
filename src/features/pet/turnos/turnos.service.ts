@@ -187,7 +187,7 @@ async function crearTurnoPetTransaccional(
         throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
       }
       prepared = await prepareDepositOperation(connection, locales[0].slug, deposit.amount, integration.receiver,
-        process.env.FRONTEND_URL,integration.payloadProfile,integration.paymentMethod??undefined);
+         process.env.FRONTEND_URL,integration.payloadProfile);
     }
 
     const [turno] = await connection.query<ResultSetHeader>(
@@ -223,8 +223,7 @@ async function crearTurnoPetTransaccional(
       if(pilot){
         try{
           const current=resolvePetFinancialPolicy(process.env);
-          if(current.profile!=='production_pilot'||!current.creationEnabled||JSON.stringify(current.pilot)!==JSON.stringify(pilot)
-            ||current.paymentMethod?.id!==prepared.paymentMethod?.id||current.paymentMethod?.type!==prepared.paymentMethod?.type)throw new Error();
+           if(current.profile!=='production_pilot'||!current.creationEnabled||JSON.stringify(current.pilot)!==JSON.stringify(pilot))throw new Error();
         }catch{throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');}
       }
     }

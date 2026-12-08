@@ -3,7 +3,6 @@ import { oauthMetadataScope, readLocalOAuthMetadata } from '../../mercadopago/oa
 import { BookingOperationError } from './bookingOperation';
 import { isProductionPilotParticipant, resolveProductionPilotContract, matchesFinancialScope, resolvePetBookingMode,
   resolvePetFinancialPolicy, type PetBookingMode, type PilotBookingContext } from './financial.policy';
-import type { PilotPaymentMethod } from './financial.policy';
 import type { PetDepositSettings } from './settings.types';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import type { RowDataPacket } from 'mysql2/promise';
@@ -37,7 +36,6 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
   let readiness: NonNullable<PetDepositSettings['depositReadiness']> = !scope ? 'integration_unavailable' : !link?.linked ? 'not_linked'
     : !link.metadataAvailable ? 'credential_unavailable' : 'integration_unavailable';
   let payloadProfile: 'local_test'|'production_pilot'|null = null;
-  let paymentMethod:PilotPaymentMethod|null=null;
   if (link?.metadataAvailable && link.receiver) {
     try {
       const policy = resolvePetFinancialPolicy(env);
@@ -52,7 +50,7 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
         [localId,policy.pilot.slug,policy.pilot.amount,link.receiver.accountId,
           policy.pilot.startsAt.replace('T',' ').replace('Z',''),policy.pilot.endsAt.replace('T',' ').replace('Z','')]);
         if(eligible.length===1&&await productionPilotQuotaAvailable(reader,localId,policy.pilot.operationLimit)){
-          readiness='ready';payloadProfile='production_pilot';paymentMethod=policy.paymentMethod;
+          readiness='ready';payloadProfile='production_pilot';
         }
       }
       if (resolvePetBookingMode(env) === 'required' && policy.profile === 'local_test' && policy.creationEnabled
@@ -63,7 +61,7 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
       }
     } catch { /* Invalid/missing operational configuration never admits money. */ }
   }
-  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile,paymentMethod };
+  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile };
 }
 
 export function effectiveDeposit(mode: PetBookingMode, row: DepositPolicyRow,context?:PilotBookingContext,env:Environment=process.env) {

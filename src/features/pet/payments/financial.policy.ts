@@ -53,8 +53,7 @@ export function accountMoneyExperimentBlocker(env:Environment,pilot:ProductionPi
 export type PetFinancialPolicy = Readonly<{ profile: 'disabled'; executionEnabled: false; creationEnabled: false }>
   | Readonly<{ profile: 'local_test'; executionEnabled: boolean; creationEnabled: boolean; scope: FinancialOperationScope }>
   | Readonly<{ profile: 'production_pilot'; executionEnabled: boolean; creationEnabled: boolean;
-      scope: FinancialOperationScope; pilot: ProductionPilotContract; paymentMethod:PilotPaymentMethod|null;
-      allowAccountMoneyCatalogueAbsence:boolean;predeploy: 'operator_authorization_required' }>
+      scope: FinancialOperationScope; pilot: ProductionPilotContract; predeploy: 'operator_authorization_required' }>
   | Readonly<{ profile: 'reconciliation'; executionEnabled: true; creationEnabled: false; scope: FinancialOperationScope }>;
 
 export class PetFinancialConfigurationError extends Error {
@@ -120,14 +119,11 @@ export function resolvePetFinancialPolicy(env: Environment): PetFinancialPolicy 
     const creation=env.PET_FINANCIAL_PILOT_CREATION_ENABLED;
     if((reconciliation!==undefined&&!['true','false'].includes(reconciliation))
       ||(creation!==undefined&&!['false','true'].includes(creation))||(creation==='true'&&reconciliation!=='true'))throw new PetFinancialConfigurationError();
-    // Creation-only metadata never blocks recovery when creation is OFF (including after unlink/window).
-    const paymentMethod=creation==='true'?resolvePilotPaymentMethod(env):null;
     if(creation==='true'){
       try{resolveMpOAuthRuntimeConfig(env);credentialCipherFromEnvironment(env);}catch{throw new PetFinancialConfigurationError();}
     }
     return Object.freeze({profile,executionEnabled:reconciliation==='true',creationEnabled:creation==='true',
-      predeploy:'operator_authorization_required',paymentMethod,pilot,
-      allowAccountMoneyCatalogueAbsence:accountMoneyExperimentBlocker(env,pilot,paymentMethod)===null,
+      predeploy:'operator_authorization_required',pilot,
       scope:Object.freeze({applicationId:pilot.applicationId,environment:'production' as const,
         local:Object.freeze({localId:pilot.localId,bindingId:pilot.bindingId,sellerId:pilot.sellerId}),
         pilot:Object.freeze({clienteId:pilot.clienteId,slug:pilot.slug,amount:pilot.amount})})});

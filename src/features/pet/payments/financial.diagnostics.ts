@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool,PoolConnection, ResultSetHeader,RowDataPacket } from 'mysql2/promise';
 import type { FinancialCredential } from './credentials';
-import { isPilotPaymentMethod,isPilotPaymentType,type PilotPaymentMethod } from './financial.policy';
+import { isPilotPaymentType } from './financial.policy';
 
 export type AttemptKind='create'|'get'|'search'|'cancel';
 export type AttemptPhase='headers'|'result'|'association'|'application';
@@ -221,18 +221,6 @@ export function providerDiagnostic(body:unknown){
   return diagnosticFacts({providerDiagnosticVersion:2,providerErrorsPresent:present,providerErrorCount:errorCount,
     providerUnknownCodeCount:unknownCodes,providerUnrecognizedPathCount:unknownPaths,providerTruncated:truncated,
     providerCodes:codes,providerFields:errors.map(error=>error.field),providerValidationErrors:errors});
-}
-
-/** Metadata-only selection pinned atomically with the booking, never credentials or financial evidence. */
-export async function recordPilotPaymentMethod(reader:Pick<PoolConnection,'query'>,localId:number,operationId:string,method:PilotPaymentMethod):Promise<void>{
-  if(!isPilotPaymentMethod(method))throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
-  const [result]=await reader.query<ResultSetHeader>(`INSERT INTO pet_financial_attempt_events
-    (attempt_id,phase,local_id,operation_id,kind,credential_revision,payload_hash,facts)
-    SELECT ?,'started',o.local_id,o.id,'get',a.credential_revision,o.order_payload_hash,CAST(? AS JSON)
-    FROM pet_booking_operations o JOIN mp_oauth_accounts a ON a.id=o.account_id AND a.application_id=o.application_id AND a.environment=o.environment
-    WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND o.environment='production' AND o.create_admitted_at IS NULL`,
-  [randomUUID(),JSON.stringify(diagnosticFacts({outcome:'started',stage:'payment_method_selection',selectedMethodId:method.id,selectedMethodType:method.type})),operationId,localId]);
-  if(result.affectedRows!==1)throw new Error('PET_FINANCIAL_DIAGNOSTIC_UNAVAILABLE');
 }
 
 export function createFinancialDiagnostics(db:Pick<Pool,'query'>):FinancialDiagnostics{

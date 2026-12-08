@@ -64,8 +64,8 @@ async function reserve(c:Context,key:string=randomUUID(),day=20){
     const replay=await readBookingOperation(connection,c.f.localId,c.f.clienteId,key,hash);
     if(replay){await connection.commit();return {receipt:replay,replay:true,op:await persisted(c,replay.operationId)};}
     const integration=await readDepositIntegration(connection,c.f.localId,c.env,context(c));
-    if(integration.readiness!=='ready'||!integration.receiver||!integration.paymentMethod)throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
-    const prepared=await prepareDepositOperation(connection,'pelu2','1.00',integration.receiver,'https://fixture.test','production_pilot',integration.paymentMethod);
+    if(integration.readiness!=='ready'||!integration.receiver)throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
+    const prepared=await prepareDepositOperation(connection,'pelu2','1.00',integration.receiver,'https://fixture.test','production_pilot');
     const [turn]=await connection.query<ResultSetHeader>(`INSERT INTO turnos(local_id,cliente_id,mascota_id,servicio_id,
       cliente_nombre,cliente_telefono,servicio_nombre_snapshot,duracion_servicio_snapshot,alta_exigencia_snapshot,
       fecha,hora,hora_fin,estado,pet_deposit_expires_at)
@@ -90,12 +90,8 @@ async function closeHold(c:Context,op:Operation){
 }
 function transport(c:Context){
   const ops=new Map<string,Operation>(),outcomes=new Map<string,'paid'|'unpaid'|'refunded'|'incomplete'>();
-  const count={metadata:0,posts:0,gets:0};let catalogue=true,onMetadata:(()=>Promise<void>)|undefined;
+  const count={posts:0,gets:0};
   const fetchImpl:typeof fetch=async(url,init)=>{
-    if(String(url)==='https://api.mercadopago.com/v1/payment_methods'){
-      count.metadata++;assert.equal(init?.method,'GET');await onMetadata?.();
-      return Response.json(catalogue?[{id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:0.5,max_allowed_amount:100}]:[]);
-    }
     if(init?.method==='POST'){
       assert.equal(String(url),'https://api.mercadopago.com/v1/orders');assert.equal(typeof init.body,'string');
       const id=String(JSON.parse(init.body as string).external_reference),op=ops.get(id)!;assert.ok(op);
@@ -110,7 +106,7 @@ function transport(c:Context){
         refunds:outcome==='refunded'?[{id:`REF_${op.id}`,transaction_id:`PAY_${op.id}`,status:'approved',amount:'1.00'}]:[],
         ...(outcome==='incomplete'?{}:{chargebacks:[]})}}));
   };
-  return {ops,outcomes,count,fetchImpl,setCatalogue:(value:boolean)=>{catalogue=value;},onMetadata:(fn:()=>Promise<void>)=>{onMetadata=fn;}};
+  return {ops,outcomes,count,fetchImpl};
 }
 type Transport=ReturnType<typeof transport>;
 async function settle(c:Context,http:Transport,runtime:NonNullable<ReturnType<typeof createPetFinancialRuntime>>,op:Operation,outcome:'paid'|'unpaid'|'refunded'='paid'){
@@ -130,8 +126,9 @@ test('SQ integration: ten sequential durable operations, replay and explicit exp
     assert.equal(await ready(c),true);const key=randomUUID(),created=await reserve(c,key,10+i);assert.equal(created.replay,false);
     keys.push(key);operations.push(created.op);http.ops.set(created.op.id,created.op);assert.equal(await ready(c),false);
     if(i===5){
-      http.setCatalogue(false);assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,created.op.id)).status,'not_admitted');
-      await closeHold(c,created.op);assert.ok((await state(c.f,created.op)).next_reconcile_at);http.setCatalogue(true);
+      await closeHold(c,created.op);
+      const row=await state(c.f,created.op);assert.equal(row.create_admitted_at,null);assert.equal(row.next_reconcile_at,null);
+      assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,created.op.id)).status,'not_admitted');
     }else{
       assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,created.op.id)).status,'ready');
       await settle(c,http,runtime,created.op,i===3?'unpaid':i===4?'refunded':'paid');
@@ -187,14 +184,19 @@ test('SQ history: an old webhook/incomplete observation blocks both creation pha
   assert.equal(http.count.posts,httpBefore);
 });
 
-test('SQ preflight: reopening older work during metadata prevents admission and any new Order POST',async t=>{
+test('Orders stage 1: canceled/expired without evidence still blocks the next pilot reservation',async t=>{
   const c=await setup(t),http=transport(c),runtime=createPetFinancialRuntime({...c,fetchImpl:http.fetchImpl})!;
   const first=(await reserve(c)).op;http.ops.set(first.id,first);
-  await runtime.dispatcher.dispatchCreation(c.f.localId,first.id);await settle(c,http,runtime,first);
-  const next=(await reserve(c,randomUUID(),21)).op;http.ops.set(next.id,next);
-  http.onMetadata(async()=>{await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1 WHERE id=? AND local_id=?',[first.id,c.f.localId]);});
-  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'not_admitted');
-  assert.equal(http.count.posts,1);assert.equal(http.count.metadata,2);assert.equal((await state(c.f,next)).create_admitted_at,null);
+  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,first.id)).status,'ready');
+  await closeHold(c,first);
+  const recovery=createPetFinancialRuntime({...c,fetchImpl:async(url,init)=>{
+    assert.equal(init?.method,'GET');assert.ok(String(url).endsWith(`/ORD_${first.id}`));
+    return Response.json(response(c.f,first,{status:'canceled',status_detail:'expired'}));
+  }})!;
+  assert.equal((await recovery.reconciler.runOperation(c.f.localId,first.id)).status,'processed');
+  const row=await state(c.f,first);assert.equal(row.estado,'cancelado');assert.equal(row.requires_review,1);
+  assert.notEqual(row.payment_state,'closed_unpaid');assert.equal(await ready(c),false);
+  await assert.rejects(reserve(c,randomUUID(),21),denied);assert.equal(http.count.posts,1);
 });
 
 test('SQ recovery: exhausted/default/lowered or malformed creation budget never strands older money with creation OFF',async t=>{

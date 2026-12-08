@@ -5,17 +5,12 @@ import type { FinancialCredential, FinancialCredentialResolver } from './credent
 import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, initialNavigationHistoryAllows,
   isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
-import type { FinancialAttempt,FinancialDiagnostics } from './financial.diagnostics';
-import type { PilotPaymentMethod,ProductionPilotContract } from './financial.policy';
+import type { FinancialDiagnostics } from './financial.diagnostics';
+import type { ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
-export interface ProductionCreationPreflight {
-  readonly method:PilotPaymentMethod;
-  readonly allowAccountMoneyCatalogueAbsence?:boolean;
-  read(credential:FinancialCredential,method:PilotPaymentMethod,amount:string,attempt:FinancialAttempt,allowAbsence?:boolean):Promise<void>;
-}
 interface Operation extends RowDataPacket,InitialNavigationHistory {
   turno_id: number; amount: string; external_reference: string; mp_idempotency_key: string;
   order_payload: string; order_payload_hash: Buffer; account_id: number; binding_id: number; seller_id: string;
@@ -52,11 +47,10 @@ function matches(row: Operation, credential: FinancialCredential) {
 
 /** No runtime registration: pilot_compatible stays unchanged. Only explicit injected readiness can admit. */
 export function createPetOrderDispatcher(db: Database, resolver: FinancialCredentialResolver, gateway: OrdersGateway,
-  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract,preflight?:ProductionCreationPreflight) {
+  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract) {
   const creationPilot=pilot?Object.freeze({...pilot}):undefined;
-  const selectedPreflight=preflight?Object.freeze({...preflight,method:Object.freeze({...preflight.method})}):undefined;
   async function rejectPrepared(localId:number,id:string):Promise<boolean>{
-    if(!selectedPreflight||!creationPilot||localId!==creationPilot.localId)return false;
+    if(!creationPilot||localId!==creationPilot.localId)return false;
     return locked(db,localId,id,async(connection,row)=>{
       if(row.create_admitted_at!==null||row.checkout_state!=='prepared'||row.application_id!==creationPilot.applicationId
         ||row.environment!=='production'||row.binding_id!==creationPilot.bindingId||row.seller_id!==creationPilot.sellerId
@@ -74,7 +68,6 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
     const claimId = randomUUID();
     let admitted: Operation;
     let received:OrderSnapshot|undefined;
-    let preflight:{attempt:FinancialAttempt;payloadHash:Buffer}|undefined;
     try {
       const [existing] = await db.query<RowDataPacket[]>(`SELECT o.create_admitted_at FROM pet_booking_operations o
         JOIN locales l ON l.id=o.local_id WHERE o.id=? AND o.local_id=? AND o.deposit_required=1
@@ -86,26 +79,6 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       const resolved = await resolver.resolveForCreation(localId, operationId);
       if (!resolved.available) {await rejectPrepared(localId,operationId);return { status: 'not_admitted', code: resolved.code };}
       credential = resolved.credential;
-      if(selectedPreflight){
-        if(!creationPilot||!diagnostics)throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');
-        preflight=await locked(db,localId,operationId,async(connection,row)=>{
-          if(!creationReady()||!matches(row,credential)||!isProductionPilotOrderPayload({externalReference:row.external_reference,
-            amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash}))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-          await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
-          const [pins]=await connection.query<RowDataPacket[]>(`SELECT facts,payload_hash FROM pet_financial_attempt_events
-            WHERE local_id=? AND operation_id=? AND kind='get' AND phase='started'
-              AND JSON_UNQUOTE(JSON_EXTRACT(facts,'$.stage'))='payment_method_selection' LIMIT 2`,[localId,operationId]);
-          const pin=pins.length===1?financialEvidenceObject(pins[0].facts):null;
-          if(!pin||pin.selectedMethodId!==selectedPreflight.method.id||pin.selectedMethodType!==selectedPreflight.method.type
-            ||!Buffer.isBuffer(pins[0].payload_hash)||!pins[0].payload_hash.equals(row.order_payload_hash))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
-          const attempt=await diagnostics.start(credential,'get',{reader:connection,facts:{stage:'payment_methods',
-            selectedMethodId:selectedPreflight.method.id,selectedMethodType:selectedPreflight.method.type}});
-          return {attempt,payloadHash:Buffer.from(row.order_payload_hash)};
-        });
-        if(!creationReady())throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
-        await selectedPreflight.read(credential,selectedPreflight.method,creationPilot.amount,preflight.attempt,
-          selectedPreflight.allowAccountMoneyCatalogueAbsence);
-      }
       admitted = await locked(db, localId, operationId, async (connection, row) => {
         if (!creationReady() || !matches(row, credential) || credential.localId !== localId || credential.operationId !== operationId
           || credential.purpose !== 'creation' || row.create_admitted_at !== null || row.order_id !== null
@@ -130,22 +103,10 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
           || !['read','write','offline_access'].every(scope => String(account[0].scopes).split(' ').includes(scope))) {
           throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         }
-        if(creationPilot)await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
-        if(selectedPreflight){
-          if(!preflight||!preflight.payloadHash.equals(row.order_payload_hash))throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');
-          const [events]=await connection.query<RowDataPacket[]>(`SELECT facts,payload_hash,credential_revision FROM pet_financial_attempt_events
-            WHERE attempt_id=? AND local_id=? AND operation_id=? AND kind='get' AND phase='result'`,[preflight.attempt.id,localId,operationId]);
-          const result=events.length===1?financialEvidenceObject(events[0].facts):null;
-          const strict=result?.methodActive===true&&result.amountWithinLimits===true
-            &&result.catalogueConclusion===undefined&&result.catalogueDecision===undefined;
-          const experimental=selectedPreflight.allowAccountMoneyCatalogueAbsence===true&&selectedPreflight.method.type==='account_money'
-            &&credential.environment==='production'&&row.amount==='100.00'
-            &&result?.httpStatus===200&&result.catalogueConclusion==='not_verified_absent'
-            &&result.catalogueDecision==='experimental_absence_allowed'&&result.methodActive===undefined&&result.amountWithinLimits===undefined;
-          if(!result||result.stage!=='payment_methods'||result.outcome!=='parsed'||(!strict&&!experimental)
-            ||result.selectedMethodId!==selectedPreflight.method.id||result.selectedMethodType!==selectedPreflight.method.type
-            ||events[0].credential_revision!==credential.credentialRevision||!Buffer.isBuffer(events[0].payload_hash)
-             ||!events[0].payload_hash.equals(preflight.payloadHash))throw new OrdersGatewayError('PET_ORDER_DIAGNOSTIC_UNAVAILABLE');
+        if(creationPilot){
+          if(!isProductionPilotOrderPayload({externalReference:row.external_reference,amount:row.amount,
+            payload:row.order_payload,payloadHash:row.order_payload_hash}))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
+          await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
         }
         // Re-read DB clock after every lock/guard. Never admit known-expired hold/credential.
         if (!creationReady()) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');

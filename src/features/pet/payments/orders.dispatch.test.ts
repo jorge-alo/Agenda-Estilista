@@ -17,13 +17,14 @@ function resolver(f:Fixture) {
 }
 function runtime(f:Fixture,op:Operation,hook?:(init?:RequestInit)=>Promise<Response>) {
   const seen:{body:unknown;key:string|null}[]=[];
+  const productionPilot=f.ctx.environment==='production';
   const gateway=createOrdersGateway(async(input,init)=>{
     assert.equal(String(input),'https://api.mercadopago.com/v1/orders');
     seen.push({body:init?.body,key:new Headers(init?.headers).get('X-Idempotency-Key')});
     const persisted=await state(f,op);
     assert.ok(persisted.create_admitted_at); assert.equal(persisted.credential_revision_used,1);
-    return hook?hook(init):Response.json(response(f,op));
-  });
+    return hook?hook(init):Response.json(response(f,op,productionPilot?{processing_mode:'manual',capture_mode:'automatic'}:{}));
+  },5000,undefined,undefined,productionPilot?{payloadProfile:'production_pilot'}:{});
   const credentials=resolver(f);
   return {seen,gateway,credentials,dispatcher:createPetOrderDispatcher(pool,credentials,gateway,()=>true)};
 }
@@ -190,7 +191,7 @@ test('stage A dispatch: tuple/quota denied before credential work; external muta
 });
 
 test('stage A dispatch: two guarded processes admit the own quota row once and preserve immutable bytes/key',async()=>{
-  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op),db=pilotDatabase(f);
+  const {f,pilot,op}=await b1Prepared(),r=runtime(f,op),db=pilotDatabase(f);
   const one=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>true,undefined,pilot);
   const two=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>true,undefined,pilot);
   const results=await Promise.all([one.dispatchCreation(f.localId,op.id),two.dispatchCreation(f.localId,op.id)]);
@@ -202,7 +203,7 @@ test('stage A dispatch: two guarded processes admit the own quota row once and p
 });
 
 test('stage A dispatch: conditions changed after credential resolution are rejected again under admission locks',async()=>{
-  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);
+  const {f,pilot,op}=await b1Prepared(),r=runtime(f,op);
   const credentials={...r.credentials,resolveForCreation:async(localId:number,id:string)=>{
     const value=await r.credentials.resolveForCreation(localId,id);
     await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);return value;
@@ -211,9 +212,16 @@ test('stage A dispatch: conditions changed after credential resolution are rejec
   assert.equal(r.seen.length,0);assert.equal((await state(f,op)).create_admitted_at,null);
 });
 
+test('Orders stage 1: a well-hashed non-pilot payload is rejected before durable admission',async()=>{
+  const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);
+  const dispatcher=createPetOrderDispatcher(pilotDatabase(f),r.credentials,r.gateway,()=>true,undefined,pilot);
+  assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'not_admitted');
+  assert.equal((await state(f,op)).create_admitted_at,null);assert.equal(r.seen.length,0);
+});
+
 for(const change of ['creation_gate','settings','unlink','credential_revision'] as const){
   test(`stage A dispatch: ${change} closing after commit cannot erase admission or allow another POST`,async()=>{
-    const {f,pilot}=await pilotFixture(),op=await operation(f),r=runtime(f,op);let open=true;
+     const {f,pilot,op}=await b1Prepared(),r=runtime(f,op);let open=true;
     const db=pilotDatabase(f,async()=>{
       if(change==='creation_gate')open=false;
       else if(change==='settings')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
@@ -223,7 +231,7 @@ for(const change of ['creation_gate','settings','unlink','credential_revision'] 
     const dispatcher=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>open,undefined,pilot);
     assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'uncertain');
     const row=await state(f,op);assert.ok(row.create_admitted_at);assert.ok(row.next_reconcile_at);
-    assert.equal(row.checkout_state,'uncertain');assert.equal(row.claim_id,null);assert.equal(row.mp_idempotency_key,op.key);
+     assert.equal(row.checkout_state,'rejected');assert.equal(row.claim_id,null);assert.equal(row.mp_idempotency_key,op.key);
     assert.equal(row.order_id,null);assert.equal(r.seen.length,0);
     open=true;assert.equal((await dispatcher.dispatchCreation(f.localId,op.id)).status,'already_admitted');assert.equal(r.seen.length,0);
   });
@@ -231,9 +239,9 @@ for(const change of ['creation_gate','settings','unlink','credential_revision'] 
 
 for(const outcome of ['response','failure'] as const){
   test(`stage A dispatch: gates closing during ${outcome} retain identity or uncertainty and durable follow-up`,async()=>{
-    const {f,pilot}=await pilotFixture(),op=await operation(f),entered=deferred(),finish=deferred();let open=true;
+     const {f,pilot,op}=await b1Prepared(),entered=deferred(),finish=deferred();let open=true;
     const r=runtime(f,op,async()=>{entered.resolve();await finish.wait;
-      if(outcome==='failure')throw new Error('SIMULATED_CONNECTION_LOST');return Response.json(response(f,op));});
+       if(outcome==='failure')throw new Error('SIMULATED_CONNECTION_LOST');return Response.json(response(f,op,{processing_mode:'manual',capture_mode:'automatic'}));});
     const dispatcher=createPetOrderDispatcher(pilotDatabase(f),r.credentials,r.gateway,()=>open,undefined,pilot);
     const running=dispatcher.dispatchCreation(f.localId,op.id);
     await Promise.race([entered.wait,running.then(result=>{throw new Error(`HTTP_NOT_REACHED:${result.status}`);})]);
