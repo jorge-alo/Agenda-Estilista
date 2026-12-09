@@ -14,9 +14,14 @@ import { validarLocalContext } from "./payments/settings.controller";
 import disponibilidadRouter from "./disponibilidad/disponibilidad.routes";
 import turnosRouter from "./turnos/turnos.routes";
 import { solicitudesAdminRouter } from "./solicitudes/solicitudes.routes";
+import historialRouter from "./historial/historial.routes";
 
 const petRouter = Router();
 
+petRouter.use("/historial", (_req, res, next) => {
+  res.set("Cache-Control", "no-store");
+  next();
+});
 petRouter.use('/payments/operations',(_req,res,next)=>{res.set('Cache-Control','no-store');next();});
 petRouter.use(authMiddleware);
 petRouter.use("/payments/settings", validarLocalContext);
@@ -35,5 +40,6 @@ petRouter.use(paymentOperationsRouter);
 petRouter.use(disponibilidadRouter);
 petRouter.use(turnosRouter);
 petRouter.use(solicitudesAdminRouter);
+petRouter.use(historialRouter);
 
 export default petRouter;
