@@ -289,6 +289,103 @@ test('B1 association: created without URL records association but does not expos
   assert.equal(row.payment_state,'none');assert.ok(row.next_reconcile_at);
 });
 
+test('stage 3 evidence: sparse accredited CREATE retains exposure and a subsequent GET can apply credit',async()=>{
+  const {f,pilot,op}=await b1Prepared(),db=pilotDatabase(f),credentials=resolver(f),methods:string[]=[];
+  const gateway=createOrdersGateway(async(_url,init)=>{
+    const method=String(init?.method);methods.push(method);
+    return Response.json(response(f,op,{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',
+      ...(method==='GET'?{transactions:{payments:[{
+        id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',
+      }]}}:{})}));
+  },5000,undefined,undefined,{payloadProfile:'production_pilot'});
+  const dispatcher=createPetOrderDispatcher(db,credentials,gateway,()=>true,undefined,pilot);
+  assert.deepEqual(await dispatcher.dispatchCreation(f.localId,op.id),{status:'uncertain'});
+  const associated=await state(f,op),evidence=financialEvidenceObject(associated.financial_evidence);
+  assert.equal(evidence?.initialNavigation,'blocked');assert.ok(evidence?.unappliedCredit);
+  assert.equal(evidence?.reviewObservation,undefined);assert.equal(associated.accredited_amount,'0.00');
+  assert.equal(associated.estado,'pendiente_pago');assert.equal(associated.checkout_url,null);
+  const worker=createPetOrderReconciler({db,resolver:credentials,gateway,dispatcher:{dispatchCreation:async()=>{throw new Error('CREATE_FORBIDDEN');}},
+    scope:{applicationId:pilot.applicationId,environment:'production',local:{localId:f.localId,bindingId:f.bindingId,sellerId:pilot.sellerId},
+      pilot:{clienteId:f.clienteId,slug:'pelu2',amount:'1.00'}}});
+  assert.equal((await worker.runOperation(f.localId,op.id)).status,'processed');
+  const paid=await state(f,op);
+  assert.deepEqual(methods,['POST','GET']);assert.equal(paid.accredited_amount,'1.00');
+  assert.equal(paid.estado,'activo');assert.equal(paid.requires_review,0);assert.equal(paid.checkout_url,null);
+});
+
+for(const signal of ['refunded','charged_back','accredited with live attempt'] as const){
+  test(`stage 3 evidence: ${signal} from CREATE blocks later credit`,async()=>{
+    const {f,pilot,op}=await b1Prepared(),db=pilotDatabase(f),credentials=resolver(f),now=Date.now();
+    const at=(step:number)=>new Date(now+step*1000).toISOString();
+    const contradictory=signal==='accredited with live attempt';
+    const payment={id:'p1',status:'processing',status_detail:'in_process',paid_amount:'0.00'};
+    const initial=contradictory?{status:'processed',status_detail:'accredited',transactions:{payments:[payment]}}
+      :{status:signal,status_detail:undefined};
+    let reply:Record<string,unknown>={};const methods:string[]=[];
+    const gateway=createOrdersGateway(async(input,init)=>{
+      const method=String(init?.method);methods.push(method);
+      assert.equal(new URL(String(input)).pathname,method==='POST'?'/v1/orders':`/v1/orders/ORD_${op.id}`);
+      return Response.json(response(f,op,method==='POST'?{...initial,
+        checkout_url:undefined,last_updated_date:at(0)}:reply));
+    },5000,undefined,undefined,{payloadProfile:'production_pilot'});
+    const dispatcher=createPetOrderDispatcher(db,credentials,gateway,()=>true,undefined,pilot);
+    const worker=createPetOrderReconciler({db,resolver:credentials,gateway,dispatcher:{dispatchCreation:async()=>{throw new Error('CREATE_FORBIDDEN');}},
+      scope:{applicationId:pilot.applicationId,environment:'production',local:{localId:f.localId,bindingId:f.bindingId,sellerId:pilot.sellerId},
+        pilot:{clienteId:f.clienteId,slug:'pelu2',amount:'1.00'}}});
+    assert.deepEqual(await dispatcher.dispatchCreation(f.localId,op.id),{status:'uncertain'});
+    const associated=await state(f,op),anchor=financialEvidenceObject(associated.financial_evidence)?.reviewObservation;
+    assert.equal(financialEvidenceObject(financialEvidenceObject(anchor)?.order)?.status,initial.status);
+    assert.deepEqual(financialEvidenceObject(anchor)?.evidencePresence,{payments:contradictory,refunds:false,chargebacks:false});
+    if(contradictory)assert.deepEqual(financialEvidenceObject(anchor)?.payments,[payment]);
+    for(const observation of [...(contradictory?[]:[{checkout_url:undefined,last_updated_date:at(1)}]),
+      {status:'processed',status_detail:'accredited',last_updated_date:at(2),total_paid_amount:'1.00',transactions:{
+        payments:[{id:'p1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],refunds:[],chargebacks:[]}}]){
+      reply=observation;
+      await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
+      assert.equal((await worker.runOperation(f.localId,op.id)).status,'processed');
+      const row=await state(f,op),saved=financialEvidenceObject(row.financial_evidence);
+      assert.equal(row.order_id,associated.order_id);assert.equal(row.mp_idempotency_key,associated.mp_idempotency_key);
+      assert.equal(row.estado,'pendiente_pago');assert.equal(row.payment_state,'none');assert.equal(row.accredited_amount,'0.00');
+      assert.equal(row.requires_review,1);assert.ok(row.next_reconcile_at);assert.equal(row.checkout_url,null);
+      assert.deepEqual(saved?.reviewObservation,anchor);assert.equal(financialEvidenceObject(saved?.lastObservation)?.reviewObservation,undefined);
+    }
+    assert.deepEqual(methods,contradictory?['POST','GET']:['POST','GET','GET']);
+  });
+}
+
+test('stage 3 evidence: CREATE association rollback retains the first stored adverse observation without stealing a claim',async()=>{
+  const {f,pilot,op}=await b1Prepared(),base=pilotDatabase(f),entered=deferred(),finish=deferred();
+  let posts=0,failed=false;
+  const db:Pick<Pool,'query'|'getConnection'>={...base,getConnection:async()=>{
+    const connection=await base.getConnection();return new Proxy(connection,{get(target,key){
+      if(key==='query')return (sql:string,values?:unknown[])=>{
+        if(sql.includes('SET order_id=COALESCE')){failed=true;throw new Error('FIXTURE_ASSOCIATION_WRITE_FAILED');}
+        return target.query(sql,values);
+      };
+      const value:unknown=Reflect.get(target,key);return typeof value==='function'?value.bind(target):value;
+    }});
+  }};
+  const gateway=createOrdersGateway(async(_url,init)=>{
+    assert.equal(init?.method,'POST');posts++;entered.resolve();await finish.wait;
+    return Response.json(response(f,op,{status:'processing',status_detail:'in_process'}));
+  },5000,undefined,undefined,{payloadProfile:'production_pilot'});
+  const running=createPetOrderDispatcher(db,resolver(f),gateway,()=>true,undefined,pilot).dispatchCreation(f.localId,op.id);
+  await Promise.race([entered.wait,running.then(result=>{throw new Error(`HTTP_NOT_REACHED:${result.status}`);})]);
+  const other=randomUUID(),saved={order:{id:`ORD_${op.id}`,status:'refunded'},
+    evidencePresence:{payments:false,refunds:false,chargebacks:false},payments:[],refunds:[],chargebacks:[]};
+  try{
+    await q(`UPDATE pet_booking_operations SET order_id=?,claim_id=?,claim_action='get',
+      claim_expires_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)),financial_evidence=CAST(? AS JSON) WHERE id=? AND local_id=?`,
+      [`ORD_${op.id}`,other,JSON.stringify({initialNavigation:'blocked',lastObservation:saved}),op.id,f.localId]);
+  }finally{finish.resolve();}
+  assert.equal((await running).status,'uncertain');assert.equal(failed,true);assert.equal(posts,1);
+  const row=await state(f,op),history=financialEvidenceObject(row.financial_evidence);
+  assert.deepEqual(history?.reviewObservation,saved);
+  assert.equal(financialEvidenceObject(financialEvidenceObject(history?.lastObservation)?.order)?.status,'processing');
+  assert.equal(row.order_id,`ORD_${op.id}`);assert.equal(row.claim_id,other);assert.equal(row.claim_action,'get');
+  assert.equal(row.checkout_url,null);assert.equal(row.estado,'pendiente_pago');assert.equal(row.accredited_amount,'0.00');
+});
+
 for(const patch of [{status:'processing',status_detail:'in_process'},{total_paid_amount:'0.25'},{status_detail:'expired'}]){
   test(`B1 association: noninitial ${Object.keys(patch)[0]} records identity but never offers Checkout`,async()=>{
     const {f,pilot,op}=await b1Prepared();

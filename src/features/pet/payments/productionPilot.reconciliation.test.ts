@@ -224,14 +224,19 @@ test('Orders stage 1: concurrent dispatch permits one POST; pause in-flight reta
   Object.assign(env,{PET_FINANCIAL_RECONCILIATION_ENABLED:'true',PET_FINANCIAL_PILOT_ENDS_AT:'2001-01-01T00:00:00.000Z',PET_FINANCIAL_PILOT_PAYMENT_METHOD_ID:''});
   await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,f.localId]);
   let searches=0;
+  const recoveredOrder=response(f,op,{processing_mode:'manual',capture_mode:'automatic'});
   const recovery=createPetFinancialRuntime({db,env,fetchImpl:async(url,init)=>{
     searches++;assert.equal(init?.method,'GET');assert.ok(String(url).includes('/v1/orders?'));
-    return Response.json({data:[response(f,op,{processing_mode:'manual',capture_mode:'automatic'})],paging:{total:'1'}});
+    return Response.json({data:[recoveredOrder],paging:{total:'1'}});
   }})!;
   assert.equal((await recovery.reconciler.runCycle()).processed,1);const after=await state(f,op);
   assert.equal(searches,1);assert.equal(posts,1);assert.equal(after.order_id,`ORD_${op.id}`);assert.ok(after.next_reconcile_at);
-  assert.equal(after.mp_idempotency_key,uncertain.mp_idempotency_key);assert.equal(after.checkout_url,null);
-  assert.equal(after.payment_state,'none');assert.equal(after.review_reason,'UNKNOWN_PROVIDER_STATE');
+  assert.equal(after.mp_idempotency_key,uncertain.mp_idempotency_key);
+  assert.equal(String(after.create_admitted_at),String(uncertain.create_admitted_at));
+  assert.equal(String(after.expires_at),String(uncertain.expires_at));assert.ok(new Date(after.expires_at).getTime()>Date.now());
+  assert.equal(after.estado,'pendiente_pago');
+  assert.equal(after.checkout_url,recoveredOrder.checkout_url);assert.equal(after.checkout_state,'ready');
+  assert.equal(after.payment_state,'none');assert.equal(after.requires_review,0);assert.equal(after.review_reason,null);
 });
 
 test('Orders stage 1: lost admission ACK performs no POST and keeps the marker and key',async t=>{

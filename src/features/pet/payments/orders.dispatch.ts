@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financial-authority';
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
-import { orderPayloadHash, OrdersGatewayError, boundedOrderObservation, financialEvidenceObject, checkoutAlreadyBlocked,
+import { orderPayloadHash, OrdersGatewayError, financialEvidenceObject, checkoutAlreadyBlocked,
   isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import type { ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 import { safeCheckoutUrl } from './receipt';
+import { inspectEvidence, retainEvidence } from './orders.evidence';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
@@ -151,13 +152,17 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
         await locked(db, localId, operationId, async (connection, row) => {
           if (!matches(row, credential)) return;
           if(received&&row.order_id!==null&&received.id!==row.order_id)code='PET_ORDER_IDENTITY_MISMATCH';
-          // A failed request is not an observation; even after rollback only an associated snapshot can block Checkout.
-          if(code!=='PET_ORDER_IDENTITY_MISMATCH'&&received?.id===row.order_id&&isB1Operation(row)&&!isAwaitingPayerObservation(received)){
-            await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),checkout_url=NULL,
-              checkout_state='rejected',next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
-              version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[withInitialNavigation(JSON.stringify({
-                ...financialEvidenceObject(row.financial_evidence),lastObservation:JSON.parse(boundedOrderObservation(received))
-              }),true),operationId,localId]);
+          // Only an already-associated B1 response can contribute facts after association rollback.
+          if(code!=='PET_ORDER_IDENTITY_MISMATCH'&&received?.id===row.order_id&&isB1Operation(row)){
+            const inspected=inspectEvidence(row,received),block=!isAwaitingPayerObservation(received);
+            if(block||inspected.hasNewFacts){
+              const evidence=retainEvidence(inspected);
+              await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),
+                checkout_url=IF(?,NULL,checkout_url),checkout_state=IF(?,'rejected',checkout_state),
+                next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
+                version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+                [block?withInitialNavigation(evidence,true):evidence,block,block,operationId,localId]);
+            }
           }
           if(row.claim_id!==claimId)return;
           await connection.query(`UPDATE pet_booking_operations SET
@@ -198,8 +203,8 @@ async function associate(db: Database, localId: number, operationId: string, cre
         reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[result.id,operationId,localId]);
       return false;
     }
-    const evidence=b1?withInitialNavigation(blocked?JSON.stringify({...financialEvidenceObject(row.financial_evidence),
-      lastObservation:JSON.parse(boundedOrderObservation(result))}):boundedOrderObservation(result),blocked):null;
+    const inspected=b1?inspectEvidence(row,result):null;
+    const evidence=inspected?withInitialNavigation(retainEvidence(inspected),blocked):null;
     const url=result.checkoutUrl??(b1&&row.order_id===result.id?safeCheckoutUrl(row.checkout_url):null);
     const ready = time[0]?.live === 1 && url !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state)
       &&(!b1||(!blocked&&Boolean(pilot)&&isProductionPilotOrderPayload({externalReference:row.external_reference,
@@ -210,10 +215,10 @@ async function associate(db: Database, localId: number, operationId: string, cre
       claim_action=IF(claim_id=?,NULL,claim_action),claim_expires_at=IF(claim_id=?,NULL,claim_expires_at),
       claim_id=IF(claim_id=?,NULL,claim_id),next_reconcile_at=LEAST(COALESCE(next_reconcile_at,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3)),
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1
-      ${b1?',financial_evidence=CAST(? AS JSON)':''}
+      ${evidence!==null?',financial_evidence=CAST(? AS JSON)':''}
       WHERE id=? AND local_id=?`, [result.id,ready,url,blocked||!b1,ready?'ready':blocked?'rejected':b1&&row.checkout_state==='dispatched'?'uncertain':null,result.status,result.statusDetail,
-      claimId,claimId,claimId,...(b1?[evidence]:[]),operationId,localId]);
-    // No payment evidence, money or booking state is inferred from a creation response.
+      claimId,claimId,claimId,...(evidence!==null?[evidence]:[]),operationId,localId]);
+    // A creation response can retain facts, but cannot apply money or change the booking state.
     return ready;
   });
 }

@@ -109,7 +109,7 @@ function transport(c:Context){
   return {ops,outcomes,count,fetchImpl};
 }
 type Transport=ReturnType<typeof transport>;
-async function settle(c:Context,http:Transport,runtime:NonNullable<ReturnType<typeof createPetFinancialRuntime>>,op:Operation,outcome:'paid'|'unpaid'|'refunded'='paid'){
+async function settle(c:Context,http:Transport,runtime:NonNullable<ReturnType<typeof createPetFinancialRuntime>>,op:Operation,outcome:'paid'|'unpaid'='paid'){
   if(outcome!=='paid')await closeHold(c,op);
   http.outcomes.set(op.id,outcome);
   await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[op.id,c.f.localId]);
@@ -131,7 +131,7 @@ test('SQ integration: ten sequential durable operations, replay and explicit exp
       assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,created.op.id)).status,'not_admitted');
     }else{
       assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,created.op.id)).status,'ready');
-      await settle(c,http,runtime,created.op,i===3?'unpaid':i===4?'refunded':'paid');
+       await settle(c,http,runtime,created.op,i===3?'unpaid':'paid');
     }
   }
   assert.equal(http.count.posts,9);assert.equal(await ready(c),false);await assert.rejects(reserve(c),denied);
@@ -175,13 +175,26 @@ test('SQ history: an old webhook/incomplete observation blocks both creation pha
   assert.equal(await productionPilotCreationAllowed(c.db,policy.pilot,c.f.localId,next.id,'creation_credentials'),false);
   assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'not_admitted');assert.equal(http.count.posts,httpBefore);
   http.outcomes.set(first.id,'incomplete');await runtime.reconciler.runOperation(c.f.localId,first.id);
-  const old=await state(c.f,first);assert.equal(old.payment_state,'paid');assert.equal(old.requires_review,1);
+  const old=await state(c.f,first);assert.equal(old.payment_state,'paid');assert.equal(old.requires_review,0);
   assert.equal(await productionPilotQuotaAvailable(c.db,c.f.localId,10,next.id),false);
   // Explicitly model the already-admitted send phase; only its claim is live, older work still vetoes it.
   const claim=randomUUID();await q(`UPDATE pet_booking_operations SET create_admitted_at=UTC_TIMESTAMP(3),checkout_state='dispatched',
     credential_revision_used=1,claim_id=?,claim_action='create',claim_expires_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)) WHERE id=? AND local_id=?`,[claim,next.id,c.f.localId]);
   assert.equal(await productionPilotCreationAllowed(c.db,policy.pilot,c.f.localId,next.id,'creation_dispatch',claim),false);
   assert.equal(http.count.posts,httpBefore);
+});
+
+test('SQ review: full refund stays open and blocks the next reservation under the temporary pilot contract',async t=>{
+  const c=await setup(t),http=transport(c),runtime=createPetFinancialRuntime({...c,fetchImpl:http.fetchImpl})!;
+  const first=(await reserve(c)).op;http.ops.set(first.id,first);
+  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,first.id)).status,'ready');
+  await closeHold(c,first);
+  http.outcomes.set(first.id,'refunded');
+  assert.equal((await runtime.reconciler.runOperation(c.f.localId,first.id)).status,'processed');
+  const old=await state(c.f,first);assert.equal(old.estado,'cancelado');assert.equal(old.requires_review,1);
+  assert.equal(old.refunded_amount,'0.00');assert.ok(old.next_reconcile_at);
+  assert.equal(await ready(c),false);await assert.rejects(reserve(c,randomUUID(),21),denied);
+  assert.equal(http.count.posts,1);
 });
 
 test('Orders stage 1: canceled/expired without evidence still blocks the next pilot reservation',async t=>{
