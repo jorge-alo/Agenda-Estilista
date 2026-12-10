@@ -50,6 +50,10 @@ export class OrdersGatewayError extends Error {
     | 'PET_ORDER_INVALID_PAYLOAD' | 'PET_ORDER_DIAGNOSTIC_UNAVAILABLE', readonly retryAfterMs: number | null = null,
     readonly field?:string, public diagnosticAttemptId?:string) { super(code); }
 }
+/** The identity read succeeded, but local authorization no longer permits the mutation. */
+export class OrderCancelDeferred extends OrdersGatewayError {
+  constructor() { super('PET_ORDER_UNAVAILABLE'); }
+}
 export function amountInCents(value: unknown): bigint {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,7})(\.[0-9]{1,2})?$/.test(value)) {
     throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
@@ -465,10 +469,13 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
     }
   }
   async function request(path: string, credential: FinancialCredential, facts:Record<string,unknown>,attempt:FinancialAttempt|undefined,
-    method = 'GET', body?: string, key?: string,resource:'orders'|'payment_methods'='orders',strictUtf8=false): Promise<unknown> {
+    method = 'GET', body?: string, key?: string,resource:'orders'|'payment_methods'='orders',strictUtf8=false,
+    canSend?: () => Promise<boolean>): Promise<unknown> {
     if (!(credential instanceof FinancialCredential)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
     // Also runs between cancel's identity GET and its POST; no remote request bypasses runtime scope.
     await beforeRequest?.(credential);
+    // Scope and diagnostic preparation have completed. No further await before invoking transport.
+    if(canSend && !await canSend())throw new OrderCancelDeferred();
     const controller = new AbortController(), timer = setTimeout(() => controller.abort(), timeoutMs);
     function limited<T>(promise: Promise<T>): Promise<T> {
       return new Promise((resolve, reject) => {
@@ -494,7 +501,15 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       await attempt?.record('headers',facts).catch(()=>undefined);
       const httpError=()=>new OrdersGatewayError(response!.status===404?'PET_ORDER_NOT_FOUND':response!.status===409?'PET_ORDER_CONFLICT':'PET_ORDER_UNAVAILABLE',
         Number.isSafeInteger(milliseconds)?milliseconds:null);
-      const parsed=await readBoundedGatewayJson(response,strictUtf8,facts,limited,httpError);
+      let parsed:unknown;
+      try { parsed=await readBoundedGatewayJson(response,strictUtf8,facts,limited,httpError); }
+      catch(error) {
+        // Once an error response provides Retry-After, a failed body read must not discard it.
+        if(!response.ok&&Number.isSafeInteger(milliseconds)&&error instanceof OrdersGatewayError&&error.retryAfterMs===null){
+          throw new OrdersGatewayError(error.code,milliseconds,error.field);
+        }
+        throw error;
+      }
       if(!response.ok){Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});throw httpError();}
       // Quarantined hint only. It is NOT used for association or money unless the complete parser succeeds.
       if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))facts.candidateOrderId=(parsed as Record<string,unknown>).id;
@@ -580,14 +595,17 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       return { kind: 'found' as const, order,diagnosticAttemptId:attempt?.id };
       });
     },
-    async cancel(credential: FinancialCredential, expected: OrderExpectation, id: string, persistedKey: string) {
+    async cancel(credential: FinancialCredential, expected: OrderExpectation, id: string, persistedKey: string,
+      canSend?: () => Promise<boolean>) {
       validateReference(credential, expected);
       if (!ORDER_ID.test(id) || !UUID.test(persistedKey)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       // Check immutable receiver/reference BEFORE a destructive call, not only in its response.
       const before = await get(credential,expected,id);
       if (before.status !== 'created' || !hasVerifiedUnpaidEvidence(before)) return before;
+      if(canSend && !await canSend())throw new OrderCancelDeferred();
       return execute(credential,'cancel',async(attempt,facts)=>{
-        const result=parseOrder(await request(`/${encodeURIComponent(id)}/cancel`,credential,facts,attempt,'POST',undefined,persistedKey),credential,expected,id);
+        const result=parseOrder(await request(`/${encodeURIComponent(id)}/cancel`,credential,facts,attempt,'POST',undefined,persistedKey,
+          'orders',false,canSend),credential,expected,id);
         Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result));result.diagnosticAttemptId=attempt?.id;return result;
       });
     },

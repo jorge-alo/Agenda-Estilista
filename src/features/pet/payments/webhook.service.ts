@@ -1,6 +1,7 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { financialScopeFilter, type FinancialOperationScope } from './financial.policy';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
+import { preserveJournalRetryAfter, prioritizeReconcile } from './orders.schedule';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 export class PetWebhookQueueError extends Error { constructor() { super('PET_WEBHOOK_QUEUE_UNAVAILABLE'); } }
@@ -36,8 +37,9 @@ export function createPetOrderWebhookQueue(db: Database, env: Readonly<Record<st
           AND ${filter.sql} FOR UPDATE`,
         [operationId,localId,turnoId,applicationId,environment,orderId,...filter.values]);
       if (rows.length !== 1) { await connection.commit(); return false; }
+      await preserveJournalRetryAfter(connection,localId,operationId);
       const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
-        next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
+        next_reconcile_at=${prioritizeReconcile},reconcile_generation=reconcile_generation+1,
         updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND application_id=? AND environment=? AND order_id=?`,
         [operationId,localId,applicationId,environment,orderId]);
       if (updated.affectedRows !== 1) throw new PetWebhookQueueError();

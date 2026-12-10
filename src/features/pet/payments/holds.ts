@@ -1,6 +1,7 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { isPetRolloutLocal, readPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
+import { preserveJournalRetryAfter, prioritizeReconcile } from './orders.schedule';
 
 type Reader = Pick<Pool, "query"> | Pick<PoolConnection, "query">;
 type Database = Pick<Pool, "query" | "getConnection">;
@@ -63,6 +64,7 @@ async function closeHold(
        AND estilista_id IS NULL AND estado='pendiente_pago'`, [turnoId, localId]);
   if (updated.affectedRows !== 1) throw new PetHoldIntegrityError();
   const noDispatch = hold.exposed === 0 && hold.checkout_state === "prepared";
+  if (hold.exposed === 1) await preserveJournalRetryAfter(connection,localId,hold.id);
   const moneyReason = reason === "expired" ? "PAYMENT_LATE" : "PAYMENT_WITHOUT_ACTIVE_RESERVATION";
   const reviewReason = hold.money === 1
     ? (["DISPUTED", "FINANCIAL_MISMATCH"].includes(hold.review_reason ?? "") ? hold.review_reason : moneyReason)
@@ -71,13 +73,13 @@ async function closeHold(
   await connection.query(
     `UPDATE pet_booking_operations SET cancellation_reason=?,
        checkout_state=IF(?,'rejected',checkout_state),
-       next_reconcile_at=IF(?,NULL,CAST(? AS DATETIME(3))),reconcile_generation=reconcile_generation+1,
+       next_reconcile_at=IF(?,NULL,${prioritizeReconcile}),reconcile_generation=reconcile_generation+1,
        requires_review=IF(?,1,requires_review),review_reason=?,
        review_opened_at=IF(?,IF(?,CAST(? AS DATETIME(3)),COALESCE(review_opened_at,CAST(? AS DATETIME(3)))),review_opened_at),
        review_acknowledged_at=IF(?,NULL,review_acknowledged_at),review_actor_user_id=IF(?,NULL,review_actor_user_id),
        review_resolved_at=IF(?,NULL,review_resolved_at),
        updated_at=CAST(? AS DATETIME(3)),version=version+1 WHERE id=? AND local_id=? AND turno_id=?`,
-    [reason, noDispatch, noDispatch, now, hold.money, reviewReason, hold.money, newMoneyReview, now, now,
+     [reason, noDispatch, noDispatch, hold.money, reviewReason, hold.money, newMoneyReview, now, now,
       newMoneyReview, newMoneyReview, newMoneyReview, now, hold.id, localId, turnoId]);
   // Financial state, evidence, original receiver, key, deadline and existing I/O claim stay unchanged.
 }

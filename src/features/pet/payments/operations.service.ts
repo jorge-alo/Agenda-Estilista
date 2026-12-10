@@ -3,6 +3,7 @@ import { pool } from '../../../config/db';
 import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { resolvePetFinancialPolicy, financialScopeFilter, type FinancialOperationScope } from './financial.policy';
+import { preserveJournalRetryAfter, prioritizeReconcile, reconcileError } from './orders.schedule';
 
 export class PaymentOperationError extends Error {
   constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
@@ -21,7 +22,7 @@ interface OperationRow extends RowDataPacket{
   id:string;version:number;turno_id:number;fecha:string;hora:string;estado:string;cancellation_reason:string|null;
   cliente_nombre:string;mascota_nombre:string|null;amount:string;payment_state:string;accredited_amount:string;refunded_amount:string;
   requires_review:number;review_reason:string|null;opened:string|null;acknowledged:string|null;resolved:string|null;
-  verified:string|null;next:string|null;claim:string|null;last_attempt:string|null;last_error_code:string|null;
+  verified:string|null;next:string|null;claim:string|null;reconcile_error:number;last_error_code:string|null;
   seller_id:string;environment:string;order_id:string|null;financial_evidence:unknown;sort_at:string;
 }
 const SELECT=`SELECT o.*,DATE_FORMAT(t.fecha,'%Y-%m-%d') AS fecha,TIME_FORMAT(t.hora,'%H:%i') AS hora,t.estado,
@@ -33,7 +34,7 @@ const SELECT=`SELECT o.*,DATE_FORMAT(t.fecha,'%Y-%m-%d') AS fecha,TIME_FORMAT(t.
   DATE_FORMAT(o.verified_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS verified,
   DATE_FORMAT(o.next_reconcile_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS next,
   DATE_FORMAT(o.claim_expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS claim,
-  DATE_FORMAT(o.last_attempt_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS last_attempt
+  ${reconcileError('o.')} AS reconcile_error
   FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
   LEFT JOIN mascotas m ON m.id=t.mascota_id AND m.local_id=o.local_id
   WHERE o.local_id=? AND o.deposit_required=1`;
@@ -192,17 +193,20 @@ export async function requestPaymentReconciliation(actor:PaymentActor,value:unkn
       if(policy.profile==='production_pilot'&&policy.executionEnabled&&policy.scope.local?.localId===actor.localId)executionScope=policy.scope;
     } catch { /* Missing/invalid configuration never writes queue work. */ }
     if(!executionScope?.pilot)throw new PaymentOperationError(409,'PET_INTEGRATION_UNAVAILABLE');
-    const row=await locked(connection,actor.localId,operationId),clock=await receiptClock(connection);
+    const initial=await locked(connection,actor.localId,operationId);
     const filter=financialScopeFilter(executionScope,'');
-    const [eligible]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+    const [eligible]=await connection.query<RowDataPacket[]>(`SELECT create_admitted_at FROM pet_booking_operations WHERE id=? AND local_id=?
       AND deposit_required=1 AND ${filter.sql} FOR SHARE`,[operationId,actor.localId,...filter.values]);
     if(eligible.length!==1)throw notFound();
-    const next=iso(row.next),attempt=iso(row.last_attempt),claim=iso(row.claim),live=claim!==null&&claim>clock;
-    const backoff=Boolean(row.last_error_code&&next&&next>clock),pending=next!==null&&next<=clock;
-    if(!live&&!backoff&&!pending)await connection.query(`UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3),
+    const journalWait=eligible[0].create_admitted_at!==null
+      &&await preserveJournalRetryAfter(connection,actor.localId,operationId,initial.claim!==null);
+    const row=journalWait?await locked(connection,actor.localId,operationId):initial,clock=await receiptClock(connection);
+    const next=iso(row.next),claim=iso(row.claim),live=claim!==null&&claim>clock;
+    const backoff=row.reconcile_error===1&&next!==null&&next>clock,pending=next!==null&&next<=clock;
+    if(!live&&!backoff&&!pending)await connection.query(`UPDATE pet_booking_operations SET next_reconcile_at=${prioritizeReconcile},
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[operationId,actor.localId]);
     return {detail:dto(await locked(connection,actor.localId,operationId),await receiptClock(connection),true),
-      retryAfter:live&&claim?Math.max(2,Math.ceil((Date.parse(claim)-Date.parse(clock))/1000))
-        :backoff&&next?Math.max(2,Math.ceil((Date.parse(next)-Date.parse(clock))/1000)):2};
+       retryAfter:Math.max(2,...[live?claim:null,backoff?next:null].flatMap(date=>date?
+         [Math.ceil((Date.parse(date)-Date.parse(clock))/1000)]:[]))};
   });
 }

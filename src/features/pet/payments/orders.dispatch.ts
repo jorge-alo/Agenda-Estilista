@@ -10,6 +10,7 @@ import type { ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotDispatch, productionPilotCreationAllowed } from './productionPilot.admission';
 import { safeCheckoutUrl } from './receipt';
 import { inspectEvidence, retainEvidence } from './orders.evidence';
+import { preserveJournalRetryAfter, preserveLateRetryAfter, prioritizeReconcile, reconcileFailureClock } from './orders.schedule';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
@@ -151,6 +152,10 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       try {
         await locked(db, localId, operationId, async (connection, row) => {
           if (!matches(row, credential)) return;
+          const lostClaim=row.claim_id!==claimId;
+          if(lostClaim)await preserveLateRetryAfter(connection,localId,operationId,safe.retryAfterMs??0,
+            'create',credential.credentialRevision);
+          await preserveJournalRetryAfter(connection,localId,operationId,lostClaim&&row.claim_id!==null,lostClaim);
           if(received&&row.order_id!==null&&received.id!==row.order_id)code='PET_ORDER_IDENTITY_MISMATCH';
           // Only an already-associated B1 response can contribute facts after association rollback.
           if(code!=='PET_ORDER_IDENTITY_MISMATCH'&&received?.id===row.order_id&&isB1Operation(row)){
@@ -159,7 +164,7 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
               const evidence=retainEvidence(inspected);
               await connection.query(`UPDATE pet_booking_operations SET financial_evidence=CAST(? AS JSON),
                 checkout_url=IF(?,NULL,checkout_url),checkout_state=IF(?,'rejected',checkout_state),
-                next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+1,
+                next_reconcile_at=${prioritizeReconcile},reconcile_generation=reconcile_generation+1,
                 version=version+1,updated_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
                 [block?withInitialNavigation(evidence,true):evidence,block,block,operationId,localId]);
             }
@@ -167,11 +172,12 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
           if(row.claim_id!==claimId)return;
           await connection.query(`UPDATE pet_booking_operations SET
             checkout_state=IF(order_id IS NULL AND checkout_state='dispatched','uncertain',checkout_state),
-            claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,last_error_code=?,
-            next_reconcile_at=TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3)),reconcile_generation=reconcile_generation+1,
+             claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+             next_reconcile_at=GREATEST(${prioritizeReconcile},TIMESTAMPADD(MICROSECOND,?,${reconcileFailureClock})),
+             last_attempt_at=${reconcileFailureClock},last_error_code=?,reconcile_generation=reconcile_generation+1,
             updated_at=UTC_TIMESTAMP(3),version=version+1
             WHERE id=? AND local_id=? AND claim_id=?`,
-            [code, Math.max(15000, safe.retryAfterMs ?? 0) * 1000,operationId,localId,claimId]);
+             [Math.max(15000, safe.retryAfterMs ?? 0) * 1000,code,operationId,localId,claimId]);
         });
       } catch { /* Persisted admission/due survive; no second POST, no raw errors or secrets. */ }
       return { status: 'uncertain', code };
@@ -191,6 +197,7 @@ async function associate(db: Database, localId: number, operationId: string, cre
     if (!matches(row, credential) || !row.create_admitted_at || result.externalReference !== row.external_reference
       || result.applicationId !== row.application_id || result.sellerId !== row.seller_id
       || (row.order_id !== null && row.order_id !== result.id)) throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
+    await preserveJournalRetryAfter(connection,localId,operationId);
     const [time] = await connection.query<RowDataPacket[]>(`SELECT (t.estado='pendiente_pago' AND o.expires_at>UTC_TIMESTAMP(3)
       AND t.pet_deposit_expires_at=o.expires_at AND o.requires_review=0 AND o.cancellation_reason IS NULL) AS live
       FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
@@ -199,7 +206,7 @@ async function associate(db: Database, localId: number, operationId: string, cre
     if(b1&&row.claim_id!==claimId&&isAwaitingPayerObservation(result)){
       // Identity only: a late CREATE cannot publish, replace or erase the link.
       if(row.order_id===null)await connection.query(blocked?`UPDATE pet_booking_operations SET order_id=?,
-        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`:`UPDATE pet_booking_operations SET order_id=?,next_reconcile_at=UTC_TIMESTAMP(3),
+        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`:`UPDATE pet_booking_operations SET order_id=?,next_reconcile_at=${prioritizeReconcile},
         reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[result.id,operationId,localId]);
       return false;
     }
@@ -213,7 +220,7 @@ async function associate(db: Database, localId: number, operationId: string, cre
       checkout_url=IF(?,?,IF(?,NULL,checkout_url)),checkout_state=COALESCE(?,checkout_state),
       provider_status=COALESCE(provider_status,?),provider_status_detail=COALESCE(provider_status_detail,?),
       claim_action=IF(claim_id=?,NULL,claim_action),claim_expires_at=IF(claim_id=?,NULL,claim_expires_at),
-      claim_id=IF(claim_id=?,NULL,claim_id),next_reconcile_at=LEAST(COALESCE(next_reconcile_at,UTC_TIMESTAMP(3)),UTC_TIMESTAMP(3)),
+       claim_id=IF(claim_id=?,NULL,claim_id),next_reconcile_at=${prioritizeReconcile},
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1
       ${evidence!==null?',financial_evidence=CAST(? AS JSON)':''}
       WHERE id=? AND local_id=?`, [result.id,ready,url,blocked||!b1,ready?'ready':blocked?'rejected':b1&&row.checkout_state==='dispatched'?'uncertain':null,result.status,result.statusDetail,

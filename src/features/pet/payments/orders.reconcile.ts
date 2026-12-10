@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import type { FinancialCredentialResolver } from './credentials';
-import { amountInCents, hasCompleteOrderEvidence, hasVerifiedUnpaidEvidence, orderSearchRange, OrdersGatewayError,
+import { amountInCents, hasCompleteOrderEvidence, hasVerifiedUnpaidEvidence, orderSearchRange, OrderCancelDeferred, OrdersGatewayError,
   financialEvidenceObject,checkoutAlreadyBlocked,isAwaitingPayerObservation,
   isProductionPilotOrderPayload,orderObservation,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot,type OrdersGateway } from './orders.gateway';
@@ -9,6 +9,8 @@ import { financialScopeFilter, matchesFinancialScope, type FinancialOperationSco
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import { safeCheckoutUrl } from './receipt';
 import { inspectEvidence, requiresReadOnlyReconciliation, retainEvidence } from './orders.evidence';
+import { activeReconcileBackoff, noJournalRetryAfter, preserveJournalRetryAfter, preserveLateRetryAfter, prioritizeReconcile,
+  reconcileError, reconcileFailureClock } from './orders.schedule';
 import { isPetRolloutLocal, readPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 type RolloutEnvironment = Readonly<Record<string,string|undefined>>;
 
@@ -31,6 +33,7 @@ interface Claimed extends RowDataPacket,InitialNavigationHistory {
   review_acknowledged_at:string|null;
   claim_id: string | null; claim_action: string | null; turn_state: string; last_attempt_at: string | null;
   previous_delay_seconds: number | null;
+  previous_attempt_after_expiry: number | null; previous_was_backoff: number;
   order_payload:string;order_payload_hash:Buffer;checkout_url:string|null;
 }
 interface Work extends Claimed { claim_id: string; claim_action: 'get' | 'search' | 'cancel'; }
@@ -63,6 +66,33 @@ function evidenceChanged(previous:unknown,currentJson:string):boolean{
   if(previous===null)return true;
   try{const old=typeof previous==='string'?JSON.parse(previous):previous;return canonicalJson(old)!==canonicalJson(JSON.parse(currentJson));}
   catch{return true;}
+}
+// Compare only financial content from the existing observation. This projection never decides
+// whether a payment can be applied; it only determines the next normal read interval.
+function financialObservationKey(observation: Record<string,unknown> | null): string {
+  const fields=(value:unknown,keys:string[])=>{
+    const obj=financialEvidenceObject(value);
+    return keys.map(key=>{
+      const field=obj?.[key]??null;
+      return key.endsWith('amount')?cents(field)?.toString()??field:field;
+    });
+  };
+  const list=(key:string)=>{
+    const value=observation?.[key];
+    return Array.isArray(value)?[...new Set(value.map(item=>canonicalJson(fields(item,
+      ['id','payment_id','transaction_id','case_id','reference_id','status','status_detail','amount','paid_amount','refunded_amount','currency']))))].sort():null;
+  };
+  return canonicalJson([
+    fields(observation?.order,['id','status','status_detail','total_amount','total_paid_amount','currency']),
+    list('payments'),list('refunds'),list('chargebacks'),
+    fields(observation?.observedCounts,['payments','refunds','chargebacks']),
+  ]);
+}
+function financialObservationChanged(inspected:ReturnType<typeof inspectEvidence>):boolean {
+  // A compatible predecessor does not replace the observation anchored to a retained credit.
+  if(inspected.priorLive&&!inspected.complex&&inspected.facts.held)return inspected.hasNewFacts;
+  const previous=financialEvidenceObject(inspected.previous?.lastObservation)??inspected.previous;
+  return financialObservationKey(previous)!==financialObservationKey(inspected.latest);
 }
 interface Assessment {
   paymentState: PaymentState | null; accredited: bigint | null; refunded: bigint | null;
@@ -220,7 +250,7 @@ export function createPetOrderReconciler(input: {
       review_opened_at=IF(?,UTC_TIMESTAMP(3),IF(?,COALESCE(review_opened_at,UTC_TIMESTAMP(3)),review_opened_at)),
       review_acknowledged_at=IF(?,NULL,review_acknowledged_at),review_actor_user_id=IF(?,NULL,review_actor_user_id),
       review_resolved_at=IF(?,NULL,review_resolved_at),
-      next_reconcile_at=UTC_TIMESTAMP(3),reconcile_generation=reconcile_generation+?,updated_at=UTC_TIMESTAMP(3),version=version+1
+       next_reconcile_at=${prioritizeReconcile},reconcile_generation=reconcile_generation+?,updated_at=UTC_TIMESTAMP(3),version=version+1
       WHERE id=? AND local_id=?`,[evidence,blockNavigation,blockNavigation,review,promoteDispute,review,promoteDispute,review,
       promoteDispute,promoteDispute,promoteDispute,blockNavigation?1:0,row.id,row.local_id]);
     return true;
@@ -254,7 +284,8 @@ export function createPetOrderReconciler(input: {
       const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
         DATE_FORMAT(o.created_at,'%Y-%m-%d %H:%i:%s.%f') AS created_iso,
         DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso,
-        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at) AS previous_delay_seconds,
+        (o.last_attempt_at>=o.expires_at) AS previous_attempt_after_expiry,${reconcileError('o.')} AS previous_was_backoff
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
         WHERE o.id=? AND o.local_id=? AND o.deposit_required=1 AND ${claimFilter.sql} FOR UPDATE`,
       [operationId,localId,...claimFilter.values]);
@@ -268,6 +299,9 @@ export function createPetOrderReconciler(input: {
         AND (o.claim_id IS NULL OR o.claim_expires_at<=UTC_TIMESTAMP(3))) AS due
         FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?`,[operationId,localId]);
       if(due[0]?.due!==1)return null;
+      // Repair a due row once (e.g. after read-only inspection or an interrupted error cleanup).
+      // Persisting the date keeps discovery from returning the same operation every cycle.
+      if(row.create_admitted_at!==null&&await preserveJournalRetryAfter(connection,localId,operationId))return null;
       if(row.create_admitted_at===null && row.checkout_state==='prepared'){
         if(row.claim_id!==null)await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,
           claim_expires_at=NULL,version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,[operationId,localId,row.claim_id]);
@@ -290,17 +324,32 @@ export function createPetOrderReconciler(input: {
       return { ...row,claim_id:claimId,claim_action:action,cancel_idempotency_key:cancelKey??null } as Work;
     });
   }
-  async function fail(work:Work,code:string,retryAfterMs=0,snapshot?:OrderSnapshot):Promise<void>{
+  async function deferCancel(work:Work):Promise<void>{
+    await transaction(work.local_id,async connection=>{
+      const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
+      if(refs.length!==1)return;
+      await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
+      const [owned]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
+        WHERE id=? AND local_id=? AND claim_id=? FOR UPDATE`,[work.id,work.local_id,work.claim_id]);
+      if(owned.length!==1)return;
+      await preserveJournalRetryAfter(connection,work.local_id,work.id);
+      await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
+        updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,[work.id,work.local_id,work.claim_id]);
+    });
+  }
+  async function fail(work:Work,code:string,retry?:{delayMs:number;revision:number},snapshot?:OrderSnapshot):Promise<void>{
     await transaction(work.local_id,async(connection)=>{
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
       if(refs.length!==1)return;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
       const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
-        DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso,
-        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
         WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
       const row=rows[0];if(!row||!sameOrigin(row,work))return;
+      const lostClaim=row.claim_id!==work.claim_id;
+      if(lostClaim&&retry)await preserveLateRetryAfter(connection,row.local_id,row.id,retry.delayMs,work.claim_action,retry.revision);
+      await preserveJournalRetryAfter(connection,row.local_id,row.id,lostClaim&&row.claim_id!==null,lostClaim);
       // The association may have changed between application rollback and error cleanup.
       if(snapshot&&row.order_id!==null&&snapshot.id!==row.order_id)code='PET_ORDER_IDENTITY_MISMATCH';
       const identityMismatch=code==='PET_ORDER_IDENTITY_MISMATCH';
@@ -315,18 +364,17 @@ export function createPetOrderReconciler(input: {
       const reason:ReviewCode=code==='PET_MP_CREDENTIAL_UNAVAILABLE'?'CREDENTIAL_UNAVAILABLE'
         :code==='PET_ORDER_IDENTITY_MISMATCH'||code==='PET_ORDER_INVALID_PAYLOAD'?'FINANCIAL_MISMATCH'
         :code==='PET_ORDER_INVALID_RESPONSE'?'UNKNOWN_PROVIDER_STATE':'REMOTE_UNCERTAIN';
-      const delay=calculateReconcileBackoffMs(work.previous_delay_seconds,retryAfterMs);
-      const [gen]=await connection.query<RowDataPacket[]>('SELECT reconcile_generation FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
-      const newer=Number(gen[0]?.reconcile_generation)!==Number(work.reconcile_generation);
+      const delay=calculateReconcileBackoffMs(work.previous_was_backoff===1?work.previous_delay_seconds:null,retry?.delayMs);
       await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
-        checkout_state=IF(order_id IS NULL AND checkout_state='dispatched','uncertain',checkout_state),last_error_code=?,
-        next_reconcile_at=IF(?,UTC_TIMESTAMP(3),TIMESTAMPADD(MICROSECOND,?,UTC_TIMESTAMP(3))),
+        checkout_state=IF(order_id IS NULL AND checkout_state='dispatched','uncertain',checkout_state),
+        next_reconcile_at=GREATEST(${prioritizeReconcile},TIMESTAMPADD(MICROSECOND,?,${reconcileFailureClock})),
+        last_attempt_at=${reconcileFailureClock},last_error_code=?,
         requires_review=IF(?,1,requires_review),review_reason=IF(?,IF(review_reason IN ('DISPUTED','FINANCIAL_MISMATCH')
           OR (? AND review_reason IN ('PAYMENT_LATE','PAYMENT_WITHOUT_ACTIVE_RESERVATION','PARTIAL_REFUND')),review_reason,?),review_reason),
         review_opened_at=IF(?,COALESCE(review_opened_at,UTC_TIMESTAMP(3)),review_opened_at),
-        reconcile_generation=IF(?,reconcile_generation+1,reconcile_generation),updated_at=UTC_TIMESTAMP(3),version=version+1
+        updated_at=UTC_TIMESTAMP(3),version=version+1
         WHERE id=? AND local_id=? AND claim_id=?`,
-        [code,newer,delay*1000,openReview,openReview,reason!=='FINANCIAL_MISMATCH',reason,openReview,newer,work.id,work.local_id,work.claim_id]);
+        [delay*1000,code,openReview,openReview,reason!=='FINANCIAL_MISMATCH',reason,openReview,work.id,work.local_id,work.claim_id]);
     });
   }
   async function apply(work:Work,snapshot:OrderSnapshot):Promise<'applied'|'stale'|'lost'>{
@@ -335,8 +383,7 @@ export function createPetOrderReconciler(input: {
       if(refs.length!==1)return 'lost';
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
       const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
-        DATE_FORMAT(o.provider_updated_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS provider_updated_iso,
-        IF(o.last_attempt_at IS NULL,NULL,TIMESTAMPDIFF(SECOND,o.last_attempt_at,o.next_reconcile_at)) AS previous_delay_seconds
+        DATE_FORMAT(o.provider_updated_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS provider_updated_iso
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
         WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
       const row=rows[0];if(!row||!sameOrigin(row,work))return 'lost';
@@ -346,11 +393,12 @@ export function createPetOrderReconciler(input: {
         await retainFencedEvidence(connection,row,snapshot,blocksNavigation);
         if(row.claim_id!==work.claim_id)return 'lost';
         await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
-          next_reconcile_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,
+          next_reconcile_at=${prioritizeReconcile},updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,
           [work.id,work.local_id,work.claim_id]);return 'stale';
       }
       const [clockRows]=await connection.query<RowDataPacket[]>(`SELECT DATE_FORMAT(UTC_TIMESTAMP(3),'%Y-%m-%dT%H:%i:%s.%fZ') AS now,
-        (o.expires_at<=UTC_TIMESTAMP(3)) AS expired,(t.pet_deposit_expires_at=o.expires_at) AS coherent
+        (o.expires_at<=UTC_TIMESTAMP(3)) AS expired,(t.pet_deposit_expires_at=o.expires_at) AS coherent,
+        (o.expires_at<=TIMESTAMPADD(SECOND,120,UTC_TIMESTAMP(3))) AS near_deadline
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.id=? AND o.local_id=?`,[work.id,work.local_id]);
       const now=String(clockRows[0]?.now),expired=clockRows[0]?.expired===1;
       const blocked=b1&&(blocksNavigation||checkoutAlreadyBlocked(row)||expired||row.turn_state!=='pendiente_pago'||row.cancellation_reason!==null);
@@ -365,17 +413,22 @@ export function createPetOrderReconciler(input: {
         &&row.order_id===snapshot.id&&technicalReview&&!reviewObservation;
       const fillMissingUrl=remoteTime===null&&waiting&&row.requires_review===0&&work.claim_action==='get'
         &&row.order_id===snapshot.id&&row.checkout_url===null&&snapshot.checkoutUrl!==null;
+      const inspected=inspectEvidence(row,snapshot);
       if(fillMissingUrl||navigationRecovery||(storedTime!==null&&(remoteTime===null||remoteTime<storedTime))){
-        if(await retainFencedEvidence(connection,row,snapshot,blocksNavigation)){
-          await scheduleSuccessfulClaim(connection,row,work,15,false);return 'stale';
-        }
+        const retained=await retainFencedEvidence(connection,row,snapshot,blocksNavigation);
+        // An old or otherwise unusable response cannot resolve the pending follow-up. Keep the
+        // requested read even when a previous verification had closed the financial case, so a
+        // webhook wakeup is never silently erased by the next older observation.
+        const staleSeconds=expired?nextPollSeconds(work,true,false,
+          retained&&inspected.hasNewFacts&&financialObservationChanged(inspected)):15;
+        if(retained){await scheduleSuccessfulClaim(connection,work,staleSeconds);return 'stale';}
         if(fillMissingUrl){
           // An undated GET can fill a missing link, never replace one or apply financial evidence.
           await connection.query(`UPDATE pet_booking_operations SET checkout_url=?,checkout_state='ready'
             WHERE id=? AND local_id=? AND order_id=? AND checkout_url IS NULL AND claim_id=? AND reconcile_generation=?
             AND expires_at>UTC_TIMESTAMP(3)`,[snapshot.checkoutUrl,row.id,work.local_id,snapshot.id,work.claim_id,work.reconcile_generation]);
         }else if(navigationRecovery){
-          const pollSeconds=await nextPollSeconds(connection,row.id,work.local_id);
+          const pollSeconds=nextPollSeconds(work,expired,clockRows[0]?.near_deadline===1,false);
           await connection.query(`UPDATE pet_booking_operations SET checkout_url=COALESCE(checkout_url,?),
             checkout_state=IF(COALESCE(checkout_url,?) IS NOT NULL,'ready',checkout_state),
             requires_review=0,review_reason=NULL,review_opened_at=NULL,review_acknowledged_at=NULL,review_actor_user_id=NULL,
@@ -383,11 +436,10 @@ export function createPetOrderReconciler(input: {
             WHERE id=? AND local_id=? AND order_id=? AND claim_id=? AND reconcile_generation=?
               AND checkout_state IN ('dispatched','uncertain','ready') AND expires_at>UTC_TIMESTAMP(3)`,
             [snapshot.checkoutUrl,snapshot.checkoutUrl,row.id,work.local_id,snapshot.id,work.claim_id,work.reconcile_generation]);
-          await scheduleSuccessfulClaim(connection,row,work,pollSeconds,false);return 'stale';
+          await scheduleSuccessfulClaim(connection,work,pollSeconds);return 'stale';
         }
-        await scheduleSuccessfulClaim(connection,row,work,15,false);return 'stale';
+        await scheduleSuccessfulClaim(connection,work,staleSeconds);return 'stale';
       }
-      const inspected=inspectEvidence(row,snapshot);
       const {observed,accredited:accreditedBefore,refunded,complex,disputed}=inspected;
       const commercial=row.requires_review===1&&!technicalReview;
       const credit=observed.credit&&!complex&&!commercial;
@@ -434,7 +486,8 @@ export function createPetOrderReconciler(input: {
       const newReview=finalReviewReason!==null&&(finalReviewReason!==row.review_reason
         ||Boolean(row.requires_review&&row.review_acknowledged_at&&review&&evidenceChanged(row.financial_evidence,safeEvidence)));
       const due=complex||(!credit&&!unpaid);
-      const pollSeconds=due?await nextPollSeconds(connection,row.id,work.local_id):null;
+      const changed=financialObservationChanged(inspected)||paymentState!==row.payment_state||accredited!==accreditedBefore;
+      const pollSeconds=due?nextPollSeconds(work,expired,clockRows[0]?.near_deadline===1,changed):null;
       const checkoutClosed=['paid','refunded','closed_unpaid','disputed'].includes(paymentState)
         ||observed.terminal||row.turn_state==='cancelado'||expiredPending;
       const priorUrl=row.order_id===snapshot.id?safeCheckoutUrl(row.checkout_url):null;
@@ -451,7 +504,7 @@ export function createPetOrderReconciler(input: {
         order_id=COALESCE(order_id,?),provider_status=?,provider_status_detail=?,
         provider_updated_at=COALESCE(CAST(? AS DATETIME(3)),provider_updated_at),
         payment_state=?,accredited_amount=?,refunded_amount=?,financial_evidence=CAST(? AS JSON),
-        verified_at=UTC_TIMESTAMP(3),paid_at=IF(?=1,COALESCE(paid_at,UTC_TIMESTAMP(3)),paid_at),
+        verified_at=UTC_TIMESTAMP(3),last_attempt_at=UTC_TIMESTAMP(3),paid_at=IF(?=1,COALESCE(paid_at,UTC_TIMESTAMP(3)),paid_at),
          checkout_url=?,checkout_state=?,
         cancellation_reason=IF(?=1,COALESCE(cancellation_reason,'expired'),cancellation_reason),
         requires_review=?,review_reason=?,
@@ -473,32 +526,48 @@ export function createPetOrderReconciler(input: {
       return 'applied';
     });
   }
-  async function process(work:Work):Promise<void>{
+  async function process(work:Work):Promise<'processed'|'deferred'>{
     const credentialResult=await resolver.resolveForReconciliation(work.local_id,work.id);
-    if(!credentialResult.available){await fail(work,credentialResult.code);return;}
+    if(!credentialResult.available){await fail(work,credentialResult.code);return 'processed';}
     const credential=credentialResult.credential,expected={externalReference:work.external_reference,amount:work.amount};
     let snapshot:OrderSnapshot|undefined;
     try{
+      // Credential resolution can outlive a lease. Recheck before sending, including a
+      // durable restriction established by a response from a previous owner in the meantime.
+      const canSend=async()=>{
+        const [rows]=await db.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+          AND claim_id=? AND claim_expires_at>UTC_TIMESTAMP(3) AND NOT ${activeReconcileBackoff}`,[work.id,work.local_id,work.claim_id]);
+        return rows.length===1;
+      };
+      if(!await canSend())return 'deferred';
       if(work.claim_action==='search'){
         const {begin,end}=orderSearchRange(dbDateToIso(work.created_iso));
         const search=await gateway.search(credential,expected,begin,end);
-        if(search.kind!=='found'){await fail(work,search.kind==='ambiguous'?'PET_ORDER_AMBIGUOUS':'PET_ORDER_NOT_FOUND');return;}
+        if(search.kind!=='found'){await fail(work,search.kind==='ambiguous'?'PET_ORDER_AMBIGUOUS':'PET_ORDER_NOT_FOUND');return 'processed';}
         snapshot=search.order;
       }else if(work.claim_action==='cancel'){
-        if(!work.order_id||!work.cancel_idempotency_key){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return;}
-        snapshot=await gateway.cancel(credential,expected,work.order_id,work.cancel_idempotency_key);
+        if(!work.order_id||!work.cancel_idempotency_key){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return 'processed';}
+        const canCancel=async()=>{
+          const [rows]=await db.query<RowDataPacket[]>(`SELECT 1 AS permitted FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?
+            AND o.claim_id=? AND o.claim_action='cancel' AND o.claim_expires_at>UTC_TIMESTAMP(3) AND o.reconcile_generation=?
+            AND NOT ${activeReconcileBackoff} AND ${noJournalRetryAfter}`,[work.id,work.local_id,work.claim_id,work.reconcile_generation]);
+          return rows.length===1;
+        };
+        snapshot=await gateway.cancel(credential,expected,work.order_id,work.cancel_idempotency_key,canCancel);
       }else{
-        if(!work.order_id){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return;}
+        if(!work.order_id){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return 'processed';}
         snapshot=await gateway.get(credential,expected,work.order_id);
       }
       const applied=await apply(work,snapshot);
       if(snapshot.diagnosticAttemptId)await input.diagnostics?.application?.(credential,snapshot.diagnosticAttemptId,applied).catch(()=>undefined);
     }catch(error){
+      if(error instanceof OrderCancelDeferred){await deferCancel(work);return 'processed';}
       if(snapshot?.diagnosticAttemptId)await input.diagnostics?.application?.(credential,snapshot.diagnosticAttemptId,'application_failed').catch(()=>undefined);
       const code=error instanceof OrdersGatewayError?error.code:'PET_ORDER_UNAVAILABLE';
-      const retry=error instanceof OrdersGatewayError?error.retryAfterMs??0:0;
+      const retry=error instanceof OrdersGatewayError&&error.retryAfterMs?{delayMs:error.retryAfterMs,revision:credential.credentialRevision}:undefined;
       await fail(work,code,retry,snapshot);
     }
+    return 'processed';
   }
   async function processOperation(localId:number,operationId:string):Promise<'processed'|'deferred'>{
     const claimed=await claim(localId,operationId);
@@ -506,7 +575,7 @@ export function createPetOrderReconciler(input: {
     if(!claimed.claim_id){
       const result=await dispatcher.dispatchCreation(localId,claimed.id);
       if(result.status==='disabled'||result.status==='not_admitted')await deferPrepared(localId,claimed.id);
-    }else await process(claimed as Work);
+    }else return process(claimed as Work);
     return 'processed';
   }
   /** One UUID, same scope/due/backoff/claims/CAS; no queue discovery or scheduler. */
@@ -584,14 +653,15 @@ async function dueLocals(db:Database,after:number,scope?:FinancialOperationScope
     ORDER BY o.local_id LIMIT ${PAGE_LOCALS}`,[cursor,...filter.values]))[0].map(row=>Number(row.local_id));
   const locals=await select(after);return !locals.length&&after>0?select(0):locals;
 }
-async function nextPollSeconds(connection:PoolConnection,id:string,localId:number):Promise<number>{
-  const [rows]=await connection.query<RowDataPacket[]>(`SELECT expires_at<=UTC_TIMESTAMP(3) AS expired,
-    TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(3),expires_at) AS remaining FROM pet_booking_operations WHERE id=? AND local_id=?`,[id,localId]);
-  return rows[0]?.expired===1||Number(rows[0]?.remaining)<=120?15:60;
+function nextPollSeconds(work:Work,expired:boolean,nearDeadline:boolean,changed:boolean):number{
+  if(!expired)return nearDeadline?15:60;
+  if(changed||work.previous_attempt_after_expiry!==1||work.previous_was_backoff===1)return 60;
+  if(work.previous_delay_seconds===60)return 120;
+  return work.previous_delay_seconds===120||work.previous_delay_seconds===300?300:60;
 }
-async function scheduleSuccessfulClaim(connection:PoolConnection,row:Claimed,work:Work,seconds:number,immediate:boolean):Promise<void>{
+async function scheduleSuccessfulClaim(connection:PoolConnection,work:Work,seconds:number|null):Promise<void>{
   await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
-    next_reconcile_at=IF(?,UTC_TIMESTAMP(3),TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3))),updated_at=UTC_TIMESTAMP(3),version=version+1
-    WHERE id=? AND local_id=? AND claim_id=?`,[immediate,seconds,row.id,work.local_id,work.claim_id]);
+    next_reconcile_at=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)),last_attempt_at=UTC_TIMESTAMP(3),last_error_code=NULL,
+    updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,[seconds,work.id,work.local_id,work.claim_id]);
 }
 function formatCents(value:bigint):string{return `${value/100n}.${String(value%100n).padStart(2,'0')}`;}
