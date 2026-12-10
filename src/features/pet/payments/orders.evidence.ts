@@ -143,6 +143,23 @@ function contradictions(r:Reading,facts:Facts,context:Context) {
   return {claimsCredit,priorLive,conflict,review:conflict||r.adverse||r.truncated||unattributed};
 }
 
+/** Replay the credit proof from an already validated, persisted root. History can veto, never supply proof. */
+export function provesAppliedCredit(root:Evidence,amount:string,id:string):boolean {
+  if(['lastObservation','unappliedCredit','reviewObservation','disputeObservation','truncated','observedCounts']
+    .some(key=>key in root)||JSON.stringify(observationOnly(root)).length>60000)return false;
+  if('terminalOrderObserved' in root&&typeof root.terminalOrderObserved!=='boolean')return false;
+  const known=root.knownAttempt;
+  const attempt=typeof known==='object'?financialEvidenceObject(known):null;
+  if('knownAttempt' in root&&(!attempt||!tag(attempt.id)||Object.entries(attempt).some(([key,value])=>
+    !['id','status',...references].includes(key)||!tag(value))
+    ||(attempt.status!==undefined&&attempt.status!=='processed'&&!liveStatuses.has(String(attempt.status))
+      &&!unpaidStatuses.has(String(attempt.status)))))return false;
+  const reading=read(root),expected=cents(amount);
+  const facts:Facts={attempt,terminal:root.terminalOrderObserved===true,held:null,review:null,dispute:null};
+  const context:Context={id,expected,applied:false,appliedReading:null,processing:false};
+  return provesCredit(reading,expected,id)&&!contradictions(reading,facts,context).review;
+}
+
 function rememberAttempt(previous:Evidence|null,r:Reading):Evidence|null {
   if(!r.payment||(tag(previous?.id)&&r.paymentId!==null&&previous.id!==r.paymentId))return previous;
   const attempt:Evidence=r.paymentId===null?{...previous}:{...previous,id:r.paymentId};

@@ -2,6 +2,7 @@ import type { PoolConnection,RowDataPacket } from 'mysql2/promise';
 import { validId } from '../../mercadopago/oauth/oauth.types';
 import { validPilotOperationLimit } from './financial.policy';
 import { amountInCents,financialEvidenceObject,type OrderSnapshot } from './orders.gateway';
+import { provesAppliedCredit } from './orders.evidence';
 import { assessOrder } from './orders.reconcile';
 
 export interface PilotQuotaOperation{
@@ -32,24 +33,43 @@ function transactions(value:unknown):Record<string,string>[]|null{
   }
   return out;
 }
-/** Project only normalized stored evidence. Never cast JSON to a snapshot or trust preserved paid alone. */
-function storedSnapshot(row:PilotQuotaOperation):OrderSnapshot|null{
+function storedRoot(row:PilotQuotaOperation){
   const saved=financialEvidenceObject(row.financial_evidence);
   if(!saved||'lastObservation'in saved||'truncated'in saved)return null;
   const order=financialEvidenceObject(saved.order),presence=financialEvidenceObject(saved.evidencePresence);
-  if(!order||!presence||!['payments','refunds','chargebacks'].every(key=>presence[key]===true)
-    ||order.id!==row.order_id||row.external_reference!==row.id||order.currency!=='ARS'
+  if(!order||!presence||order.id!==row.order_id||row.external_reference!==row.id||order.currency!=='ARS'
     ||typeof order.status!=='string'||order.status!==row.provider_status||order.status_detail!==row.provider_status_detail
     ||!(order.status_detail===null||typeof order.status_detail==='string')
-    ||amountInCents(order.total_amount)!==amountInCents(row.amount)||typeof order.total_paid_amount!=='string')return null;
+    ||amountInCents(order.total_amount)!==amountInCents(row.amount))return null;
   if(order.updated_at!==null&&(typeof order.updated_at!=='string'||!Number.isFinite(Date.parse(order.updated_at))))return null;
   if(row.provider_updated_at!==null&&(typeof order.updated_at!=='string'
     ||Date.parse(order.updated_at)!==Date.parse(row.provider_updated_at)))return null;
+  return {saved,presence,status:order.status,detail:order.status_detail,updatedAt:order.updated_at,totalPaid:order.total_paid_amount};
+}
+type StoredRoot=NonNullable<ReturnType<typeof storedRoot>>;
+
+/** The stored presence bits describe the provider reading, not the normalized array length. */
+function normalizedCreditRoot({saved,presence,updatedAt}:StoredRoot,row:PilotQuotaOperation):boolean{
+  if(typeof saved.order!=='object'||typeof saved.evidencePresence!=='object'
+    ||(updatedAt===null)!==(row.provider_updated_at===null)||presence.payments!==true)return false;
+  return ['payments','refunds','chargebacks'].every(key=>{
+    const explicit=presence[key],list=saved[key];
+    if(typeof explicit!=='boolean')return false;
+    if(!explicit&&!(key in saved))return true;
+    return Array.isArray(list)&&(explicit||list.length===0)&&list.every(item=>typeof item==='object')
+      &&transactions(list)!==null;
+  });
+}
+
+/** Project only complete normalized evidence for the strict unpaid/refund assessor. */
+function storedSnapshot(row:PilotQuotaOperation,root:StoredRoot):OrderSnapshot|null{
+  const {saved,presence,status,detail,updatedAt,totalPaid}=root;
+  if(!['payments','refunds','chargebacks'].every(key=>presence[key]===true)||typeof totalPaid!=='string')return null;
   const payments=transactions(saved.payments),refunds=transactions(saved.refunds),chargebacks=transactions(saved.chargebacks);
   if(!payments||!refunds||!chargebacks)return null;
   return {id:row.order_id!,sellerId:row.seller_id,applicationId:row.application_id,externalReference:row.external_reference,
-    amount:row.amount,currency:'ARS',status:order.status,statusDetail:order.status_detail,checkoutUrl:null,
-    updatedAt:order.updated_at,totalPaidAmount:order.total_paid_amount,
+    amount:row.amount,currency:'ARS',status,statusDetail:detail,checkoutUrl:null,
+    updatedAt,totalPaidAmount:totalPaid,
     evidencePresence:{payments:true,refunds:true,chargebacks:true},transactions:{payments,refunds,chargebacks}};
 }
 
@@ -71,7 +91,14 @@ export function classifyPilotResolution(row:PilotQuotaOperation):PilotResolution
     }
     if(row.order_id===null||row.verified_at==null||row.next_reconcile_at!==null||row.last_error_code!==null
       ||!['ready','rejected'].includes(row.checkout_state))return 'blocked';
-    const snapshot=storedSnapshot(row);if(!snapshot)return 'blocked';
+    const root=storedRoot(row);if(!root)return 'blocked';
+    const expected=amountInCents(row.amount);
+    if(row.payment_state==='paid'){
+      return accredited===expected&&refunded===0n&&row.paid_at!=null&&row.cancellation_reason===null
+        &&['activo','completado'].includes(row.turn_state)&&normalizedCreditRoot(root,row)
+        &&provesAppliedCredit(root.saved,row.amount,row.order_id)?'paid':'blocked';
+    }
+    const snapshot=storedSnapshot(row,root);if(!snapshot)return 'blocked';
     const assessment=assessOrder(snapshot,row.amount);
     if(assessment.open||assessment.incomplete||assessment.review!==null||assessment.paymentState!==row.payment_state
       ||assessment.accredited!==accredited||assessment.refunded!==refunded)return 'blocked';
@@ -81,9 +108,6 @@ export function classifyPilotResolution(row:PilotQuotaOperation):PilotResolution
       payment.status==='processed'&&payment.status_detail==='accredited'
         ?amountInCents(payment.paid_amount)===amountInCents(payment.amount)
         :['rejected','canceled','cancelled'].includes(payment.status??''))))return 'blocked';
-    const expected=amountInCents(row.amount);
-    if(row.payment_state==='paid'&&accredited===expected&&refunded===0n&&row.paid_at!=null
-      &&row.cancellation_reason===null&&['activo','completado'].includes(row.turn_state))return 'paid';
     if(row.payment_state==='closed_unpaid'&&accredited===0n&&refunded===0n&&row.turn_state==='cancelado')return 'closed_unpaid';
     const closedOrder=['refunded','canceled','cancelled'].includes(snapshot.status)
       ||snapshot.status==='processed'&&snapshot.statusDetail==='accredited';

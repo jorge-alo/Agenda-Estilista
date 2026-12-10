@@ -55,7 +55,7 @@ const context=(c:Context)=>({localId:c.f.localId,clienteId:c.f.clienteId,slug:'p
 async function ready(c:Context){return (await readDepositIntegration(c.db,c.f.localId,c.env,context(c))).readiness==='ready';}
 
 /** Real local lock, readiness, idempotency and slot guard/INSERT. Scheduling itself reuses prior VERIFY. */
-async function reserve(c:Context,key:string=randomUUID(),day=20){
+async function reserve(c:Context,key:string=randomUUID(),day=20,priorReadiness?:Awaited<ReturnType<typeof readDepositIntegration>>){
   const connection=await c.db.getConnection(),date=`2099-10-${day}`;
   const hash=bookingPayloadHash({mascotaId:c.f.mascotaId,servicioId:c.f.servicioId,extraIds:[],fecha:date,hora:'10:00'});
   try{
@@ -63,7 +63,7 @@ async function reserve(c:Context,key:string=randomUUID(),day=20){
     await connection.query('SELECT id FROM locales WHERE id=? FOR UPDATE',[c.f.localId]);
     const replay=await readBookingOperation(connection,c.f.localId,c.f.clienteId,key,hash);
     if(replay){await connection.commit();return {receipt:replay,replay:true,op:await persisted(c,replay.operationId)};}
-    const integration=await readDepositIntegration(connection,c.f.localId,c.env,context(c));
+    const integration=priorReadiness??await readDepositIntegration(connection,c.f.localId,c.env,context(c));
     if(integration.readiness!=='ready'||!integration.receiver)throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
     const prepared=await prepareDepositOperation(connection,'pelu2','1.00',integration.receiver,'https://fixture.test','production_pilot');
     const [turn]=await connection.query<ResultSetHeader>(`INSERT INTO turnos(local_id,cliente_id,mascota_id,servicio_id,
@@ -101,10 +101,12 @@ function transport(c:Context){
     }
     assert.equal(init?.method,'GET');const op=[...ops.values()].find(value=>String(url).endsWith(`/ORD_${value.id}`));assert.ok(op);count.gets++;
     const outcome=outcomes.get(op.id)??'paid',unpaid=outcome==='unpaid';
+    // Omitted chargebacks alone no longer make an otherwise proven credit incomplete.
+    if(outcome==='incomplete')return Response.json(response(c.f,op,{status:'processed',status_detail:null}));
     return Response.json(response(c.f,op,{status:unpaid?'canceled':'processed',status_detail:unpaid?'canceled':'accredited',total_paid_amount:unpaid?'0.00':'1.00',
       transactions:{payments:unpaid?[]:[{id:`PAY_${op.id}`,status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],
         refunds:outcome==='refunded'?[{id:`REF_${op.id}`,transaction_id:`PAY_${op.id}`,status:'approved',amount:'1.00'}]:[],
-        ...(outcome==='incomplete'?{}:{chargebacks:[]})}}));
+        chargebacks:[]}}));
   };
   return {ops,outcomes,count,fetchImpl};
 }
@@ -118,6 +120,64 @@ async function settle(c:Context,http:Transport,runtime:NonNullable<ReturnType<ty
   assert.equal(row.requires_review,0);assert.equal(row.next_reconcile_at,null);assert.equal(row.checkout_url,null);
 }
 const denied=(error:unknown)=>error instanceof BookingOperationError&&error.code==='PET_DEPOSIT_NOT_READY';
+
+test('P2 integration: persisted applied credit allows the next INSERT and dispatch only within budget and without open review',async t=>{
+  const c=await setup(t),first=(await reserve(c)).op;
+  const orderId=`ORD_${first.id}`;
+  // Seed the applied P2 row. Do not repeat its approved acquisition/reconciliation reproduction.
+  const evidence={order:{id:orderId,status:'processed',status_detail:'accredited',currency:'ARS',total_amount:'1.00',
+    total_paid_amount:null,updated_at:null},evidencePresence:{payments:true,refunds:false,chargebacks:false},
+    payments:[{id:'PAY1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00'}],
+    refunds:[],chargebacks:[],orderEvidenceVersion:1,knownAttempt:{id:'PAY1',status:'processed'},initialNavigation:'blocked'};
+  await q(`UPDATE pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+    SET t.estado='activo',o.create_admitted_at=UTC_TIMESTAMP(3),o.credential_revision_used=1,o.checkout_state='rejected',
+    o.order_id=?,o.provider_status='processed',o.provider_status_detail='accredited',o.payment_state='paid',
+    o.accredited_amount='1.00',o.verified_at=UTC_TIMESTAMP(3),o.paid_at=UTC_TIMESTAMP(3),
+    o.financial_evidence=CAST(? AS JSON),o.next_reconcile_at=NULL WHERE o.id=? AND o.local_id=?`,
+  [orderId,JSON.stringify(evidence),first.id,c.f.localId]);
+  const integration=await readDepositIntegration(c.db,c.f.localId,c.env,context(c));
+  assert.equal(integration.readiness,'ready');assert.equal(integration.payloadProfile,'production_pilot');
+  const off={...c.env,PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false'};
+  assert.notEqual((await readDepositIntegration(c.db,c.f.localId,off,context(c))).readiness,'ready');
+
+  c.env.PET_FINANCIAL_PILOT_MAX_OPERATIONS='1';assert.equal(await ready(c),false);
+  // Feed the earlier readiness snapshot to reach the authoritative guard inside INSERT.
+  await assert.rejects(reserve(c,randomUUID(),21,integration),denied);
+  c.env.PET_FINANCIAL_PILOT_MAX_OPERATIONS='2';
+
+  // Model an acknowledged but still open review (421); no special status or override.
+  const openReview=()=>q(`UPDATE pet_booking_operations SET requires_review=1,review_reason='REMOTE_UNCERTAIN',
+    review_opened_at=UTC_TIMESTAMP(3),review_acknowledged_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,[first.id,c.f.localId]);
+  const resetFixtureReview=()=>q(`UPDATE pet_booking_operations SET requires_review=0,review_reason=NULL,
+    review_opened_at=NULL,review_acknowledged_at=NULL WHERE id=? AND local_id=?`,[first.id,c.f.localId]);
+  await openReview();assert.equal(await ready(c),false);
+  await assert.rejects(reserve(c,randomUUID(),21,integration),denied);
+  const [count]=await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM turnos WHERE local_id=?',[c.f.localId]);
+  assert.equal(Number(count.n),1); // The denied INSERTs also rolled back the new turn.
+  await resetFixtureReview();
+
+  const next=(await reserve(c,randomUUID(),21)).op,pilot=resolveProductionPilotContract(c.env),http=transport(c);
+  assert.notEqual(next.id,first.id);assert.notEqual(next.key,first.key);
+  http.ops.set(next.id,next);
+  const authorized=(phase:'creation_credentials'|'creation_dispatch',claimId?:string)=>
+    productionPilotCreationAllowed(c.db,pilot,c.f.localId,next.id,phase,claimId);
+  const runtime=createPetFinancialRuntime({...c,fetchImpl:async(url,init)=>{
+    assert.equal(init?.method,'POST');
+    const row=await state(c.f,next);assert.ok(row.claim_id);assert.equal(await authorized('creation_dispatch',row.claim_id),true);
+    return http.fetchImpl(url,init);
+  }})!;
+  assert.equal(await authorized('creation_credentials'),true);
+  await openReview();assert.equal(await authorized('creation_credentials'),false);
+  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'not_admitted');
+  assert.equal((await state(c.f,next)).create_admitted_at,null);assert.equal(http.count.posts,0);
+  await resetFixtureReview();
+  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'ready');
+  assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'already_admitted');
+  assert.deepEqual(http.count,{posts:1,gets:0});
+  const historical=await state(c.f,first);
+  assert.equal(historical.payment_state,'paid');assert.deepEqual(historical.financial_evidence,evidence);
+  assert.equal(await ready(c),false);
+});
 
 test('SQ integration: ten sequential durable operations, replay and explicit expansion preserve all history and B1',async t=>{
   const c=await setup(t),http=transport(c),runtime=createPetFinancialRuntime({...c,fetchImpl:http.fetchImpl})!;
@@ -176,6 +236,7 @@ test('SQ history: an old webhook/incomplete observation blocks both creation pha
   assert.equal((await runtime.dispatcher.dispatchCreation(c.f.localId,next.id)).status,'not_admitted');assert.equal(http.count.posts,httpBefore);
   http.outcomes.set(first.id,'incomplete');await runtime.reconciler.runOperation(c.f.localId,first.id);
   const old=await state(c.f,first);assert.equal(old.payment_state,'paid');assert.equal(old.requires_review,0);
+  assert.ok(old.financial_evidence.lastObservation);assert.ok(old.next_reconcile_at);
   assert.equal(await productionPilotQuotaAvailable(c.db,c.f.localId,10,next.id),false);
   // Explicitly model the already-admitted send phase; only its claim is live, older work still vetoes it.
   const claim=randomUUID();await q(`UPDATE pet_booking_operations SET create_admitted_at=UTC_TIMESTAMP(3),checkout_state='dispatched',
