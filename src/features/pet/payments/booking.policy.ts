@@ -11,12 +11,13 @@ import { productionPilotQuotaAvailable } from './productionPilot.quota';
 type Environment = Readonly<Record<string, string | undefined>>;
 export interface DepositPolicyRow { pet_deposit_enabled: number; pet_deposit_amount: string | null }
 
-export function publicBookingMode(env: Environment = process.env, context?:PilotBookingContext): PetBookingMode {
+export function publicBookingMode(env: Environment = process.env, context?:PilotBookingContext, row?:DepositPolicyRow): PetBookingMode {
   if(!context||!isPetRolloutLocal({id:context.localId,slug:context.slug,business_type:'PET_GROOMING'},env))return 'pilot_compatible';
   try {
     if(env.PET_FINANCIAL_PROFILE==='production_pilot'){
       // This rollout must never turn a process-global required flag into a change for other customers.
       if(!isProductionPilotParticipant(env,context))return 'pilot_compatible';
+      if(row?.pet_deposit_enabled===0)return 'pilot_compatible';
       resolveProductionPilotContract(env);
       return 'required';
     }
@@ -24,8 +25,8 @@ export function publicBookingMode(env: Environment = process.env, context?:Pilot
   }
   catch { throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY'); }
 }
-export function assertPublicBookingKey(key: string | undefined,context?:PilotBookingContext): void {
-  if (!key && publicBookingMode(process.env,context) === 'required') throw new BookingOperationError(400, 'PET_BOOKING_CLIENT_OUTDATED');
+export function assertPublicBookingKey(key: string | undefined,idempotencyRequired:boolean): void {
+  if (!key && idempotencyRequired) throw new BookingOperationError(400, 'PET_BOOKING_CLIENT_OUTDATED');
 }
 
 /** The shared operational predicate. Metadata-only, including inside the creation transaction. */
@@ -65,14 +66,19 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
 }
 
 export function effectiveDeposit(mode: PetBookingMode, row: DepositPolicyRow,context?:PilotBookingContext,env:Environment=process.env) {
+  if (mode === 'pilot_compatible' || row.pet_deposit_enabled === 0) return { required: false, amount: null } as const;
   if(isProductionPilotParticipant(env,context)){
     try{return {required:true,amount:resolveProductionPilotContract(env).amount} as const;}
     catch{throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');}
   }
-  if (mode === 'pilot_compatible') return { required: false, amount: null } as const;
   if (![0, 1].includes(row.pet_deposit_enabled)) throw new BookingOperationError(400, 'PET_DEPOSIT_INVALID_CONFIG');
   const required = row.pet_deposit_enabled === 1;
   if (required && (typeof row.pet_deposit_amount !== 'string' || !/^(?:0|[1-9]\d{0,7})\.\d{2}$/.test(row.pet_deposit_amount)
     || row.pet_deposit_amount === '0.00')) throw new BookingOperationError(400, 'PET_DEPOSIT_INVALID_CONFIG');
   return { required, amount: required ? row.pet_deposit_amount : null };
+}
+
+export function resolvePublicBookingPolicy(row:DepositPolicyRow,context:PilotBookingContext,env:Environment=process.env) {
+  const mode=publicBookingMode(env,context,row);
+  return {idempotencyRequired:mode==='required',deposit:effectiveDeposit(mode,row,context,env)};
 }

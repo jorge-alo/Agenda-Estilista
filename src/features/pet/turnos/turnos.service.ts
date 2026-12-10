@@ -9,7 +9,7 @@ import { bloquearConfiguracionCreacion } from "./turnos.creation-locks";
 import { requirePetPublicBookingEnabled, type PetPublicBookingLocal } from "../shared/publicBookingAccess";
 import { BookingOperationError, optionalBookingKey, bookingPayloadHash, insertFreeBookingOperation, insertDepositBookingOperation,
   prepareDepositOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
-import { assertPublicBookingKey, effectiveDeposit, publicBookingMode, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
+import { assertPublicBookingKey, resolvePublicBookingPolicy, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
 import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
 import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
@@ -101,9 +101,6 @@ async function crearTurnoPetTransaccional(
     throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
   }
   if(requestKey!==undefined)optionalBookingKey(requestKey);
-  const mode = session ? publicBookingMode(process.env,bookingContext) : 'pilot_compatible';
-  if (session) assertPublicBookingKey(requestKey,bookingContext);
-  const pilot=isProductionPilotParticipant(process.env,bookingContext)?resolveProductionPilotContract(process.env):undefined;
   const payloadHash = requestKey ? bookingPayloadHash(data) : null;
   const localId = autoridad.tipo === "PUBLIC" ? autoridad.session.localId : autoridad.localId;
   const clienteId = autoridad.tipo === "PUBLIC" ? autoridad.session.clienteId : autoridad.clienteId;
@@ -138,6 +135,9 @@ async function crearTurnoPetTransaccional(
         return { receipt, replay: true };
       }
     }
+    // Replays retain their original policy. New bookings use the preference under local X.
+    const policy = bookingContext ? resolvePublicBookingPolicy(locales[0],bookingContext) : null;
+    if (policy) assertPublicBookingKey(requestKey,policy.idempotencyRequired);
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
     await expirePetHoldsLocked(connection, localId);
@@ -178,9 +178,11 @@ async function crearTurnoPetTransaccional(
     if (!slot) throw new TurnoPetError(409, "PET_SLOT_UNAVAILABLE", "El horario ya no está disponible");
     const horaFin = minutosAHora(slot.endMinutes);
 
-    const deposit = session ? effectiveDeposit(mode, locales[0],bookingContext) : { required: false, amount: null };
+    const deposit = policy?.deposit;
     let prepared = null;
-    if (deposit.required) {
+    const pilot = deposit?.required && isProductionPilotParticipant(process.env,bookingContext)
+      ? resolveProductionPilotContract(process.env) : undefined;
+    if (deposit?.required) {
       const integration = await readDepositIntegration(connection,localId,process.env,bookingContext);
       if (!requestKey || !deposit.amount || integration.readiness !== 'ready' || !integration.receiver
         || integration.payloadProfile === null) {

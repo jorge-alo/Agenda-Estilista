@@ -6,8 +6,9 @@ import jwt from 'jsonwebtoken';
 import { obtenerOpcionesReserva,crearReservaPublicaIdempotente } from './publicBooking.service';
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from '../turnos/turnos.service';
 import { BookingOperationError } from '../payments/bookingOperation';
+import * as bookingPolicy from '../payments/booking.policy';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
-import { admin, body, call, context, counts, fixture, instrument, post, q, record, session,pool,
+import { admin, body, call, context, counts, fixture, instrument, post, q, record, rejected, session,pool,
   useBookingHarness, type Fixture } from './publicBooking.turnos.test-support';
 import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
@@ -83,6 +84,7 @@ test('production pilot: another authenticated customer of pelu2 keeps the free i
 test('production pilot: authorized cohort sees fixed/unavailable deposit; no key or predeploy pending cannot create a free or paid booking',async t=>{
   const f=await fixture();configure(f);projectPrivateFixtureAsPelu2(t,f);
   selectPrivateRolloutFixture(t,f.localId);
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
   const caps=await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2');
   assert.deepEqual(caps.bookingContract,{version:1,idempotencyRequired:true});
   assert.deepEqual(caps.deposit,{required:true,amount:'1.00',currency:'ARS',available:false});
@@ -126,6 +128,46 @@ async function b2Public(t:TestContext){
 }
 async function b2Rows(f:Fixture){return q<RowDataPacket[]>('SELECT o.*,t.estado FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.local_id=?',[f.localId]);}
 
+test('production pilot: HTTP uses locked preference for new bookings; explicit OFF stays free with either creation gate',async t=>{
+  const {f}=await b2Public(t), publicFixture={...f,slug:'pelu2'};
+  const setPreference=(enabled:boolean)=>q('UPDATE locales SET pet_deposit_enabled=? WHERE id=?',[Number(enabled),f.localId]);
+  const freeOptions=async()=>{
+    const response=await options(publicFixture);
+    assert.equal(response.status,200);
+    assert.deepEqual(record(response).bookingContract,{version:1,idempotencyRequired:false});
+    assert.deepEqual(record(response).deposit,{required:false,amount:null,currency:'ARS',available:true});
+  };
+  const readiness=t.mock.method(bookingPolicy,'readDepositIntegration',async()=>{throw new Error('READINESS_FORBIDDEN_FOR_FREE_BOOKING');});
+  process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';
+  process.env.PET_FINANCIAL_RECONCILIATION_ENABLED='false';
+  await setPreference(false);
+  await freeOptions();
+  await setPreference(true);
+  rejected(await post(publicFixture),400,'PET_BOOKING_CLIENT_OUTDATED');
+  assert.deepEqual(await counts(f),{turnos:0,extras:0});
+  readiness.mock.restore();
+  const blocked=await options(publicFixture);
+  assert.equal(blocked.status,200);
+  assert.deepEqual(record(blocked).deposit,{required:true,amount:'1.00',currency:'ARS',available:false});
+  const keyed=(hora:string)=>call('/api/pet/public/pelu2/turnos',{method:'POST',headers:{Authorization:`Bearer ${f.secret}`,
+    'Content-Type':'application/json','Idempotency-Key':randomUUID()},body:JSON.stringify(body(f,{hora}))});
+  rejected(await keyed('10:00'),409,'PET_DEPOSIT_NOT_READY');
+  await setPreference(false);
+  const freeReadiness=t.mock.method(bookingPolicy,'readDepositIntegration',async()=>{throw new Error('READINESS_FORBIDDEN_FOR_FREE_BOOKING');});
+  const legacy=await post(publicFixture); // The GET had required a deposit, but the locked preference now says OFF.
+  assert.equal(legacy.status,201);assert.equal(record(legacy).estado,'activo');assert.ok(!('operationId' in record(legacy)));
+  process.env.PET_FINANCIAL_RECONCILIATION_ENABLED='true';
+  process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='true';
+  await freeOptions();
+  const current=await keyed('12:00');
+  assert.equal(current.status,201);assert.equal(record(current).estado,'activo');
+  const [row]=await b2Rows(f);
+  assert.equal(row.id,record(current).operationId);assert.equal(row.deposit_required,0);assert.equal(row.order_payload,null);
+  assert.equal(freeReadiness.mock.callCount(),0);
+  const [events]=await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pet_financial_attempt_events WHERE local_id=?',[f.localId]);
+  assert.equal(Number(events.n),0);
+});
+
 test('Orders stage 1: admin pause preserves own Checkout and reconciliation; resume uses the same runtime and history',async t=>{
   const {f,applicationId,sellerId,userId}=await b2Public(t);
   process.env.PET_FINANCIAL_PILOT_MAX_OPERATIONS='10';
@@ -156,16 +198,18 @@ test('Orders stage 1: admin pause preserves own Checkout and reconciliation; res
       body:JSON.stringify({pet_deposit_enabled:enabled,pet_deposit_amount:'1.00'})});
     assert.equal(result.status,200);assert.equal(record(result).pet_deposit_enabled,enabled);assert.equal(record(result).pet_deposit_amount,'1.00');
   };
-  await settings(false);await assert.rejects(second(),denied);
+  await settings(false);
+  const free=await crearReservaPublicaIdempotente(context(f),'pelu2',body(f,{hora:'11:00'}),randomUUID());
+  assert.equal(free.receipt.estado,'activo');assert.equal(free.receipt.deposit.required,false);
   assert.deepEqual((await getOwnBookingReceipt(context(f),'pelu2',first.operationId)).checkout,first.checkout);
   paid=true;await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE local_id=? AND id=?',[f.localId,first.operationId]);
   assert.equal((await runtime.reconciler.runOperation(f.localId,first.operationId)).status,'processed');
   const done=await getOwnBookingReceipt(context(f),'pelu2',first.operationId);
   assert.equal(done.deposit.paymentStatus,'paid');assert.equal(done.checkout.status,'closed');
-  await assert.rejects(second(),denied);assert.equal((await b2Rows(f)).length,1);
+  assert.equal((await b2Rows(f)).filter(row=>row.deposit_required===1).length,1);
   await settings(true);const next=await second();assert.equal(next.receipt.checkout.status,'generating');
   paid=false;assert.equal((await runtime.dispatcher.dispatchCreation(f.localId,next.receipt.operationId)).status,'ready');
-  assert.equal(posts,2);assert.equal((await b2Rows(f)).length,2);
+  assert.equal(posts,2);assert.equal((await b2Rows(f)).filter(row=>row.deposit_required===1).length,2);
   await settings(false);
   await q(`UPDATE pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
     SET o.created_at=TIMESTAMPADD(SECOND,-901,UTC_TIMESTAMP(3)),o.expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3)),
@@ -207,19 +251,30 @@ test('Orders stage 1: options -> committed hold -> one Order without preflight -
   assert.equal((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit?.available,false);
   process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
   const replay=await crearReservaPublicaIdempotente(context(f),'pelu2',body(f),key);assert.equal(replay.replay,true);assert.equal(replay.receipt.operationId,created.receipt.operationId);
+  assert.deepEqual(replay.receipt.deposit,created.receipt.deposit);
   assert.equal(calls.length,1);paid=true;
   await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[created.receipt.operationId,f.localId]);
   const runtime=createPetFinancialRuntime({db:pool,env:process.env})!;assert.equal((await runtime.reconciler.runCycle()).processed,1);
   const final=await getOwnBookingReceipt(context(f),'pelu2',created.receipt.operationId);
   assert.equal(final.estado,'activo');assert.equal(final.deposit.paymentStatus,'paid');assert.equal(final.checkout.status,'closed');
   assert.deepEqual(calls,['POST https://api.mercadopago.com/v1/orders',`GET https://api.mercadopago.com/v1/orders/ORD_${created.receipt.operationId}`]);
+  process.env.PET_FINANCIAL_PILOT_MAX_OPERATIONS='10';
+  process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='true';
+  await q('UPDATE locales SET pet_deposit_enabled=1 WHERE id=?',[f.localId]);
+  assert.equal((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit?.available,true);
+  await q(`UPDATE pet_booking_operations SET requires_review=1,review_reason='REMOTE_UNCERTAIN',review_opened_at=UTC_TIMESTAMP(3)
+    WHERE id=? AND local_id=?`,[created.receipt.operationId,f.localId]);
+  assert.deepEqual((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit,
+    {required:true,amount:'1.00',currency:'ARS',available:false});
+  await assert.rejects(crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f,{hora:'12:00'}),randomUUID()),
+    (error:unknown)=>error instanceof BookingOperationError&&error.code==='PET_DEPOSIT_NOT_READY');
+  assert.equal((await b2Rows(f)).length,1);
 });
 
-test('B2 public: closed gates/settings, wrong amount and used quota never produce free fallback or another financial row',async t=>{
+test('B2 public: with settings ON, closed gates, wrong amount and used quota never produce free fallback or another financial row',async t=>{
   const {f}=await b2Public(t);let calls=0;t.mock.method(globalThis,'fetch',async()=>{calls++;throw new Error('HTTP_FORBIDDEN');});
-  for(const setting of ['gate','settings','amount'] as const){
+  for(const setting of ['gate','amount'] as const){
     if(setting==='gate')process.env.PET_FINANCIAL_PILOT_CREATION_ENABLED='false';
-    if(setting==='settings')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
     if(setting==='amount')await q("UPDATE locales SET pet_deposit_amount='2.00' WHERE id=?",[f.localId]);
     assert.equal((await obtenerOpcionesReserva(f.localId,f.clienteId,f.mascotaId,'pelu2')).deposit?.available,false);
     await assert.rejects(crearTurnoPetIdempotenteDesdeSesion(context(f),'pelu2',body(f),randomUUID()),

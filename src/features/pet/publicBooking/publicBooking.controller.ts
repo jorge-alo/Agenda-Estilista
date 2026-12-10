@@ -4,7 +4,8 @@ import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreaci
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { PetSessionRequestError } from '../session/session.types';
-import { assertPublicBookingKey } from '../payments/booking.policy';
+import { assertPublicBookingKey, publicBookingMode } from '../payments/booking.policy';
+import { isProductionPilotParticipant } from '../payments/financial.policy';
 import { pool } from '../../../config/db';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../shared/rolloutScope';
 
@@ -72,7 +73,11 @@ export async function crear(req: Request, res: Response, next: NextFunction): Pr
     const rollout = isPetRolloutLocal(await readPetRolloutLocal(pool,context.localId));
     // Legacy ignored this header, including malformed values. It must not opt another tenant in.
     const requestKey = rollout ? optionalBookingKey(req.headers["idempotency-key"]) : undefined;
-    assertPublicBookingKey(requestKey,{...context,slug});
+    const bookingContext = {...context,slug};
+    // For the production participant, only the locked preference can require a key.
+    if (!requestKey && !isProductionPilotParticipant(process.env,bookingContext)) {
+      assertPublicBookingKey(requestKey,publicBookingMode(process.env,bookingContext)==='required');
+    }
     const seleccion = validarCreacionPublica(req.body);
     if (requestKey) {
       const result = await crearReservaPublicaIdempotente(context, slug, seleccion, requestKey);

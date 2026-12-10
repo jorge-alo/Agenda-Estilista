@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import type { Pool } from 'mysql2/promise';
-import { effectiveDeposit, publicBookingMode } from './booking.policy';
+import { effectiveDeposit, publicBookingMode, resolvePublicBookingPolicy } from './booking.policy';
 import { createPetFinancialRuntime } from './financial.runtime';
 import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, resolveProductionPilotContract,
   PetFinancialConfigurationError,isPilotPaymentMethod,resolvePilotPaymentMethod } from './financial.policy';
@@ -56,12 +56,14 @@ test('production pilot: no flag, malformed scope or global required mode can byp
   }
 });
 
-test('production pilot: only pelu2 AND the authenticated test customer receive a required deposit contract',()=>{
+test('production pilot: only the authenticated pilot customer with settings ON receives a required deposit contract',()=>{
   const env=pilotEnvironment(),saved={pet_deposit_enabled:1,pet_deposit_amount:'7500.00'};
   const target={localId:10,clienteId:11,slug:'pelu2'};
   assert.equal(publicBookingMode(env,target),'required');
-  // The planned amount is fixed; disabling local settings must not produce a free fallback for this cohort.
-  assert.deepEqual(effectiveDeposit('required',{pet_deposit_enabled:0,pet_deposit_amount:null},target,env),{required:true,amount:'1.00'});
+  // The planned amount is fixed for paid bookings; explicit OFF authorizes a traditional booking.
+  assert.deepEqual(resolvePublicBookingPolicy(saved,target,env),{idempotencyRequired:true,deposit:{required:true,amount:'1.00'}});
+  assert.deepEqual(resolvePublicBookingPolicy({...saved,pet_deposit_enabled:0},target,env),
+    {idempotencyRequired:false,deposit:{required:false,amount:null}});
   for(const outsider of [{...target,clienteId:99},{...target,localId:99},{...target,slug:'otro-pet'},undefined]){
     assert.equal(publicBookingMode(env,outsider),'pilot_compatible');
     assert.deepEqual(effectiveDeposit(publicBookingMode(env,outsider),saved,outsider,env),{required:false,amount:null});

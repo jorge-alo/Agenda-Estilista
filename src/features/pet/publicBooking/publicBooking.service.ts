@@ -11,7 +11,7 @@ import { autorizarMascota } from "./publicBooking.authorization";
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from "../turnos/turnos.service";
 import { BookingOperationError, type BookingOperationResult } from "../payments/bookingOperation";
-import { effectiveDeposit, publicBookingMode, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
+import { resolvePublicBookingPolicy, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
 import { createPetFinancialRuntime } from '../payments/financial.runtime';
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
@@ -86,17 +86,12 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
     ]);
     if(!isPetRolloutLocal(local))return {servicios,extras};
     const bookingContext={localId,clienteId,slug:local.slug};
-    const mode = publicBookingMode(process.env,bookingContext);
-    let deposit: OpcionesReserva['deposit'] = {required:false,amount:null,currency:'ARS',available:true};
-    if (mode === 'required') {
-      const [rows] = await pool.query<(RowDataPacket & DepositPolicyRow)[]>(
-        'SELECT pet_deposit_enabled,pet_deposit_amount FROM locales WHERE id=?', [localId]);
-      if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
-      const effective = effectiveDeposit(mode, rows[0],bookingContext);
-      const available = !effective.required || (await readDepositIntegration(pool,localId,process.env,bookingContext)).readiness === 'ready';
-      deposit = {...effective,currency:'ARS',available};
-    }
-    return { servicios, extras,bookingContract:{version:1,idempotencyRequired:mode === 'required'}, deposit };
+    const [rows] = await pool.query<(RowDataPacket & DepositPolicyRow)[]>(
+      'SELECT pet_deposit_enabled,pet_deposit_amount FROM locales WHERE id=?', [localId]);
+    if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
+    const {idempotencyRequired,deposit} = resolvePublicBookingPolicy(rows[0],bookingContext);
+    const available = !deposit.required || (await readDepositIntegration(pool,localId,process.env,bookingContext)).readiness === 'ready';
+    return { servicios, extras,bookingContract:{version:1,idempotencyRequired}, deposit:{...deposit,currency:'ARS',available} };
   } catch (error: unknown) {
     mapearErrorPublicBooking(error);
   }
