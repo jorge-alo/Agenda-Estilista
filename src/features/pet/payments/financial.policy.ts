@@ -21,6 +21,7 @@ export interface ProductionPilotContract {
   readonly localId: number; readonly clienteId: number; readonly bindingId: number;
   readonly sellerId: string; readonly applicationId: string; readonly slug: 'pelu2';
   readonly amount: string; readonly startsAt: string; readonly endsAt: string; readonly operationLimit: number;
+  readonly review421EvidenceSha256?: string;
 }
 export interface PilotBookingContext { localId: number; clienteId: number; slug: string }
 export type PilotPaymentType='credit_card'|'debit_card'|'account_money';
@@ -91,9 +92,11 @@ export function resolveProductionPilotContract(env: Environment): ProductionPilo
     ||!instant(startsAt)||!instant(endsAt)||endsAt<=startsAt)throw new PetFinancialConfigurationError();
   const localId=resolvePetRolloutLocalId(env);
   if(localId===null)throw new PetFinancialConfigurationError();
+  const pin=env.PET_FINANCIAL_PILOT_REVIEW_421_EVIDENCE_SHA256;
   return Object.freeze({localId,
     clienteId:configuredId(env.PET_FINANCIAL_PILOT_CLIENT_ID),bindingId:configuredId(env.PET_FINANCIAL_PILOT_BINDING_ID),
-    sellerId,applicationId,slug:'pelu2',amount,startsAt,endsAt,operationLimit:resolvePilotOperationLimit(env)});
+    sellerId,applicationId,slug:'pelu2',amount,startsAt,endsAt,operationLimit:resolvePilotOperationLimit(env),
+    ...(pin?.length===64&&/^[0-9a-f]{64}$/.test(pin)?{review421EvidenceSha256:pin}:{})});
 }
 
 /** Narrow contextual selection; no feature flag supplied by the customer and no global required mode. */

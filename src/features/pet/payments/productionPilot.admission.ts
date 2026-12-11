@@ -39,7 +39,7 @@ export async function productionPilotCreationAllowed(reader:Pick<PoolConnection,
       ${credential} ${claimId===undefined?'':'AND o.claim_id=?'}`,
   [operationId,localId,...filter.values,pilot.startsAt.replace('T',' ').replace('Z',''),pilot.endsAt.replace('T',' ').replace('Z',''),
     ...(claimId===undefined?[]:[claimId])]);
-  return rows.length===1&&await productionPilotQuotaAvailable(reader,localId,pilot.operationLimit,operationId);
+  return rows.length===1&&await productionPilotQuotaAvailable(reader,localId,pilot.operationLimit,operationId,pilot);
 }
 
 /** Caller holds local -> turno -> operation locks. Own row consumes budget; all OTHER rows must be resolved. */
@@ -64,7 +64,7 @@ export async function assertProductionPilotSlot(connection:PoolConnection,pilot:
   const local=locals[0];
   if(locals.length!==1||local.slug!=='pelu2'||local.business_type!=='PET_GROOMING'||local.pet_deposit_enabled!==1
     ||local.pet_deposit_amount!==pilot.amount)throw new ProductionPilotAdmissionError();
-  if(!await productionPilotQuotaAvailable(connection,pilot.localId,pilot.operationLimit))throw new ProductionPilotAdmissionError();
+  if(!await productionPilotQuotaAvailable(connection,pilot.localId,pilot.operationLimit,undefined,pilot))throw new ProductionPilotAdmissionError();
   // Read DB time AFTER taking the local lock, not the process clock or the client's timestamp.
   const [clock]=await connection.query<RowDataPacket[]>(`SELECT (UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3))
     AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))) AS within_window`,

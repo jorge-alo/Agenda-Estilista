@@ -1,6 +1,6 @@
 import type { PoolConnection,RowDataPacket } from 'mysql2/promise';
 import { validId } from '../../mercadopago/oauth/oauth.types';
-import { validPilotOperationLimit } from './financial.policy';
+import { validPilotOperationLimit,type ProductionPilotContract } from './financial.policy';
 import { amountInCents,financialEvidenceObject,type OrderSnapshot } from './orders.gateway';
 import { provesAppliedCredit } from './orders.evidence';
 import { assessOrder } from './orders.reconcile';
@@ -117,10 +117,58 @@ export function classifyPilotResolution(row:PilotQuotaOperation):PilotResolution
   }catch{return 'blocked';}
 }
 
+const review421Operation='0f5e184b-89d5-46a7-be12-a81d29732524';
+const review421Order='ORD01M998F2GTZRRTCE5WF7AVBQR0';
+const review421Request='1a2065d8-d12e-4d90-89aa-efa5e229aa3d';
+const review421Sunset='2026-12-18 00:00:00.000'; // UTC; cannot be extended by the pilot window.
+
+/** One additional test from the reviewed 2-row history. Never classifies the old Order as financially resolved. */
+async function allowsReview421(reader:Pick<PoolConnection,'query'>,localId:number,total:number,
+  blocked:PilotQuotaOperation,ownOperationId?:string,pilot?:ProductionPilotContract):Promise<boolean>{
+  const pin=pilot?.review421EvidenceSha256;
+  if(!pilot||!pin||localId!==8||pilot.localId!==8||pilot.slug!=='pelu2'||pilot.clienteId!==15||pilot.amount!=='100.00'
+    ||total!==(ownOperationId===undefined?2:3)||blocked.id!==review421Operation||blocked.order_id!==review421Order)return false;
+
+  // PET_FINANCIAL_PILOT_REVIEW_421_EVIDENCE_SHA256 must be the SHA2 below from the
+  // independently reviewed persisted snapshot; do not repin to bypass a subsequent observation.
+  // Queue/attempt clocks, claims, generation and version are excluded from the pin.
+  // An outstanding claim fails closed. A canceled, expired turn cannot expose Checkout via receipt.ts,
+  // even if the pre-existing hold closure left a stored URL; the pin binds that residual state too.
+  // A later Order response in the append-only journal vetoes even before evidence is applied.
+  const [approved]=await reader.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+    JOIN locales l ON l.id=o.local_id AND l.slug='pelu2' AND l.business_type='PET_GROOMING'
+    JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
+    WHERE o.local_id=? AND o.id=? AND o.order_id=? AND o.turno_id=421 AND o.cliente_original_id=15
+      AND o.deposit_required=1 AND o.environment='production' AND o.amount=100.00 AND o.currency='ARS'
+      AND o.application_id=? AND o.seller_id=? AND o.binding_id=? AND o.external_reference=o.id
+      AND o.create_admitted_at IS NOT NULL AND t.estado='cancelado' AND o.expires_at<=UTC_TIMESTAMP(3)
+      AND o.checkout_state IN ('dispatched','ready','rejected','uncertain') AND o.payment_state='none'
+      AND o.accredited_amount=0 AND o.refunded_amount=0 AND o.paid_at IS NULL
+      AND o.requires_review=1 AND o.review_reason='REMOTE_UNCERTAIN' AND o.last_error_code='PET_ORDER_NOT_FOUND'
+      AND o.claim_id IS NULL AND o.claim_action IS NULL AND o.claim_expires_at IS NULL
+      AND UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3)) AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))
+      AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))
+      AND SHA2(CAST(JSON_ARRAY(o.provider_status,o.provider_status_detail,o.provider_updated_at,
+        o.verified_at,o.financial_evidence,o.checkout_state,o.checkout_url,o.cancellation_reason) AS CHAR),256)=?
+      AND EXISTS (SELECT 1 FROM pet_financial_attempt_events a
+        WHERE a.local_id=o.local_id AND a.operation_id=o.id AND a.kind IN ('get','cancel') AND a.phase='headers'
+          AND JSON_EXTRACT(a.facts,'$.httpStatus')=404 AND JSON_UNQUOTE(JSON_EXTRACT(a.facts,'$.requestId'))=?
+          AND NOT EXISTS (SELECT 1 FROM pet_financial_attempt_events e
+            WHERE e.local_id=o.local_id AND e.operation_id=o.id AND e.created_at>=a.created_at
+              AND e.phase IN ('headers','result') AND (
+                JSON_EXTRACT(e.facts,'$.httpStatus') BETWEEN 200 AND 299
+                OR JSON_CONTAINS_PATH(e.facts,'one','$.verifiedOrderId','$.candidateOrderId','$.providerOrder',
+                  '$.providerTransactions','$.evidencePresence'))))`,
+  [localId,review421Operation,review421Order,pilot.applicationId,pilot.sellerId,pilot.bindingId,
+    pilot.startsAt.replace('T',' ').replace('Z',''),pilot.endsAt.replace('T',' ').replace('Z',''),review421Sunset,
+    pin,review421Request]);
+  return approved.length===1&&approved[0]?.id===review421Operation;
+}
+
 /** Caller owns local X for admission; unlocked callers only obtain a non-durable readiness snapshot.
  * Count ALL historical financial rows of the local, not a resettable window/customer/receiver subset. */
 export async function productionPilotQuotaAvailable(reader:Pick<PoolConnection,'query'>,localId:number,limit:number,
-  ownOperationId?:string):Promise<boolean>{
+  ownOperationId?:string,pilot?:ProductionPilotContract):Promise<boolean>{
   if(!validId(localId)||!validPilotOperationLimit(limit))return false;
   const [counts]=await reader.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM pet_booking_operations
     WHERE local_id=? AND deposit_required=1`,[localId]);
@@ -139,5 +187,6 @@ export async function productionPilotQuotaAvailable(reader:Pick<PoolConnection,'
     WHERE o.local_id=? AND o.deposit_required=1`,[localId]);
   if(rows.length!==total||rows.some(row=>row.local_id!==localId)
     ||(ownOperationId!==undefined&&rows.filter(row=>row.id===ownOperationId).length!==1))return false;
-  return rows.every(row=>row.id===ownOperationId||classifyPilotResolution(row)!=='blocked');
+  const blocked=rows.filter(row=>row.id!==ownOperationId&&classifyPilotResolution(row)==='blocked');
+  return blocked.length===0||(blocked.length===1&&await allowsReview421(reader,localId,total,blocked[0]!,ownOperationId,pilot));
 }

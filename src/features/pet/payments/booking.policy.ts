@@ -50,7 +50,7 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
           AND UTC_TIMESTAMP(3)>=CAST(? AS DATETIME(3)) AND UTC_TIMESTAMP(3)<CAST(? AS DATETIME(3))`,
         [localId,policy.pilot.slug,policy.pilot.amount,link.receiver.accountId,
           policy.pilot.startsAt.replace('T',' ').replace('Z',''),policy.pilot.endsAt.replace('T',' ').replace('Z','')]);
-        if(eligible.length===1&&await productionPilotQuotaAvailable(reader,localId,policy.pilot.operationLimit)){
+        if(eligible.length===1&&await productionPilotQuotaAvailable(reader,localId,policy.pilot.operationLimit,undefined,policy.pilot)){
           readiness='ready';payloadProfile='production_pilot';
         }
       }
