@@ -131,7 +131,8 @@ test('stage1: selected local requires its own OAuth link, never the manual token
   const write={pet_deposit_enabled:true,pet_deposit_amount:'5000.00'};
   assert.equal((await settings(f,write)).status,409);
   assert.deepEqual(record(await settings(f)),{pet_deposit_enabled:false,pet_deposit_amount:null,currency:'ARS',
-    mpConfigured:false,depositReadiness:'integration_unavailable'});
+    mpConfigured:false,depositReadiness:'integration_unavailable', commercial:{version:1,connection:'unknown',
+      credentialStatus:'unknown_or_review',serviceAvailable:false,effectiveStatus:'temporarily_unavailable'}});
   const app=`8${Date.now()}`,seller=`77${f.localId}`;
   const account=await q<ResultSetHeader>(`INSERT INTO mp_oauth_accounts(application_id,environment,seller_id,credentials_ciphertext,
     scopes,credential_revision,credential_updated_at,expires_at,created_at) VALUES (?,'test',?,'FIXTURE_NOT_A_CREDENTIAL',
@@ -141,7 +142,8 @@ test('stage1: selected local requires its own OAuth link, never the manual token
     [f.localId,account.insertId,app]);
   Object.assign(process.env,{MP_DEPOSITS_CLIENT_ID:app,MP_DEPOSITS_ENVIRONMENT:'test'});
   const saved=await settings(f,write);assert.equal(saved.status,200);
-  assert.deepEqual(record(saved),{...write,currency:'ARS',mpConfigured:true,depositReadiness:'integration_unavailable'});
+  assert.deepEqual(record(saved),{...write,currency:'ARS',mpConfigured:true,depositReadiness:'integration_unavailable',
+    commercial:{version:1,connection:'linked',credentialStatus:'usable',serviceAvailable:false,effectiveStatus:'temporarily_unavailable'}});
   assert.equal(await operationCount(f),0);
 });
 

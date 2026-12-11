@@ -7,6 +7,13 @@ export interface PetDepositSettings extends PetDepositSettingsWrite {
   currency: "ARS";
   mpConfigured: boolean;
   depositReadiness?:'ready'|'not_linked'|'credential_unavailable'|'integration_unavailable';
+  commercial?: {
+    version: 1;
+    connection: 'not_linked' | 'linked' | 'reconnect_required' | 'unknown';
+    credentialStatus: 'usable' | 'expired_refresh_candidate' | 'reconnect_required' | 'unknown_or_review';
+    serviceAvailable: boolean;
+    effectiveStatus: 'not_linked' | 'disabled' | 'active' | 'reconnect_required' | 'temporarily_unavailable';
+  };
 }
 
 export class PetDepositSettingsError extends Error {

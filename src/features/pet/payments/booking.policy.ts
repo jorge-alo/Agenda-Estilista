@@ -37,11 +37,14 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
   let readiness: NonNullable<PetDepositSettings['depositReadiness']> = !scope ? 'integration_unavailable' : !link?.linked ? 'not_linked'
     : !link.metadataAvailable ? 'credential_unavailable' : 'integration_unavailable';
   let payloadProfile: 'local_test'|'production_pilot'|null = null;
+  let serviceAvailable = false;
   if (link?.metadataAvailable && link.receiver) {
     try {
       const policy = resolvePetFinancialPolicy(env);
-      if(policy.profile==='production_pilot'&&policy.creationEnabled&&context&&context.localId===localId
-        &&isProductionPilotParticipant(env,context)&&matchesFinancialScope(policy.scope,{local_id:localId,
+      // Pilot readiness is buyer-specific; settings have no buyer context.
+      if(policy.profile==='production_pilot'&&policy.creationEnabled
+        &&context&&context.localId===localId&&isProductionPilotParticipant(env,context)
+        &&matchesFinancialScope(policy.scope,{local_id:localId,
           application_id:link.receiver.applicationId,environment:link.receiver.environment,binding_id:link.receiver.bindingId,
           seller_id:link.receiver.sellerId,cliente_original_id:context.clienteId,amount:policy.pilot.amount})){
         const [eligible]=await reader.query<RowDataPacket[]>(`SELECT id FROM locales l WHERE l.id=? AND l.slug=?
@@ -51,7 +54,7 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
         [localId,policy.pilot.slug,policy.pilot.amount,link.receiver.accountId,
           policy.pilot.startsAt.replace('T',' ').replace('Z',''),policy.pilot.endsAt.replace('T',' ').replace('Z','')]);
         if(eligible.length===1&&await productionPilotQuotaAvailable(reader,localId,policy.pilot.operationLimit,undefined,policy.pilot)){
-          readiness='ready';payloadProfile='production_pilot';
+          readiness='ready';payloadProfile='production_pilot';serviceAvailable=true;
         }
       }
       if (resolvePetBookingMode(env) === 'required' && policy.profile === 'local_test' && policy.creationEnabled
@@ -59,10 +62,14 @@ export async function readDepositIntegration(reader: Pick<PoolConnection, 'query
           environment: link.receiver.environment, binding_id: link.receiver.bindingId, seller_id: link.receiver.sellerId })) {
         readiness = 'ready';
         payloadProfile = 'local_test';
+        serviceAvailable = true;
       }
     } catch { /* Invalid/missing operational configuration never admits money. */ }
   }
-  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile };
+  return { mpConfigured: link?.linked ?? false, readiness, receiver: link?.receiver ?? null, payloadProfile,
+    serviceAvailable, connection: !scope || !link ? 'unknown' as const : !link.linked
+      ? 'not_linked' as const : link.credentialStatus === 'reconnect_required' ? 'reconnect_required' as const : 'linked' as const,
+    credentialStatus: link?.credentialStatus ?? 'unknown_or_review' as const };
 }
 
 export function effectiveDeposit(mode: PetBookingMode, row: DepositPolicyRow,context?:PilotBookingContext,env:Environment=process.env) {

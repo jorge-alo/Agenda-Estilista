@@ -7,6 +7,7 @@ import { obtenerOpcionesReserva,crearReservaPublicaIdempotente } from './publicB
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from '../turnos/turnos.service';
 import { BookingOperationError } from '../payments/bookingOperation';
 import * as bookingPolicy from '../payments/booking.policy';
+import * as bookingOffer from '../payments/bookingOffer';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import { admin, body, call, context, counts, fixture, instrument, post, q, record, rejected, session,pool,
   useBookingHarness, type Fixture } from './publicBooking.turnos.test-support';
@@ -51,6 +52,63 @@ function projectPrivateFixtureAsPelu2(t:TestContext,f:Fixture){
 }
 const options=(f:Fixture)=>call(`/api/pet/public/${f.slug}/mascotas/${f.mascotaId}/opciones-reserva`,{
   headers:{Authorization:`Bearer ${f.secret}`}});
+
+function postOffer(f:Fixture,key:string,expectedOfferVersion?:string, hora='10:00'){
+  return call(`/api/pet/public/${f.slug}/turnos`,{method:'POST',headers:{Authorization:`Bearer ${f.secret}`,
+    'Content-Type':'application/json','Idempotency-Key':key},body:JSON.stringify({...body(f,{hora}),expectedOfferVersion})});
+}
+
+test('2A offer: OFF/ON and manifest amount changes reject before writes; a matching unavailable offer cannot book',async t=>{
+  const f=await fixture();configure(f);selectPrivateRolloutFixture(t,f.localId);
+  const off=record(await options(f));
+  assert.deepEqual(off.offerPrecondition,{version:1,required:false});
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  const on=record(await options(f));
+  assert.deepEqual(on.deposit,{required:true,amount:'1.00',currency:'ARS',available:false});
+  let mutations=0;
+  instrument(t,connection=>{
+    const query=connection.query.bind(connection);
+    t.mock.method(connection,'query',((sql:string,values?:unknown[])=>{
+      if(/^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql))mutations++;
+      return query(sql,values);
+    }) as PoolConnection['query']);
+  });
+  await rejected(await postOffer(f,randomUUID(),String(off.offerVersion)),409,'PET_BOOKING_OFFER_CHANGED');
+  assert.equal(mutations,0);
+  process.env.PET_FINANCIAL_PILOT_AMOUNT='2.00';
+  await rejected(await postOffer(f,randomUUID(),String(on.offerVersion)),409,'PET_BOOKING_OFFER_CHANGED');
+  assert.equal(mutations,0);
+  const current=record(await options(f));
+  assert.deepEqual(current.deposit,{required:true,amount:'2.00',currency:'ARS',available:false});
+  await rejected(await postOffer(f,randomUUID(),String(current.offerVersion)),409,'PET_DEPOSIT_NOT_READY');
+  await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
+  mutations=0;
+  await rejected(await postOffer(f,randomUUID(),String(current.offerVersion)),409,'PET_BOOKING_OFFER_CHANGED');
+  assert.equal(mutations,0);
+  assert.deepEqual(await counts(f),{turnos:0,extras:0});
+  const [rows]=await q<RowDataPacket[]>('SELECT COUNT(*) AS n FROM pet_booking_operations WHERE local_id=?',[f.localId]);
+  assert.equal(Number(rows.n),0);
+});
+
+test('2A offer: optional rollout keeps old clients; strict fixture resolves replay and conflicts first',async t=>{
+  const f=await fixture(),other=await fixture();configure(f);selectPrivateRolloutFixture(t,f.localId);
+  const caps=record(await options(f)),key=randomUUID();
+  const created=await postOffer(f,key);assert.equal(created.status,201);
+  assert.equal(record(created).estado,'activo');
+  t.mock.method(bookingOffer,'bookingOfferCapability',()=>({version:1,required:true}));
+  assert.deepEqual(record(await options(f)).offerPrecondition,{version:1,required:true});
+  await rejected(await postOffer(f,randomUUID(),undefined,'11:00'),400,'PET_BOOKING_CLIENT_OUTDATED');
+  await q("UPDATE locales SET pet_deposit_enabled=1,pet_deposit_amount='1.00' WHERE id=?",[f.localId]);
+  for(const expected of [undefined,String(caps.offerVersion)]){
+    const replay=await postOffer(f,key,expected);assert.equal(replay.status,200);
+    assert.equal(record(replay).operationId,record(created).operationId);
+  }
+  await rejected(await postOffer(f,key,String(caps.offerVersion),'11:00'),409,'PET_IDEMPOTENCY_CONFLICT');
+  assert.ok(!('offerVersion' in record(await options(other))));
+  await rejected(await postOffer(other,randomUUID(),String(caps.offerVersion)),400,'PET_BOOKING_INVALID');
+  assert.equal((await post(other)).status,201);
+  assert.deepEqual(await counts(f),{turnos:1,extras:0});
+});
 
 test('production pilot: other PET local retains identical options/UI contract and headerless active booking despite saved deposit',async()=>{
   const pilot=await fixture(),other=await fixture();
@@ -127,6 +185,35 @@ async function b2Public(t:TestContext){
   return {f,applicationId,sellerId,userId:user.insertId};
 }
 async function b2Rows(f:Fixture){return q<RowDataPacket[]>('SELECT o.*,t.estado FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.local_id=?',[f.localId]);}
+
+test('2A settings: eligible buyer-scoped pilot is not general commercial availability',async t=>{
+  const {f,userId}=await b2Public(t), publicFixture={...f,slug:'pelu2'};
+  const route='/api/pet/admin/payments/settings';
+  const auth=jwt.sign({userId,localId:f.localId,rol:'admin'},process.env.JWT_SECRET!,{expiresIn:'1m'});
+  const headers={Authorization:`Bearer ${auth}`};
+  const summary=(enabled:boolean)=>({pet_deposit_enabled:enabled,pet_deposit_amount:'1.00',currency:'ARS',mpConfigured:true,
+    depositReadiness:'integration_unavailable',commercial:{version:1,connection:'linked',credentialStatus:'usable',
+      serviceAvailable:false,effectiveStatus:enabled?'temporarily_unavailable':'disabled'}});
+
+  const on=await call(route,{headers});
+  assert.equal(on.status,200);assert.deepEqual(on.data,summary(true));
+
+  const eligible=await options(publicFixture);
+  assert.equal(eligible.status,200);
+  assert.deepEqual(record(eligible).deposit,{required:true,amount:'1.00',currency:'ARS',available:true});
+  const client=await q<ResultSetHeader>("INSERT INTO clientes(local_id,nombre,telefono) VALUES (?,'Private fixture','1123452001')",[f.localId]);
+  await q('INSERT INTO mascota_clientes(local_id,mascota_id,cliente_id) VALUES (?,?,?)',[f.localId,f.mascotaId,client.insertId]);
+  const other={...publicFixture,clienteId:client.insertId,...await session(f.localId,client.insertId)};
+  const denied=await bookingPolicy.readDepositIntegration(pool,f.localId,process.env,{...context(other),slug:other.slug});
+  assert.equal(denied.readiness,'integration_unavailable');assert.equal(denied.payloadProfile,null);
+  const free=await options(other);
+  assert.equal(free.status,200);
+  assert.deepEqual(record(free).deposit,{required:false,amount:null,currency:'ARS',available:true});
+
+  const off=await call(route,{method:'PUT',headers:{...headers,'Content-Type':'application/json'},
+    body:JSON.stringify({pet_deposit_enabled:false,pet_deposit_amount:null})});
+  assert.equal(off.status,200);assert.deepEqual(off.data,summary(false));
+});
 
 test('production pilot: HTTP uses locked preference for new bookings; explicit OFF stays free with either creation gate',async t=>{
   const {f}=await b2Public(t), publicFixture={...f,slug:'pelu2'};

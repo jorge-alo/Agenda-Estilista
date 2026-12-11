@@ -20,7 +20,11 @@ export async function readLocalOAuthMetadata(connection:Pick<PoolConnection,'que
   const row=rows[0];
   const receiver:OAuthMetadataReceiver|null=rows.length===1&&validId(row.account_id)&&validId(row.binding_id)&&validMpId(row.seller_id)
     ?{...scope,accountId:row.account_id,bindingId:row.binding_id,sellerId:row.seller_id}:null;
-  return {receiver,linked:rows.length===1,metadataAvailable:receiver!==null&&row.credential_state==='ready'
-    &&row.unexpired===1&&row.affected===0&&typeof row.scopes==='string'
-    &&['read','write','offline_access'].every(value=>row.scopes.split(' ').includes(value))};
+  const credentialStatus: 'usable'|'expired_refresh_candidate'|'reconnect_required'|'unknown_or_review' =
+    !receiver || row.affected !== 0 ? 'unknown_or_review'
+    : row.credential_state === 'reconnect_required' ? 'reconnect_required'
+    : row.credential_state !== 'ready' || typeof row.scopes !== 'string'
+      || !['read','write','offline_access'].every(value=>row.scopes.split(' ').includes(value)) ? 'unknown_or_review'
+    : row.unexpired === 1 ? 'usable' : row.unexpired === 0 ? 'expired_refresh_candidate' : 'unknown_or_review';
+  return {receiver,linked:rows.length===1,credentialStatus,metadataAvailable:credentialStatus==='usable'};
 }

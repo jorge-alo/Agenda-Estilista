@@ -50,6 +50,8 @@ export interface OpcionesReserva {
   extras: OpcionesReservaExtra[];
   bookingContract?:{version:1;idempotencyRequired:boolean};
   deposit?:{required:boolean;amount:string|null;currency:'ARS';available:boolean};
+  offerPrecondition?:{version:1;required:boolean};
+  offerVersion?:string;
 }
 
 function idBody(value: unknown): value is number {
@@ -101,4 +103,16 @@ export function validarCreacionPublica(body: unknown): SeleccionCreacionTurnoPet
   if (typeof raw.fecha !== "string" || raw.fecha.length !== 10) throw fail();
   const { hora, ...consulta } = raw;
   return { ...validarConsultaDisponibilidadPublica(consulta), hora };
+}
+
+export function validarSolicitudCreacionPublica(body: unknown, rollout: boolean) {
+  if (rollout && body && typeof body === 'object' && !Array.isArray(body)
+    && Object.prototype.hasOwnProperty.call(body, 'expectedOfferVersion')) {
+    const { expectedOfferVersion, ...selection } = body as Record<string, unknown>;
+    if (typeof expectedOfferVersion !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(expectedOfferVersion)) {
+      throw new PublicBookingError(400, 'PET_BOOKING_INVALID', 'Versión de oferta inválida');
+    }
+    return { seleccion: validarCreacionPublica(selection), expectedOfferVersion };
+  }
+  return { seleccion: validarCreacionPublica(body), expectedOfferVersion: undefined };
 }

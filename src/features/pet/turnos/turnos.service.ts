@@ -13,6 +13,7 @@ import { assertPublicBookingKey, resolvePublicBookingPolicy, readDepositIntegrat
 import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
 import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
+import { assertBookingOffer, bookingOfferCapability } from '../payments/bookingOffer';
 
 interface LocalRow extends RowDataPacket { id: number; slug: string; business_type: string; pet_concurrent_capacity: number }
 interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal, DepositPolicyRow { slug: string }
@@ -69,26 +70,27 @@ export async function crearTurnoPetDesdeSesion(
   session: PetSessionContext,
   slugEsperado: string,
   seleccion: SeleccionCreacionTurnoPet,
+  expectedOfferVersion?: string,
 ): Promise<TurnoPetCreado> {
-  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado }, seleccion);
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, expectedOfferVersion }, seleccion);
 }
 
 export async function crearTurnoPetIdempotenteDesdeSesion(
-  session: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string,
+  session: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string, expectedOfferVersion?: string,
 ): Promise<BookingOperationResult> {
-  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, requestKey }, seleccion);
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, requestKey, expectedOfferVersion }, seleccion);
 }
 
 type AutoridadCreacion =
   | { tipo: "ADMIN"; localId: number; clienteId: number }
-  | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: string };
+  | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: string; expectedOfferVersion?: string };
 
 function crearTurnoPetTransaccional(
-  autoridad: Exclude<AutoridadCreacion, { tipo: "PUBLIC" }> | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: never },
+  autoridad: Exclude<AutoridadCreacion, { tipo: "PUBLIC" }> | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: never; expectedOfferVersion?: string },
   data: SeleccionCreacionTurnoPet,
 ): Promise<TurnoPetCreado>;
 function crearTurnoPetTransaccional(
-  autoridad: { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey: string },
+  autoridad: { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey: string; expectedOfferVersion?: string },
   data: SeleccionCreacionTurnoPet,
 ): Promise<BookingOperationResult>;
 async function crearTurnoPetTransaccional(
@@ -137,6 +139,12 @@ async function crearTurnoPetTransaccional(
     }
     // Replays retain their original policy. New bookings use the preference under local X.
     const policy = bookingContext ? resolvePublicBookingPolicy(locales[0],bookingContext) : null;
+    if (autoridad.tipo === 'PUBLIC' && policy && bookingContext) {
+      if (isPetRolloutLocal(locales[0])) {
+        assertBookingOffer(bookingContext, policy.deposit, autoridad.expectedOfferVersion, bookingOfferCapability().required);
+      }
+      else if (autoridad.expectedOfferVersion !== undefined) throw new BookingOperationError(409, 'PET_BOOKING_OFFER_CHANGED');
+    }
     if (policy) assertPublicBookingKey(requestKey,policy.idempotencyRequired);
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);

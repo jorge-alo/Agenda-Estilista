@@ -16,13 +16,19 @@ interface LocalRow extends RowDataPacket {
 async function estado(connection:PoolConnection,localId:number,row:LocalRow):Promise<PetDepositSettings> {
   const saved={pet_deposit_enabled:row.pet_deposit_enabled===1,pet_deposit_amount:row.pet_deposit_amount,currency:'ARS' as const};
   if(!isPetRolloutLocal(row))return {...saved,mpConfigured:row.legacy_configured===1};
-  // Missing central scope is an operational/configuration blocker, not a request to fall back
-  // to another application/environment or a manually stored token. Never claim money readiness here.
   const integration=await readDepositIntegration(connection,localId);
+  const serviceAvailable = saved.pet_deposit_enabled && saved.pet_deposit_amount !== null
+    && /^(?:0|[1-9]\d{0,7})\.\d{2}$/.test(saved.pet_deposit_amount) && saved.pet_deposit_amount !== '0.00'
+    && integration.serviceAvailable;
+  const effectiveStatus = integration.connection === 'not_linked' ? 'not_linked'
+    : integration.connection === 'reconnect_required' ? 'reconnect_required'
+    : integration.connection === 'linked' && !saved.pet_deposit_enabled ? 'disabled'
+    : serviceAvailable ? 'active' : 'temporarily_unavailable';
   return {
     ...saved,
     mpConfigured:integration.mpConfigured,
     depositReadiness:integration.readiness,
+    commercial:{version:1,connection:integration.connection,credentialStatus:integration.credentialStatus,serviceAvailable,effectiveStatus},
   };
 }
 
@@ -56,15 +62,16 @@ export async function guardar(localId: number, payload: PetDepositSettingsWrite)
     // Same local lock as OAuth binding admission/unlink; this write changes policy only.
     const [rows] = await connection.query<LocalRow[]>(`${selectLocal} FOR UPDATE`, [localId]);
     const local = localPet(rows);
-    const current=await estado(connection,localId,local);
-    if (payload.pet_deposit_enabled && !current.mpConfigured) {
+    if (payload.pet_deposit_enabled && !(await estado(connection,localId,local)).mpConfigured) {
       throw new PetDepositSettingsError(409, "PET_DEPOSIT_MP_REQUIRED");
     }
+    const amount = isPetRolloutLocal(local) && !payload.pet_deposit_enabled && payload.pet_deposit_amount === null
+      ? local.pet_deposit_amount : payload.pet_deposit_amount;
     await connection.query(
       "UPDATE locales SET pet_deposit_enabled = ?, pet_deposit_amount = ? WHERE id = ?",
-      [payload.pet_deposit_enabled ? 1 : 0, payload.pet_deposit_amount, localId],
+      [payload.pet_deposit_enabled ? 1 : 0, amount, localId],
     );
-    const result:PetDepositSettings={...current,...payload};
+    const result=await estado(connection,localId,{...local,pet_deposit_enabled:payload.pet_deposit_enabled?1:0,pet_deposit_amount:amount});
     await connection.commit();
     return result;
   } catch (error: unknown) {

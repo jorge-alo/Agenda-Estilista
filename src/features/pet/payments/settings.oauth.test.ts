@@ -36,9 +36,23 @@ test('OAuth settings: own current link permits policy without manual token or op
   const f=await fixture();env(t,f);
   const saved=await call(f,{pet_deposit_enabled:true,pet_deposit_amount:'1250.50'});
   assert.equal(saved.status,200);assert.equal(saved.cache,'no-store');
-  assert.deepEqual(saved.data,{pet_deposit_enabled:true,pet_deposit_amount:'1250.50',currency:'ARS',mpConfigured:true,depositReadiness:'integration_unavailable'});
+  assert.deepEqual(saved.data,{pet_deposit_enabled:true,pet_deposit_amount:'1250.50',currency:'ARS',mpConfigured:true,depositReadiness:'integration_unavailable',
+    commercial:{version:1,connection:'linked',credentialStatus:'usable',serviceAvailable:false,effectiveStatus:'temporarily_unavailable'}});
   const [local]=await q<RowDataPacket[]>('SELECT mp_access_token FROM locales WHERE id=?',[f.localId]);assert.equal(local.mp_access_token,null);
   for(const key of ['token','seller','account','scope','ciphertext'])assert.ok(!JSON.stringify(saved.data).toLowerCase().includes(key));
+});
+
+test('2A settings: disabling preserves the amount, projects the resulting state and does not cross tenants',async t=>{
+  const f=await fixture(),other=await fixture(f.ctx.applicationId);env(t,f);
+  const outsideBefore=await call(other);
+  assert.equal(outsideBefore.status,200);assert.ok(!('commercial' in outsideBefore.data));
+  assert.equal((await call(f,{pet_deposit_enabled:true,pet_deposit_amount:'1400.00'})).status,200);
+  assert.equal((await call(f,{pet_deposit_enabled:false,pet_deposit_amount:null,local_id:other.localId})).status,400);
+  const saved=await call(f,{pet_deposit_enabled:false,pet_deposit_amount:null});
+  assert.equal(saved.status,200);assert.equal(saved.data.pet_deposit_amount,'1400.00');
+  assert.deepEqual(saved.data.commercial,{version:1,connection:'linked',credentialStatus:'usable',serviceAvailable:false,effectiveStatus:'disabled'});
+  assert.deepEqual((await call(f)).data,saved.data);
+  assert.deepEqual(await call(other),outsideBefore);
 });
 
 test('OAuth settings: tenant/app/environment and historical links cannot authorize enabling; no manual/global fallback',async t=>{
@@ -68,12 +82,16 @@ test('OAuth settings: missing central scope is operational unavailability, but s
 
 test('OAuth settings: expired/scopeless/revoked credential preserves current link/policy but reports unavailable, never ready',async t=>{
   const f=await fixture();env(t,f);
-  for(const change of ["credential_state='reconnect_required'","credential_state='ready',scopes='offline_access'",
-    "created_at=TIMESTAMPADD(HOUR,-2,UTC_TIMESTAMP(3)),credential_updated_at=TIMESTAMPADD(HOUR,-1,UTC_TIMESTAMP(3)),expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3))"]){
+  t.mock.method(globalThis,'fetch',()=>{throw new Error('REMOTE_HTTP_FORBIDDEN');});
+  for(const [change,diagnosis] of [["credential_state='reconnect_required'",'reconnect_required'],["credential_state='ready',scopes='offline_access'",'unknown_or_review'],
+    ["scopes='read write offline_access',created_at=TIMESTAMPADD(HOUR,-2,UTC_TIMESTAMP(3)),credential_updated_at=TIMESTAMPADD(HOUR,-1,UTC_TIMESTAMP(3)),expires_at=TIMESTAMPADD(SECOND,-1,UTC_TIMESTAMP(3))",'expired_refresh_candidate']]){
     await q(`UPDATE mp_oauth_accounts SET ${change} WHERE id=? AND application_id=?`,[f.accountId,f.ctx.applicationId]);
     const result=await call(f,{pet_deposit_enabled:true,pet_deposit_amount:'1500.00'});
     assert.equal(result.status,200);assert.equal(result.data.mpConfigured,true);assert.equal(result.data.pet_deposit_enabled,true);
     assert.equal(result.data.depositReadiness,'credential_unavailable');
+    assert.deepEqual(result.data.commercial,{version:1,connection:diagnosis==='reconnect_required'?'reconnect_required':'linked',
+      credentialStatus:diagnosis,serviceAvailable:false,effectiveStatus:diagnosis==='reconnect_required'?'reconnect_required':'temporarily_unavailable'});
+    assert.deepEqual((await call(f)).data,result.data);
   }
   await q('UPDATE mp_oauth_bindings SET disconnected_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[f.bindingId,f.localId]);
   const stored=await call(f);assert.equal(stored.data.pet_deposit_enabled,true);assert.equal(stored.data.pet_deposit_amount,'1500.00');

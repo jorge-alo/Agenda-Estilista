@@ -10,6 +10,7 @@ import {
 import { autorizarMascota } from "./publicBooking.authorization";
 import { PetSessionRequestError, type PetSessionContext } from "../session/session.types";
 import { crearTurnoPetDesdeSesion, crearTurnoPetIdempotenteDesdeSesion } from "../turnos/turnos.service";
+import { bookingOfferCapability, bookingOfferVersion } from '../payments/bookingOffer';
 import { BookingOperationError, type BookingOperationResult } from "../payments/bookingOperation";
 import { resolvePublicBookingPolicy, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
 import { createPetFinancialRuntime } from '../payments/financial.runtime';
@@ -91,7 +92,8 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
     if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
     const {idempotencyRequired,deposit} = resolvePublicBookingPolicy(rows[0],bookingContext);
     const available = !deposit.required || (await readDepositIntegration(pool,localId,process.env,bookingContext)).readiness === 'ready';
-    return { servicios, extras,bookingContract:{version:1,idempotencyRequired}, deposit:{...deposit,currency:'ARS',available} };
+    return { servicios, extras, bookingContract:{version:1,idempotencyRequired}, deposit:{...deposit,currency:'ARS',available},
+      offerPrecondition:bookingOfferCapability(), offerVersion:bookingOfferVersion(bookingContext,deposit) };
   } catch (error: unknown) {
     mapearErrorPublicBooking(error);
   }
@@ -174,9 +176,10 @@ export async function crearReservaPublica(
   context: PetSessionContext,
   slugEsperado: string,
   seleccion: SeleccionCreacionTurnoPet,
+  expectedOfferVersion?: string,
 ): Promise<TurnoPublicoCreado> {
   try {
-    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion);
+    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion, expectedOfferVersion);
     // Explicit projection; the shared ADMIN result also carries internal IDs.
     return { id: turno.id, fecha: turno.fecha, hora: turno.hora, horaFin: turno.horaFin, estado: turno.estado };
   } catch (error: unknown) {
@@ -185,11 +188,11 @@ export async function crearReservaPublica(
 }
 
 export async function crearReservaPublicaIdempotente(
-  context: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string,
+  context: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string, expectedOfferVersion?: string,
 ): Promise<BookingOperationResult> {
   let result: BookingOperationResult;
   try {
-    result = await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey);
+    result = await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey, expectedOfferVersion);
   } catch (error: unknown) {
     if (error && typeof error === "object" && "code" in error
       && (error.code === "ER_LOCK_WAIT_TIMEOUT" || error.code === "ER_LOCK_DEADLOCK")) {

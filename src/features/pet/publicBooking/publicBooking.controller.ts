@@ -1,6 +1,6 @@
 import type { NextFunction, Request, Response } from "express";
 import { crearReservaPublica, crearReservaPublicaIdempotente, obtenerDisponibilidadPublica, obtenerOpcionesReserva } from "./publicBooking.service";
-import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreacionPublica, validarMascotaId } from "./publicBooking.types";
+import { PublicBookingError, validarConsultaDisponibilidadPublica, validarSolicitudCreacionPublica, validarMascotaId } from "./publicBooking.types";
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { listOwnReservations } from '../payments/reservationDiscovery.service';
@@ -96,13 +96,13 @@ export async function crear(req: Request, res: Response, next: NextFunction): Pr
     if (!requestKey && !isProductionPilotParticipant(process.env,bookingContext)) {
       assertPublicBookingKey(requestKey,publicBookingMode(process.env,bookingContext)==='required');
     }
-    const seleccion = validarCreacionPublica(req.body);
+    const {seleccion, expectedOfferVersion} = validarSolicitudCreacionPublica(req.body, rollout);
     if (requestKey) {
-      const result = await crearReservaPublicaIdempotente(context, slug, seleccion, requestKey);
+      const result = await crearReservaPublicaIdempotente(context, slug, seleccion, requestKey, expectedOfferVersion);
       res.status(result.replay ? 200 : 201).json(result.receipt);
       return;
     }
-    const turno = await crearReservaPublica(context, slug, seleccion);
+    const turno = await crearReservaPublica(context, slug, seleccion, expectedOfferVersion);
     res.status(201).json(turno);
   } catch (error: unknown) {
     if (error instanceof PublicBookingError || error instanceof BookingOperationError) {
