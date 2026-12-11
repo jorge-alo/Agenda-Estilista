@@ -3,6 +3,7 @@ import { crearReservaPublica, crearReservaPublicaIdempotente, obtenerDisponibili
 import { PublicBookingError, validarConsultaDisponibilidadPublica, validarCreacionPublica, validarMascotaId } from "./publicBooking.types";
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
 import { getOwnBookingReceipt } from '../payments/receipt.service';
+import { listOwnReservations } from '../payments/reservationDiscovery.service';
 import { PetSessionRequestError } from '../session/session.types';
 import { assertPublicBookingKey, publicBookingMode } from '../payments/booking.policy';
 import { isProductionPilotParticipant } from '../payments/financial.policy';
@@ -16,6 +17,23 @@ export async function recibo(req:Request,res:Response,next:NextFunction):Promise
     res.json(await getOwnBookingReceipt(req.petSession,req.params.slug,req.params.operationId));
   }catch(error){
     if(error instanceof BookingOperationError||error instanceof PetSessionRequestError){res.status(error.status).json({error:error.code});return;}
+    next(error);
+  }
+}
+
+export async function reservas(req: Request, res: Response, next: NextFunction): Promise<void> {
+  res.set('Cache-Control', 'no-store');
+  try {
+    if (!req.petSession || typeof req.params.slug !== 'string') {
+      res.status(401).json({ error: 'PET_SESSION_INVALID' });
+      return;
+    }
+    res.json(await listOwnReservations(req.petSession, req.params.slug, req.query));
+  } catch (error) {
+    if (error instanceof BookingOperationError || error instanceof PetSessionRequestError) {
+      res.status(error.status).json({ error: error.code });
+      return;
+    }
     next(error);
   }
 }

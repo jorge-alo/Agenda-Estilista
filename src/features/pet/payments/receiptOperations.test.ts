@@ -46,6 +46,46 @@ async function session(f:Fixture,clienteId=f.clienteId){
   return{token,id:row.insertId};
 }
 
+test('discovery: second session finds own operations, keeps old exposure and paginates without mutations',async()=>{
+  const f=await fixture(),first=await session(f),again=await session(f);
+  const live=await operation(f),recent=await operation(f,-1);
+  const oldSeconds=-31*24*60*60;
+  const oldExposed=await operation(f,oldSeconds),oldLate=await operation(f,oldSeconds),oldClosed=await operation(f,oldSeconds);
+  const stranger=await q<ResultSetHeader>("INSERT INTO clientes(local_id,nombre,telefono) VALUES (?,'Other','1123452001')",[f.localId]);
+  const foreign=await operation({...f,clienteId:stranger.insertId}),foreignSession=await session(f,stranger.insertId);
+  const otherLocal=await rawFixture(),otherLocalSession=await session(otherLocal);
+  const link='https://www.mercadopago.com.ar/checkout/v1/redirect?p=PRIVATE_DISCOVERY';
+  await q("UPDATE pet_booking_operations SET checkout_state='ready',order_id=?,checkout_url=? WHERE id=? AND local_id=?",[`ORD_${live.id}`,link,live.id,f.localId]);
+  await q("UPDATE pet_booking_operations SET create_admitted_at=created_at,checkout_state='uncertain' WHERE id=? AND local_id=?",[oldExposed.id,f.localId]);
+  await q(`UPDATE pet_booking_operations SET create_admitted_at=created_at,payment_state='paid',accredited_amount=amount,
+      requires_review=1,review_opened_at=created_at,review_reason='PAYMENT_LATE' WHERE id=? AND local_id=?`,[oldLate.id,f.localId]);
+  await q("UPDATE turnos SET estado='cancelado' WHERE id IN (?,?) AND local_id=?",[oldLate.turnoId,oldClosed.turnoId,f.localId]);
+  await q("UPDATE pet_booking_operations SET cancellation_reason='expired' WHERE id IN (?,?) AND local_id=?",[oldLate.id,oldClosed.id,f.localId]);
+  const before=await state(f,live),path=`/api/pet/public/${f.slug}/reservas`;
+  const page=await call(`${path}?limit=2`,first.token),payload=record(page);
+  assert.equal(page.status,200);assert.equal(page.cache,'no-store');assert.equal(typeof payload.nextCursor,'string');
+  assert.equal((await call(`${path}?cursor=${payload.nextCursor}`,foreignSession.token)).status,400);
+  const second=await call(`${path}?limit=2&cursor=${payload.nextCursor}`,again.token);
+  assert.equal(second.status,200);assert.equal(record(second).nextCursor,null);
+  const items=[...(payload.items as Record<string,unknown>[]),...(record(second).items as Record<string,unknown>[])];
+  assert.deepEqual(items.slice(0,2).map(row=>row.operationId),[live.id,recent.id]);
+  assert.deepEqual(new Set(items.map(row=>row.operationId)),new Set([live.id,recent.id,oldExposed.id,oldLate.id]));
+  assert.equal(items[1].estado,'cancelado');assert.equal(items[1].paymentStatus,'none');
+  assert.equal(items.find(row=>row.operationId===oldLate.id)?.paymentWithoutConfirmedBooking,true);
+  assert.ok(!JSON.stringify(items).includes('PRIVATE_DISCOVERY'));
+  assert.deepEqual((record(await call(path,foreignSession.token)).items as Record<string,unknown>[]).map(row=>row.operationId),[foreign.id]);
+  assert.equal((await call(path,otherLocalSession.token)).status,401);
+  assert.equal((await call(`/api/pet/public/${otherLocal.slug}/reservas`,otherLocalSession.token)).status,404);
+  assert.equal((await call(path)).status,401);
+  assert.equal((await call(`${path}?limit=51`,first.token)).status,400);
+  assert.equal((await call(`${path}?local_id=8`,first.token)).status,400);
+  const detail=record(await call(`${path}/${live.id}`,again.token));
+  assert.equal((detail.checkout as Record<string,unknown>).url,link);
+  assert.equal((detail.deposit as Record<string,unknown>).expiresAt,items[0].expiresAt);
+  assert.deepEqual(await state(f,live),before);
+  assert.equal((await state(f,recent)).estado,'pendiente_pago');
+});
+
 test('receipt enforces original customer/local/session, survives SaaS/online changes and never exposes provider context',async()=>{
   const f=await fixture(),op=await operation(f),own=await session(f),again=await session(f);
   await q(`UPDATE pet_booking_operations SET checkout_state='ready',checkout_url=?,order_id=? WHERE id=? AND local_id=?`,
