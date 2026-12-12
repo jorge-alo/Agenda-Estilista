@@ -16,6 +16,10 @@ const LOCAL_TOKEN = "TOKEN_LOCAL_FICTICIO";
 const PAGO_ID = 11;
 const TURNO_ID = 12;
 const LOCAL_ID = 5;
+const PET_LOCAL_ID = 6;
+
+// Unico acceso a BD permitido en este harness aislado: el guard de vertical.
+const businessTypes = new Map<number, string>([[LOCAL_ID, "BEAUTY"]]);
 
 let sqlCalls = 0;
 let whatsappCalls = 0;
@@ -42,7 +46,11 @@ function replaceModule(specifier: string, exports: object) {
 // y abre una conexión al importarse. Estas pruebas no ejecutan ese módulo.
 replaceModule("../../config/db", {
   pool: {
-    query: () => {
+    query: (sql: string, values?: unknown[]) => {
+      if (typeof sql === "string" && /^\s*SELECT business_type FROM locales WHERE id = \?\s*$/.test(sql)) {
+        const row = businessTypes.get(Number(Array.isArray(values) ? values[0] : NaN));
+        return Promise.resolve([row ? [{ business_type: row }] : [], []]);
+      }
       sqlCalls++;
       throw new Error("SQL no permitido en estas pruebas aisladas");
     },
@@ -128,6 +136,8 @@ function prepararPagoSuscripcion() {
 
 beforeEach((t) => {
   assert.ok("mock" in t);
+  businessTypes.clear();
+  businessTypes.set(LOCAL_ID, "BEAUTY");
   sqlCalls = 0;
   whatsappCalls = 0;
   subscriptionCalls.length = 0;
@@ -870,6 +880,82 @@ test("crear-link HTTP: autorización real de prueba mantiene el local del JWT en
     assert.equal(result.statusCode, 200);
     assert.equal(requests[0].authorization, `Bearer ${LOCAL_TOKEN}`);
     assert.equal(requests[0].payload?.metadata.local_id, LOCAL_ID);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("crear-link HTTP: PET autenticado es 403 sin consultar turno, escribir ni llamar a MP", async () => {
+  prepararPreference();
+  businessTypes.set(PET_LOCAL_ID, "PET_GROOMING");
+  const app = express();
+  app.use(express.json());
+  app.use("/api/pagos", pagosRouter);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const token = jwt.sign({ localId: PET_LOCAL_ID }, "SECRETO_JWT_FICTICIO_SOLO_TESTS", { expiresIn: "1m" });
+    const result = await postLocal(address.port, "/api/pagos/crear-link", {
+      turnoId: TURNO_ID, tipo: "seña",
+    }, { Authorization: `Bearer ${token}` });
+    assert.equal(result.statusCode, 403);
+    assert.equal(JSON.parse(result.body).link, undefined);
+    assert.equal(turnoParaPagoCalls.length, 0);
+    assert.equal(registrationCalls.length, 0);
+    assert.equal(linkingCalls.length, 0);
+    assert.equal(requests.length, 0);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("crear-link HTTP: PET con turno activo y token manual valido sigue 403 sin efectos de pago", async () => {
+  prepararPreference();
+  assert.ok(turnoParaPagoResponse);
+  turnoParaPagoResponse.estado = "activo";
+  businessTypes.set(PET_LOCAL_ID, "PET_GROOMING");
+  const app = express();
+  app.use(express.json());
+  app.use("/api/pagos", pagosRouter);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const token = jwt.sign({ localId: PET_LOCAL_ID }, "SECRETO_JWT_FICTICIO_SOLO_TESTS", { expiresIn: "1m" });
+    const result = await postLocal(address.port, "/api/pagos/crear-link", {
+      turnoId: TURNO_ID, tipo: "completo", mp_access_token: LOCAL_TOKEN,
+    }, { Authorization: `Bearer ${token}` });
+    assert.equal(result.statusCode, 403);
+    assert.equal(turnoParaPagoCalls.length, 0);
+    assert.equal(registrationCalls.length, 0);
+    assert.equal(linkingCalls.length, 0);
+    assert.equal(requests.length, 0);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("crear-link HTTP: local inexistente no llega al cobro legacy", async () => {
+  prepararPreference();
+  const app = express();
+  app.use(express.json());
+  app.use("/api/pagos", pagosRouter);
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  try {
+    const token = jwt.sign({ localId: 999 }, "SECRETO_JWT_FICTICIO_SOLO_TESTS", { expiresIn: "1m" });
+    const result = await postLocal(address.port, "/api/pagos/crear-link", {
+      turnoId: TURNO_ID,
+    }, { Authorization: `Bearer ${token}` });
+    assert.equal(result.statusCode, 404);
+    assert.equal(turnoParaPagoCalls.length, 0);
+    assert.equal(registrationCalls.length, 0);
+    assert.equal(requests.length, 0);
   } finally {
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
