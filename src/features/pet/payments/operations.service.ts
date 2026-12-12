@@ -2,13 +2,14 @@ import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { pool } from '../../../config/db';
 import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
-import { resolvePetFinancialPolicy, financialScopeFilter, type FinancialOperationScope } from './financial.policy';
+import { resolvePetFinancialPolicy, financialScopeFilter, bookingHistoryFilter, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
 import { preserveJournalRetryAfter, prioritizeReconcile, reconcileError } from './orders.schedule';
 
 export class PaymentOperationError extends Error {
   constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
 }
 export interface PaymentActor{localId:number;userId:number}
+export interface PaymentContinuity { history:HistoricalRecoveryScope; executionScope?:HistoricalRecoveryScope }
 interface Cursor{v:1;localId:number;review:'required'|'all';required:0|1;at:string;id:string}
 export interface PaymentOperationDetail{
   operationId:string;version:number;reservation:{id:number;fecha:string;hora:string;estado:string;cancellationReason:string|null};
@@ -113,33 +114,36 @@ function dto(row:OperationRow,clock:string,detail=false):PaymentOperationDetail{
       overdue:status==='scheduled'&&next!==null&&Date.parse(clock)-Date.parse(next)>30000},
     seller:{id:row.seller_id,environment:row.environment},...(detail?{orderId:row.order_id,financialSummary:summary(row.financial_evidence)}:{})};
 }
-async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:PoolConnection)=>Promise<T>):Promise<T>{
+async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:PoolConnection)=>Promise<T>,history?:HistoricalRecoveryScope):Promise<T>{
   if(!validId(actor.localId)||!validId(actor.userId))throw new PaymentOperationError(401,'UNAUTHORIZED');
   const connection=await pool.getConnection();
   try{
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
     const [local]=await connection.query<RowDataPacket[]>(`SELECT id,slug,business_type FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
-    if(local.length!==1||!isPetRolloutLocal(local[0] as RowDataPacket & {id:number;slug:string;business_type:string}))throw notFound();
+    if(local.length!==1||(history?!isHistoricalRecoveryScope(history)
+      :!isPetRolloutLocal(local[0] as RowDataPacket & {id:number;slug:string;business_type:string})))throw notFound();
     const [user]=await connection.query<RowDataPacket[]>("SELECT id FROM usuarios WHERE id=? AND local_id=? AND rol='admin' AND activo=1 FOR SHARE",[actor.userId,actor.localId]);
     if(local.length!==1||user.length!==1)throw new PaymentOperationError(403,'FORBIDDEN');
     const value=await fn(connection);await connection.commit();return value;
   }catch(error){try{await connection.rollback();}catch{/* HTTP errors sanitized */}throw error;}
   finally{connection.release();}
 }
-async function locked(connection:PoolConnection,localId:number,operationId:string){
-  const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=? AND deposit_required=1',[operationId,localId]);
+async function locked(connection:PoolConnection,localId:number,operationId:string,history?:HistoricalRecoveryScope){
+  const reference=bookingHistoryFilter(history,''),filter=bookingHistoryFilter(history);
+  const [refs]=await connection.query<RowDataPacket[]>(`SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=? AND deposit_required=1${history?` AND ${reference.sql}`:''}`,[operationId,localId,...reference.values]);
   if(refs.length!==1)throw notFound();
   await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,localId]);
-  const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=? FOR UPDATE`,[localId,operationId]);
+  const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=?${history?` AND ${filter.sql}`:''} FOR UPDATE`,[localId,operationId,...filter.values]);
   if(rows.length!==1)throw notFound();return rows[0];
 }
-export async function getPaymentOperation(actor:PaymentActor,value:unknown){
+export async function getPaymentOperation(actor:PaymentActor,value:unknown,history?:HistoricalRecoveryScope){
   const operationId=id(value);return authorized(actor,false,async connection=>{
-    const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=?`,[actor.localId,operationId]);
+    const filter=bookingHistoryFilter(history);
+    const [rows]=await connection.query<OperationRow[]>(`${SELECT} AND o.id=?${history?` AND ${filter.sql}`:''}`,[actor.localId,operationId,...filter.values]);
     if(rows.length!==1)throw notFound();return dto(rows[0],await receiptClock(connection),true);
-  });
+  },history);
 }
-export async function listPaymentOperations(actor:PaymentActor,query:Record<string,unknown>){
+export async function listPaymentOperations(actor:PaymentActor,query:Record<string,unknown>,history?:HistoricalRecoveryScope){
   if(Object.keys(query).some(key=>!['review','limit','cursor'].includes(key)))throw invalid();
   const review=query.review??'required',limit=query.limit===undefined?25:typeof query.limit==='string'&&/^[1-9]\d{0,2}$/.test(query.limit)?Number(query.limit):NaN;
   if(typeof review!=='string'||!['required','all'].includes(review)||!Number.isInteger(limit)||limit<1||limit>100)throw invalid();
@@ -157,56 +161,63 @@ export async function listPaymentOperations(actor:PaymentActor,query:Record<stri
     }catch{throw invalid();}
   }
   return authorized(actor,false,async connection=>{
-    const values:unknown[]=[actor.localId];let filter=review==='required'?' AND o.requires_review=1':'';
+    const scope=bookingHistoryFilter(history),countScope=bookingHistoryFilter(history,'');
+    const values:unknown[]=[actor.localId,...scope.values];let filter=history?` AND ${scope.sql}`:'';
+    if(review==='required')filter+=' AND o.requires_review=1';
     if(cursor){filter+=` AND (o.requires_review<? OR (o.requires_review=? AND
       (COALESCE(o.review_opened_at,o.created_at)>? OR (COALESCE(o.review_opened_at,o.created_at)=? AND o.id>?))))`;
       values.push(cursor.required,cursor.required,cursor.at,cursor.at,cursor.id);}
     values.push(limit+1);
     const [rows]=await connection.query<OperationRow[]>(`${SELECT}${filter}
       ORDER BY o.requires_review DESC,COALESCE(o.review_opened_at,o.created_at),o.id LIMIT ?`,values);
-    const [count]=await connection.query<RowDataPacket[]>('SELECT COUNT(*) AS total FROM pet_booking_operations WHERE local_id=? AND deposit_required=1 AND requires_review=1',[actor.localId]);
+    const [count]=await connection.query<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM pet_booking_operations WHERE local_id=? AND deposit_required=1 AND requires_review=1${history?` AND ${countScope.sql}`:''}`,[actor.localId,...countScope.values]);
     const more=rows.length>limit,items=rows.slice(0,limit),last=items[items.length-1],clock=await receiptClock(connection);
     return {items:items.map(row=>dto(row,clock)),reviewCount:Number(count[0].total),nextCursor:more&&last?
       Buffer.from(JSON.stringify({v:1,localId:actor.localId,review,required:last.requires_review,at:last.sort_at,id:last.id})).toString('base64url'):null};
-  });
+  },history);
 }
-export async function acknowledgePaymentOperation(actor:PaymentActor,value:unknown,body:unknown){
+export async function acknowledgePaymentOperation(actor:PaymentActor,value:unknown,body:unknown,history?:HistoricalRecoveryScope){
   const operationId=id(value);
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!('expectedVersion'in body)
     ||typeof body.expectedVersion!=='number'||!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<1)throw invalid();
   return authorized(actor,true,async connection=>{
-    const row=await locked(connection,actor.localId,operationId),clock=await receiptClock(connection);
+    const row=await locked(connection,actor.localId,operationId,history),clock=await receiptClock(connection);
     if(row.version!==body.expectedVersion)throw new PaymentOperationError(409,'PET_OPERATION_VERSION_CONFLICT',dto(row,clock,true));
     if(row.requires_review===1&&row.acknowledged===null){
       await connection.query(`UPDATE pet_booking_operations SET review_acknowledged_at=UTC_TIMESTAMP(3),review_actor_user_id=?,
         updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND version=?`,[actor.userId,operationId,actor.localId,body.expectedVersion]);
     }
-    return dto(await locked(connection,actor.localId,operationId),await receiptClock(connection),true);
-  });
+    return dto(await locked(connection,actor.localId,operationId,history),await receiptClock(connection),true);
+  },history);
 }
-export async function requestPaymentReconciliation(actor:PaymentActor,value:unknown,body:unknown){
+export async function requestPaymentReconciliation(actor:PaymentActor,value:unknown,body:unknown,continuity?:PaymentContinuity){
   const operationId=id(value);
+  const history=continuity?.history;
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==0)throw invalid();
   return authorized(actor,true,async connection=>{
     let executionScope:FinancialOperationScope|undefined;
-    try { const policy=resolvePetFinancialPolicy(process.env);
+    if(continuity){
+      const configured=continuity.executionScope;
+      if(isHistoricalRecoveryScope(configured)&&configured.applicationId===history?.applicationId
+        &&configured.environment===history.environment)executionScope=configured;
+    } else try { const policy=resolvePetFinancialPolicy(process.env);
       if(policy.profile==='production_pilot'&&policy.executionEnabled&&policy.scope.local?.localId===actor.localId)executionScope=policy.scope;
     } catch { /* Missing/invalid configuration never writes queue work. */ }
-    if(!executionScope?.pilot)throw new PaymentOperationError(409,'PET_INTEGRATION_UNAVAILABLE');
-    const initial=await locked(connection,actor.localId,operationId);
+    if(!executionScope)throw new PaymentOperationError(409,'PET_INTEGRATION_UNAVAILABLE');
+    const initial=await locked(connection,actor.localId,operationId,history);
     const filter=financialScopeFilter(executionScope,'');
     const [eligible]=await connection.query<RowDataPacket[]>(`SELECT create_admitted_at FROM pet_booking_operations WHERE id=? AND local_id=?
       AND deposit_required=1 AND ${filter.sql} FOR SHARE`,[operationId,actor.localId,...filter.values]);
     if(eligible.length!==1)throw notFound();
     const journalWait=eligible[0].create_admitted_at!==null
       &&await preserveJournalRetryAfter(connection,actor.localId,operationId,initial.claim!==null);
-    const row=journalWait?await locked(connection,actor.localId,operationId):initial,clock=await receiptClock(connection);
+    const row=journalWait?await locked(connection,actor.localId,operationId,history):initial,clock=await receiptClock(connection);
     const next=iso(row.next),claim=iso(row.claim),live=claim!==null&&claim>clock;
     const backoff=row.reconcile_error===1&&next!==null&&next>clock,pending=next!==null&&next<=clock;
     if(!live&&!backoff&&!pending)await connection.query(`UPDATE pet_booking_operations SET next_reconcile_at=${prioritizeReconcile},
       reconcile_generation=reconcile_generation+1,updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`,[operationId,actor.localId]);
-    return {detail:dto(await locked(connection,actor.localId,operationId),await receiptClock(connection),true),
+    return {detail:dto(await locked(connection,actor.localId,operationId,history),await receiptClock(connection),true),
        retryAfter:Math.max(2,...[live?claim:null,backoff?next:null].flatMap(date=>date?
          [Math.ceil((Date.parse(date)-Date.parse(clock))/1000)]:[]))};
-  });
+  },history);
 }

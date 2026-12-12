@@ -1,4 +1,5 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
+import { bookingHistoryFilter, type HistoricalRecoveryScope } from './financial.policy';
 
 export const OPERATION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const REVIEW_CODES = ['PAYMENT_LATE','PAYMENT_WITHOUT_ACTIVE_RESERVATION','FINANCIAL_MISMATCH',
@@ -35,12 +36,14 @@ export async function receiptClock(connection:PoolConnection):Promise<string>{
 }
 /** Caller holds local/session. Turno precedes operation; no network or expiry mutation on read. */
 export async function readReceiptRow(connection:PoolConnection,localId:number,clienteId:number,
-  selector:{id:string}|{key:string}):Promise<ReceiptRow|null>{
+  selector:{id:string}|{key:string},history?:HistoricalRecoveryScope):Promise<ReceiptRow|null>{
   const column='id'in selector?'id':'request_key',value='id'in selector?selector.id:selector.key;
+  const refsFilter=bookingHistoryFilter(history,'',true);
   const [refs]=await connection.query<RowDataPacket[]>(`SELECT turno_id FROM pet_booking_operations
-    WHERE local_id=? AND cliente_original_id=? AND ${column}=?`,[localId,clienteId,value]);
+     WHERE local_id=? AND cliente_original_id=? AND ${column}=?${history?` AND ${refsFilter.sql}`:''}`,[localId,clienteId,value,...refsFilter.values]);
   if(refs.length!==1)return null;
   await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR SHARE',[refs[0].turno_id,localId]);
+  const filter=bookingHistoryFilter(history,'o',true);
   const [rows]=await connection.query<ReceiptRow[]>(`SELECT o.id,o.turno_id,o.request_payload_hash,o.deposit_required,
      o.amount,o.currency,o.checkout_state,o.payment_state,o.checkout_url,o.last_error_code,o.cancellation_reason,o.order_id,
      JSON_UNQUOTE(JSON_EXTRACT(o.financial_evidence,'$.initialNavigation')) AS initial_navigation,
@@ -50,7 +53,7 @@ export async function readReceiptRow(connection:PoolConnection,localId:number,cl
     DATE_FORMAT(o.created_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS created,
     DATE_FORMAT(o.expires_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS expires
     FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
-    WHERE o.local_id=? AND o.cliente_original_id=? AND o.${column}=? FOR SHARE`,[localId,clienteId,value]);
+     WHERE o.local_id=? AND o.cliente_original_id=? AND o.${column}=?${history?` AND ${filter.sql}`:''} FOR SHARE`,[localId,clienteId,value,...filter.values]);
   return rows[0]??null;
 }
 export function projectReceipt(row:ReceiptRow,clock:string):BookingOperationReceipt {

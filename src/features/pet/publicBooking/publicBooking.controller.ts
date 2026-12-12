@@ -2,33 +2,33 @@ import type { NextFunction, Request, Response } from "express";
 import { crearReservaPublica, crearReservaPublicaIdempotente, obtenerDisponibilidadPublica, obtenerOpcionesReserva } from "./publicBooking.service";
 import { PublicBookingError, validarConsultaDisponibilidadPublica, validarSolicitudCreacionPublica, validarMascotaId } from "./publicBooking.types";
 import { BookingOperationError, optionalBookingKey } from "../payments/bookingOperation";
-import { getOwnBookingReceipt } from '../payments/receipt.service';
+import { getOwnBookingReceipt, replayOwnBooking } from '../payments/receipt.service';
 import { listOwnReservations } from '../payments/reservationDiscovery.service';
 import { PetSessionRequestError } from '../session/session.types';
 import { assertPublicBookingKey, publicBookingMode } from '../payments/booking.policy';
-import { isProductionPilotParticipant } from '../payments/financial.policy';
+import { isProductionPilotParticipant, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { pool } from '../../../config/db';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../shared/rolloutScope';
 
-export async function recibo(req:Request,res:Response,next:NextFunction):Promise<void>{
+export async function recibo(req:Request,res:Response,next:NextFunction,history?:HistoricalRecoveryScope):Promise<void>{
   res.set('Cache-Control','no-store');
   try{
     if(!req.petSession||typeof req.params.slug!=='string'){res.status(401).json({error:'PET_SESSION_INVALID'});return;}
-    res.json(await getOwnBookingReceipt(req.petSession,req.params.slug,req.params.operationId));
+    res.json(await getOwnBookingReceipt(req.petSession,req.params.slug,req.params.operationId,history));
   }catch(error){
     if(error instanceof BookingOperationError||error instanceof PetSessionRequestError){res.status(error.status).json({error:error.code});return;}
     next(error);
   }
 }
 
-export async function reservas(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function reservas(req: Request, res: Response, next: NextFunction,history?:HistoricalRecoveryScope): Promise<void> {
   res.set('Cache-Control', 'no-store');
   try {
     if (!req.petSession || typeof req.params.slug !== 'string') {
       res.status(401).json({ error: 'PET_SESSION_INVALID' });
       return;
     }
-    res.json(await listOwnReservations(req.petSession, req.params.slug, req.query));
+    res.json(await listOwnReservations(req.petSession, req.params.slug, req.query,history));
   } catch (error) {
     if (error instanceof BookingOperationError || error instanceof PetSessionRequestError) {
       res.status(error.status).json({ error: error.code });
@@ -59,7 +59,7 @@ export async function obtener(req: Request, res: Response, next: NextFunction): 
   }
 }
 
-export async function disponibilidad(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function disponibilidad(req: Request, res: Response, next: NextFunction,history?:HistoricalRecoveryScope): Promise<void> {
   res.set("Cache-Control", "no-store");
   try {
     const context = req.petSession;
@@ -68,7 +68,7 @@ export async function disponibilidad(req: Request, res: Response, next: NextFunc
       return;
     }
     const consulta = validarConsultaDisponibilidadPublica(req.body);
-    const resultado = await obtenerDisponibilidadPublica(context.localId, context.clienteId, consulta);
+    const resultado = await obtenerDisponibilidadPublica(context.localId, context.clienteId, consulta,history);
     res.status(200).json(resultado);
   } catch (error: unknown) {
     if (error instanceof PublicBookingError) {
@@ -79,13 +79,18 @@ export async function disponibilidad(req: Request, res: Response, next: NextFunc
   }
 }
 
-export async function crear(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function crear(req: Request, res: Response, next: NextFunction,history?:HistoricalRecoveryScope): Promise<void> {
   res.set("Cache-Control", "no-store");
   try {
     const context = req.petSession;
     const slug = req.params.slug;
     if (!context || typeof slug !== "string") {
       res.status(401).json({ error: "PET_SESSION_INVALID" });
+      return;
+    }
+    if (history) {
+      const {seleccion}=validarSolicitudCreacionPublica(req.body,true);
+      res.status(200).json(await replayOwnBooking(context,slug,req.headers['idempotency-key'],seleccion,history));
       return;
     }
     const rollout = isPetRolloutLocal(await readPetRolloutLocal(pool,context.localId));
@@ -102,10 +107,10 @@ export async function crear(req: Request, res: Response, next: NextFunction): Pr
       res.status(result.replay ? 200 : 201).json(result.receipt);
       return;
     }
-    const turno = await crearReservaPublica(context, slug, seleccion, expectedOfferVersion);
+    const turno = await crearReservaPublica(context, slug, seleccion, expectedOfferVersion,history);
     res.status(201).json(turno);
   } catch (error: unknown) {
-    if (error instanceof PublicBookingError || error instanceof BookingOperationError) {
+    if (error instanceof PublicBookingError || error instanceof BookingOperationError || (history&&error instanceof PetSessionRequestError)) {
       if (error.code === "PET_REQUEST_IN_PROGRESS") res.set("Retry-After", "2");
       res.status(error.status).json({ error: error.code });
       return;

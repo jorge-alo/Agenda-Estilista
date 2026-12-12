@@ -14,8 +14,31 @@ export function resolvePetBookingMode(env: Environment): PetBookingMode {
 export interface FinancialOperationScope {
   readonly applicationId: string;
   readonly environment: MpEnvironment;
+  readonly historicalRecovery?: true;
   readonly local?: Readonly<{ localId: number; bindingId: number; sellerId: string }>;
   readonly pilot?: Readonly<{ clienteId: number; slug: 'pelu2'; amount: string }>;
+}
+export interface HistoricalRecoveryScope extends FinancialOperationScope {
+  readonly historicalRecovery: true;
+  readonly local?: never;
+  readonly pilot?: never;
+}
+/** No environment profile enables this capability. It is composed explicitly by trusted callers. */
+export function historicalRecoveryScope(applicationId: string, environment: MpEnvironment): HistoricalRecoveryScope {
+  if (!validMpId(applicationId) || !['test','production'].includes(environment)) throw new PetFinancialConfigurationError();
+  return Object.freeze({ applicationId, environment, historicalRecovery: true });
+}
+export function isHistoricalRecoveryScope(scope: FinancialOperationScope | undefined): scope is HistoricalRecoveryScope {
+  return scope?.historicalRecovery === true && !scope.local && !scope.pilot
+    && validMpId(scope.applicationId) && ['test','production'].includes(scope.environment);
+}
+/** Local history does not require a usable or exclusive credential. Free rows have no provider tuple. */
+export function bookingHistoryFilter(scope: HistoricalRecoveryScope | undefined, alias: 'o' | ''='o', includeFree=false) {
+  if (!scope) return {sql:'1=1',values:[] as string[]};
+  if (!isHistoricalRecoveryScope(scope)) return {sql:'1=0',values:[] as string[]};
+  const p=alias?`${alias}.`:'';
+  const provider=`${p}application_id=? AND ${p}environment=?`;
+  return {sql:includeFree?`(${p}deposit_required=0 OR (${provider}))`:provider,values:[scope.applicationId,scope.environment]};
 }
 export interface ProductionPilotContract {
   readonly localId: number; readonly clienteId: number; readonly bindingId: number;
@@ -158,6 +181,23 @@ export function financialScopeFilter(scope: FinancialOperationScope | undefined,
   if (!['reconciliation','creation_credentials','creation_dispatch'].includes(phase)) throw new PetFinancialConfigurationError();
   const prefix = alias ? `${alias}.` : '';
   if (!scope) return { sql: '1=1', values: [] as (string | number)[] };
+  if (scope.historicalRecovery) {
+    if (!isHistoricalRecoveryScope(scope) || phase !== 'reconciliation') return { sql: '1=0', values: [] };
+    // Correlate to the operation even in consumers that previously filtered an unaliased table.
+    const op = alias || 'pet_booking_operations';
+    return { values: [scope.applicationId, scope.environment], sql: `
+      ${op}.application_id=? AND ${op}.environment=? AND ${op}.create_admitted_at IS NOT NULL
+      AND ${op}.checkout_state IN ('dispatched','ready','uncertain','rejected') AND ${op}.deposit_required=1
+      AND ${op}.currency='ARS' AND ${op}.amount>0 AND ${op}.external_reference=${op}.id
+      AND EXISTS (SELECT 1 FROM locales hl JOIN turnos ht ON ht.local_id=hl.id
+        WHERE hl.id=${op}.local_id AND hl.business_type='PET_GROOMING' AND ht.id=${op}.turno_id
+          AND ht.mascota_id IS NOT NULL AND ht.estilista_id IS NULL AND ht.pet_deposit_expires_at=${op}.expires_at)
+      AND EXISTS (SELECT 1 FROM mp_oauth_bindings hb JOIN mp_oauth_accounts ha ON ha.id=hb.account_id
+        AND ha.application_id=hb.application_id AND ha.environment=hb.environment
+        WHERE hb.id=${op}.binding_id AND hb.local_id=${op}.local_id AND ha.id=${op}.account_id
+          AND ha.application_id=${op}.application_id AND ha.environment=${op}.environment AND ha.seller_id=${op}.seller_id
+          AND NOT EXISTS (SELECT 1 FROM mp_oauth_bindings shared WHERE shared.account_id=ha.id AND shared.local_id<>hb.local_id))` };
+  }
   const values: (string | number)[] = [scope.applicationId, scope.environment];
   let sql = `${prefix}application_id=? AND ${prefix}environment=?`;
   if (scope.local) {

@@ -115,13 +115,15 @@ export function createMpOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: Cred
 }
 
 // Only a bound, narrow facade escapes; no arbitrary account/binding/token-read methods.
+export type HistoricalFinancialOrigin = (connection: PoolConnection, context: FinancialOAuthContext) => Promise<boolean>;
 export function createFinancialOAuthStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher,
   config: { applicationId: string; environment: MpEnvironment }, localId: number, financialOperationId: string,
-  purpose: FinancialOAuthContext['purpose'], rolloutEnv?: OAuthRolloutEnvironment) {
+  purpose: FinancialOAuthContext['purpose'], rolloutEnv?: OAuthRolloutEnvironment, historicalOrigin?: HistoricalFinancialOrigin) {
   const ctx: FinancialOAuthContext = Object.freeze({ ...config, localId, financialOperationId, purpose,
     principal: 'pet_financial_operation', userId: null });
   validateFinancialContext(ctx);
-  const store = createStore(db, cipher, ctx, rolloutEnv && Object.freeze({ ...rolloutEnv }));
+  if (historicalOrigin && (purpose !== 'reconciliation' || rolloutEnv)) throw new MpOAuthError('NOT_AUTHORIZED');
+  const store = createStore(db, cipher, ctx, rolloutEnv && Object.freeze({ ...rolloutEnv }), historicalOrigin);
   return {
     readUsableAccess: (margin: 0 | 300) => store.readUsableAccess(ctx, margin),
     prepareRefresh: () => store.prepareRefresh(ctx),
@@ -135,8 +137,13 @@ export function createFinancialOAuthStore(db: Pick<Pool, 'getConnection'>, ciphe
 }
 
 function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, principal?: FinancialOAuthContext,
-  rolloutEnv?: OAuthRolloutEnvironment) {
+  rolloutEnv?: OAuthRolloutEnvironment, historicalOrigin?: HistoricalFinancialOrigin) {
   const journal = createOAuthJournal(cipher);
+  async function financialOrigin(connection: PoolConnection, context: FinancialOAuthContext, continuation = false) {
+    const origin = await authorizeFinancialOrigin(connection, context, continuation);
+    if (historicalOrigin && !await historicalOrigin(connection, context)) throw new MpOAuthError('NOT_AUTHORIZED');
+    return origin;
+  }
   function validateActor(ctx: OAuthContext) {
     if (!principal) return validateContext(ctx);
     if (ctx !== principal) throw new MpOAuthError('NOT_AUTHORIZED');
@@ -163,7 +170,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       connection = await db.getConnection();
       // Scoped fast reads need current committed exclusivity metadata, not an RR snapshot pinned
       // by origin lookup. They never take the gate or foreign binding/journal locks.
-      if(rolloutEnv&&!write)await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      if(historicalOrigin||(rolloutEnv&&!write))await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
       // Same serialization point for binding admission/disconnection; no external I/O under locks.
       const [locals] = await connection.query<RowDataPacket[]>(
@@ -171,7 +178,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
          FROM locales WHERE id = ? ${write ? 'FOR UPDATE' : 'FOR SHARE'}`, [ctx.localId]);
       if (!locals.length) throw new MpOAuthError('NOT_AUTHORIZED');
       if (rolloutEnv) assertOAuthRolloutLocal(locals[0] as RowDataPacket & { id:number; slug:string; business_type:string }, rolloutEnv);
-      if (principal) await authorizeFinancialOrigin(connection, principal);
+      if (principal) await financialOrigin(connection, principal);
       else {
         const [actors] = await connection.query<RowDataPacket[]>(
           "SELECT id FROM usuarios WHERE id = ? AND local_id = ? AND rol = 'admin' AND activo = 1 FOR SHARE", [ctx.userId, ctx.localId]);
@@ -179,9 +186,10 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       }
       // Scoped writes use the SAME gate before any account/binding lock; fast reads never touch it.
       // Protocol/local_test consumers retain their contract; the pilot runtime supplies rollout scope.
-      if (rolloutEnv&&write) await lockGate(connection, ctx);
+      if ((rolloutEnv||historicalOrigin)&&write) await lockGate(connection, ctx);
+      if (principal && historicalOrigin && write) await financialOrigin(connection, principal);
       const result = await action(connection, Number(locals[0].legacy_configured) === 1);
-      if (principal) await authorizeFinancialOrigin(connection, principal);
+      if (principal) await financialOrigin(connection, principal);
       await connection.commit();
       return result;
     } catch (error: unknown) {
@@ -390,10 +398,12 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     let connection: PoolConnection | undefined;
     try {
       connection = await db.getConnection();
+      if(historicalOrigin)await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
       await connection.query('SELECT id FROM locales WHERE id=? FOR UPDATE', [ctx.localId]);
-      const origin = principal ? await authorizeFinancialOrigin(connection, principal, true) : null;
+      const origin = principal ? await financialOrigin(connection, principal, true) : null;
       const gate = await lockGate(connection, ctx);
+      if (principal && historicalOrigin) await financialOrigin(connection, principal, true);
       const operation = await journal.load(connection, ctx, operationId);
       if (!owner(ctx, operation) || (origin && (origin.accountId !== operation.account_id
         || origin.bindingId !== operation.binding_id || origin.sellerId !== operation.seller_id))) throw new MpOAuthError('NOT_FOUND');
@@ -569,7 +579,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     },
 
     async prepareRefresh(ctx: OAuthContext): Promise<{ status: 'ready' } | { status: 'prepared'; operationId: string }> {
-      if(rolloutEnv){
+      if(rolloutEnv||historicalOrigin){
         // A fresh credential is a read, not refresh admission. Finish this transaction before
         // acquiring gate X on the slow path: never promote account S -> gate X.
         const ready=await run(ctx,false,async(connection,legacyConfigured)=>{
@@ -579,7 +589,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
           if(!rows.length)throw new MpOAuthError('NOT_FOUND');
           if(Number(rows[0].affected))throw new MpOAuthError(Number(rows[0].impact_review)?'EXCHANGE_REVIEW_REQUIRED':'AUTHORIZATION_BUSY');
           if(statusOf(rows[0])!=='ready')return false;
-          await assertExclusiveOAuthSeller(connection,ctx,rows[0].seller_id,false);
+          if(rolloutEnv)await assertExclusiveOAuthSeller(connection,ctx,rows[0].seller_id,false);
           return true;
         });
         if(ready)return {status:'ready'};

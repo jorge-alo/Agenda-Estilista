@@ -2,7 +2,8 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { calcularDuracionTotal, calcularSlotsDisponibles, horaAMinutos, minutosAHora } from "./disponibilidad.engine";
 import type { AvailabilityBlock, AvailableInterval, HighDemandInput, HighDemandInterval, HighDemandSettings, MinuteInterval, OccupiedInterval } from "./disponibilidad.types";
-import { assertPetHoldIntegrity, readPetHoldClock } from "../payments/holds";
+import { assertPetHoldIntegrity, historicalHoldMarker, readPetHoldClock } from "../payments/holds";
+import { isHistoricalRecoveryScope, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { isPetRolloutLocal, readPetRolloutLocal, type PetRolloutLocal } from '../shared/rolloutScope';
 
 const INT_MAX = 2147483647;
@@ -88,6 +89,7 @@ interface BloqueoRow extends RowDataPacket {
 }
 
 interface TurnoPetRow extends RowDataPacket {
+  historical_hold?: number;
   mascota_id: number;
   hora: string;
   hora_fin: string | null;
@@ -204,19 +206,27 @@ async function obtenerBloqueos(reader: SqlReader, localId: number, fecha: string
   });
 }
 
-async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: string, holdClock: string | null, excludeTurnoId?: number): Promise<{
+function availabilityHoldFilter(clock:string|null,history?:HistoricalRecoveryScope){
+  if(clock===null)return {sql:'',values:[] as string[]};
+  const marker=history&&historicalHoldMarker(history,'turnos');
+  return {sql:` AND (estado<>'pendiente_pago' OR ${marker?`NOT (${marker.sql}) OR `:''}pet_deposit_expires_at>CAST(? AS DATETIME(3)))`,
+    values:[...(marker?.values??[]),clock]};
+}
+
+async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: string, holdClock: string | null, excludeTurnoId?: number,
+  history?:HistoricalRecoveryScope): Promise<{
   occupiedIntervals: OccupiedInterval[];
   highDemandIntervals: HighDemandInterval[];
   highDemandCount: number;
 }> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const holdFilter = holdClock === null ? '' : " AND (estado<>'pendiente_pago' OR pet_deposit_expires_at>CAST(? AS DATETIME(3)))";
-  const values: (string | number)[] = [localId, fecha, ...(holdClock === null ? [] : [holdClock]), ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
+  const filter=availabilityHoldFilter(holdClock,history),marker=history&&historicalHoldMarker(history,'turnos');
+  const values: (string | number)[] = [...(marker?.values??[]),localId, fecha, ...filter.values, ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
   const [rows] = await reader.query<TurnoPetRow[]>(
-    `SELECT mascota_id, hora, hora_fin, estado, alta_exigencia_snapshot
+    `SELECT mascota_id, hora, hora_fin, estado, alta_exigencia_snapshot${marker?`, (${marker.sql}) AS historical_hold`:''}
      FROM turnos
      WHERE local_id = ? AND fecha = ? AND mascota_id IS NOT NULL
-        ${holdFilter}${exclusion}`,
+         ${filter.sql}${exclusion}`,
     values,
   );
   const occupiedIntervals: OccupiedInterval[] = [];
@@ -234,7 +244,7 @@ async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: strin
 
     // The schema requires hora_fin for every PET row. Keep a runtime guard for legacy/corrupt rows.
     const interval = intervaloDb(row.hora, row.hora_fin, `turnos PET[${index}]`);
-    if (row.estado === "activo" || (holdClock !== null && row.estado === "pendiente_pago")) {
+    if (row.estado === "activo" || (holdClock !== null && row.estado === "pendiente_pago"&&(!history||row.historical_hold===1))) {
       occupiedIntervals.push({ ...interval, mascotaId: numeroEnteroPositivo(row.mascota_id, "turnos.mascota_id"),
         isHighDemand: row.alta_exigencia_snapshot === 1 });
     }
@@ -285,15 +295,17 @@ async function obtenerVecinosHighDemand(
   fecha: string,
   holdClock: string | null,
   excludeTurnoId?: number,
+  history?:HistoricalRecoveryScope,
 ): Promise<HighDemandInterval[]> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const values: (string | number)[] = [fecha, localId, ...(holdClock === null ? [] : [holdClock]), fecha,
+  const holdFilter=availabilityHoldFilter(holdClock,history);
+  const values: (string | number)[] = [fecha, localId, ...holdFilter.values, fecha,
     ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
   const columnas = `hora, hora_fin, estado, DATEDIFF(fecha, ?) AS day_offset`;
   const filtro = `local_id = ? AND mascota_id IS NOT NULL
        AND alta_exigencia_snapshot = 1
         AND estado IN ('activo', 'pendiente_pago', 'completado')
-        ${holdClock === null ? '' : "AND (estado<>'pendiente_pago' OR pet_deposit_expires_at>CAST(? AS DATETIME(3)))"}`;
+         ${holdFilter.sql}`;
 
   const [previos] = await reader.query<VecinoHighDemandRow[]>(
     `SELECT ${columnas}
@@ -351,6 +363,7 @@ export interface PrepararSlotsPetInput {
   excludeTurnoId?: number;
   /** Internal persisted local row, already X-locked in transactional callers. Never from HTTP input. */
   rolloutLocal?: PetRolloutLocal;
+  history?: HistoricalRecoveryScope;
 }
 
 export async function prepararSlotsPorContexto(
@@ -365,16 +378,18 @@ export async function prepararSlotsPorContexto(
     ? await obtenerCapacidadPet(reader, localId) : validarCapacidadPet(input.petConcurrentCapacity);
   const temporal = contextoTemporalArgentina();
   if (input.fecha < temporal.fecha) return [];
-  const local = input.rolloutLocal ?? await readPetRolloutLocal(reader, localId);
-  const scoped = local?.id === localId && isPetRolloutLocal(local);
-  if (scoped) await assertPetHoldIntegrity(reader, localId);
+  const local = input.rolloutLocal ?? (input.history
+    ? (await reader.query<(RowDataPacket&PetRolloutLocal)[]>('SELECT id,slug,business_type FROM locales WHERE id=?',[localId]))[0][0]
+    : await readPetRolloutLocal(reader, localId));
+  const scoped = local?.id === localId && (input.history?isHistoricalRecoveryScope(input.history)&&local.business_type==='PET_GROOMING':isPetRolloutLocal(local));
+  if (scoped) await assertPetHoldIntegrity(reader, localId,input.history);
   const holdClock = scoped ? await readPetHoldClock(reader) : null;
 
   const [year, month, day] = input.fecha.split("-").map(Number);
   const diaSemana = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
   const schedules = await obtenerHorarios(reader, localId, diaSemana);
   const blocks = await obtenerBloqueos(reader, localId, input.fecha);
-  const turns = await obtenerTurnosPet(reader, localId, input.fecha, holdClock, input.excludeTurnoId);
+  const turns = await obtenerTurnosPet(reader, localId, input.fecha, holdClock, input.excludeTurnoId,scoped?input.history:undefined);
 
   const minimumStartMinutes = input.fecha === temporal.fecha ? temporal.minimumStartMinutes : null;
   if (minimumStartMinutes !== null && minimumStartMinutes >= 1440) return [];
@@ -384,7 +399,7 @@ export async function prepararSlotsPorContexto(
     highDemand = { isHighDemand: false, settings: null };
   } else if (input.settings?.rule === "MIN_GAP") {
     // Only MIN_GAP needs the cross-date axis; MAX_PER_DAY keeps counting the candidate day alone.
-    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, holdClock, input.excludeTurnoId);
+    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, holdClock, input.excludeTurnoId,scoped?input.history:undefined);
     highDemand = {
       isHighDemand: true,
       settings: input.settings,
@@ -410,7 +425,7 @@ export async function prepararDisponibilidad(
   reader: SqlReader,
   localId: number,
   consulta: ConsultaDisponibilidadPet,
-  options: { lockSettings?: boolean; excludeTurnoId?: number; petConcurrentCapacity?: number; rolloutLocal?: PetRolloutLocal } = {},
+  options: { lockSettings?: boolean; excludeTurnoId?: number; petConcurrentCapacity?: number; rolloutLocal?: PetRolloutLocal; history?:HistoricalRecoveryScope } = {},
 ): Promise<ContextoDisponibilidadPet> {
   const [mascotas] = await reader.query<MascotaRow[]>(
     "SELECT id, activo, alta_exigencia FROM mascotas WHERE id = ? AND local_id = ?",
@@ -476,6 +491,7 @@ export async function prepararDisponibilidad(
     petConcurrentCapacity: options.petConcurrentCapacity,
     excludeTurnoId: options.excludeTurnoId,
     rolloutLocal: options.rolloutLocal,
+    history: options.history,
   });
 
   return { ...base, slots };

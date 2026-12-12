@@ -16,6 +16,7 @@ import { resolvePublicBookingPolicy, readDepositIntegration, type DepositPolicyR
 import { createPetFinancialRuntime } from '../payments/financial.runtime';
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
+import type { HistoricalRecoveryScope } from '../payments/financial.policy';
 import { TurnoPetError, type SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { PetPublicBookingUnavailableError, PetPublicLocalUnavailableError, requirePetPublicBookingForLocal } from "../shared/publicBookingAccess";
 import {
@@ -156,11 +157,12 @@ export async function obtenerDisponibilidadPublica(
   localId: number,
   clienteId: number,
   consulta: ConsultaDisponibilidadPet,
+  history?:HistoricalRecoveryScope,
 ): Promise<RespuestaDisponibilidadPet> {
   try {
     await requirePetPublicBookingForLocal(pool, localId);
     await autorizarMascota(localId, clienteId, consulta.mascotaId);
-    const resultado = await prepararDisponibilidad(pool, localId, consulta);
+    const resultado = await prepararDisponibilidad(pool, localId, consulta, {history});
     return {
       fecha: consulta.fecha,
       duracionMinutos: resultado.duracionMinutos,
@@ -177,9 +179,10 @@ export async function crearReservaPublica(
   slugEsperado: string,
   seleccion: SeleccionCreacionTurnoPet,
   expectedOfferVersion?: string,
+  history?:HistoricalRecoveryScope,
 ): Promise<TurnoPublicoCreado> {
   try {
-    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion, expectedOfferVersion);
+    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion, expectedOfferVersion,history);
     // Explicit projection; the shared ADMIN result also carries internal IDs.
     return { id: turno.id, fecha: turno.fecha, hora: turno.hora, horaFin: turno.horaFin, estado: turno.estado };
   } catch (error: unknown) {

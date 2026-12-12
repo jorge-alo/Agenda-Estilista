@@ -222,7 +222,10 @@ export function createPetOrderReconciler(input: {
   const transaction = <T>(localId:number,action:(connection:PoolConnection)=>Promise<T>) =>
     withLocalTransaction(db,localId,action,input.rolloutEnv);
   const filter = financialScopeFilter(input.scope, '');
-  const claimFilter=input.scope?.pilot?financialScopeFilter(input.scope,'o'):{sql:'1=1',values:[]};
+  const historical=input.scope?.historicalRecovery===true;
+  const claimFilter=input.scope?.pilot||historical?financialScopeFilter(input.scope,'o'):{sql:'1=1',values:[]};
+  const applyGuard=historical?` AND ${claimFilter.sql}`:'';
+  const applyValues=historical?claimFilter.values:[];
   const canonicalB1=(row:Claimed)=>row.environment==='production'&&isProductionPilotOrderPayload({externalReference:row.external_reference,
     amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash});
   // Every writer preserves the latch, even a recovery composition without initial-navigation permission.
@@ -330,7 +333,8 @@ export function createPetOrderReconciler(input: {
       if(refs.length!==1)return;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
       const [owned]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
-        WHERE id=? AND local_id=? AND claim_id=? FOR UPDATE`,[work.id,work.local_id,work.claim_id]);
+        WHERE id=? AND local_id=? AND claim_id=?${historical?` AND ${filter.sql}`:''} FOR UPDATE`,
+        [work.id,work.local_id,work.claim_id,...(historical?filter.values:[])]);
       if(owned.length!==1)return;
       await preserveJournalRetryAfter(connection,work.local_id,work.id);
       await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
@@ -345,7 +349,7 @@ export function createPetOrderReconciler(input: {
       const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
         DATE_FORMAT(o.create_admitted_at,'%Y-%m-%d %H:%i:%s.%f') AS create_admitted_iso
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
-        WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
+         WHERE o.id=? AND o.local_id=?${applyGuard} FOR UPDATE`,[work.id,work.local_id,...applyValues]);
       const row=rows[0];if(!row||!sameOrigin(row,work))return;
       const lostClaim=row.claim_id!==work.claim_id;
       if(lostClaim&&retry)await preserveLateRetryAfter(connection,row.local_id,row.id,retry.delayMs,work.claim_action,retry.revision);
@@ -385,7 +389,7 @@ export function createPetOrderReconciler(input: {
       const [rows]=await connection.query<Claimed[]>(`SELECT o.*,t.estado AS turn_state,
         DATE_FORMAT(o.provider_updated_at,'%Y-%m-%dT%H:%i:%s.%fZ') AS provider_updated_iso
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
-        WHERE o.id=? AND o.local_id=? FOR UPDATE`,[work.id,work.local_id]);
+         WHERE o.id=? AND o.local_id=?${applyGuard} FOR UPDATE`,[work.id,work.local_id,...applyValues]);
       const row=rows[0];if(!row||!sameOrigin(row,work))return 'lost';
       if(row.order_id!==null&&snapshot.id!==row.order_id)throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
       const b1=isB1Operation(row),blocksNavigation=b1&&!isAwaitingPayerObservation(snapshot);
@@ -402,7 +406,8 @@ export function createPetOrderReconciler(input: {
         FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.id=? AND o.local_id=?`,[work.id,work.local_id]);
       const now=String(clockRows[0]?.now),expired=clockRows[0]?.expired===1;
       const blocked=b1&&(blocksNavigation||checkoutAlreadyBlocked(row)||expired||row.turn_state!=='pendiente_pago'||row.cancellation_reason!==null);
-      const waiting=b1&&!blocked&&canonicalB1(row)&&Boolean(input.scope?.pilot)&&row.create_admitted_at!==null&&clockRows[0]?.coherent===1;
+       const waiting=b1&&!blocked&&canonicalB1(row)&&(Boolean(input.scope?.pilot)||historical)
+         &&row.create_admitted_at!==null&&clockRows[0]?.coherent===1;
       const remoteTime=snapshot.updatedAt?Date.parse(snapshot.updatedAt):null;
       const storedTime=row.provider_updated_iso?Date.parse(row.provider_updated_iso):null;
       const technicalReview=row.requires_review===1
@@ -573,6 +578,7 @@ export function createPetOrderReconciler(input: {
     const claimed=await claim(localId,operationId);
     if(!claimed)return 'deferred';
     if(!claimed.claim_id){
+      if(historical)return 'deferred';
       const result=await dispatcher.dispatchCreation(localId,claimed.id);
       if(result.status==='disabled'||result.status==='not_admitted')await deferPrepared(localId,claimed.id);
     }else return process(claimed as Work);

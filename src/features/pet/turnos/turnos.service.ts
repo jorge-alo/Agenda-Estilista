@@ -10,8 +10,8 @@ import { requirePetPublicBookingEnabled, type PetPublicBookingLocal } from "../s
 import { BookingOperationError, optionalBookingKey, bookingPayloadHash, insertFreeBookingOperation, insertDepositBookingOperation,
   prepareDepositOperation, readBookingOperation, type BookingOperationResult } from "../payments/bookingOperation";
 import { assertPublicBookingKey, resolvePublicBookingPolicy, readDepositIntegration, type DepositPolicyRow } from '../payments/booking.policy';
-import { cancelPendingPetHoldLocked, expirePetHoldsLocked } from "../payments/holds";
-import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract } from '../payments/financial.policy';
+import { cancelPendingPetHoldLocked, expirePetHoldsLocked, hasHistoricalPendingHold } from "../payments/holds";
+import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { assertBookingOffer, bookingOfferCapability } from '../payments/bookingOffer';
 
@@ -61,9 +61,9 @@ interface TurnoDisponibilidadReprogramarRow extends RowDataPacket {
   duracion_servicio_snapshot: number | null;
 }
 
-export async function crearTurnoPet(localId: number, data: CrearTurnoPetPayload): Promise<TurnoPetCreado> {
+export async function crearTurnoPet(localId: number, data: CrearTurnoPetPayload,history?:HistoricalRecoveryScope): Promise<TurnoPetCreado> {
   const { clienteId, ...seleccion } = data;
-  return crearTurnoPetTransaccional({ tipo: "ADMIN", localId, clienteId }, seleccion);
+  return crearTurnoPetTransaccional({ tipo: "ADMIN", localId, clienteId }, seleccion,history);
 }
 
 export async function crearTurnoPetDesdeSesion(
@@ -71,8 +71,9 @@ export async function crearTurnoPetDesdeSesion(
   slugEsperado: string,
   seleccion: SeleccionCreacionTurnoPet,
   expectedOfferVersion?: string,
+  history?:HistoricalRecoveryScope,
 ): Promise<TurnoPetCreado> {
-  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, expectedOfferVersion }, seleccion);
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, expectedOfferVersion }, seleccion,history);
 }
 
 export async function crearTurnoPetIdempotenteDesdeSesion(
@@ -87,14 +88,14 @@ type AutoridadCreacion =
 
 function crearTurnoPetTransaccional(
   autoridad: Exclude<AutoridadCreacion, { tipo: "PUBLIC" }> | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: never; expectedOfferVersion?: string },
-  data: SeleccionCreacionTurnoPet,
+  data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,
 ): Promise<TurnoPetCreado>;
 function crearTurnoPetTransaccional(
   autoridad: { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey: string; expectedOfferVersion?: string },
   data: SeleccionCreacionTurnoPet,
 ): Promise<BookingOperationResult>;
 async function crearTurnoPetTransaccional(
-  autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet,
+  autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,
 ): Promise<TurnoPetCreado | BookingOperationResult> {
   const session = autoridad.tipo === "PUBLIC" ? autoridad.session : null;
   const requestKey = autoridad.tipo === "PUBLIC" ? autoridad.requestKey : undefined;
@@ -148,7 +149,7 @@ async function crearTurnoPetTransaccional(
     if (policy) assertPublicBookingKey(requestKey,policy.idempotencyRequired);
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
-    await expirePetHoldsLocked(connection, localId);
+    await expirePetHoldsLocked(connection, localId,undefined,undefined,history);
 
     const [mascotas] = await connection.query<MascotaRow[]>(
       session
@@ -179,7 +180,7 @@ async function crearTurnoPetTransaccional(
     }
     if (session) await bloquearConfiguracionCreacion(connection, localId, data);
     const context = await prepararDisponibilidad(connection, localId, data, {
-      lockSettings: true, petConcurrentCapacity, rolloutLocal: locales[0],
+      lockSettings: true, petConcurrentCapacity, rolloutLocal: locales[0],history,
     });
 
     const slot = context.slots.find(candidate => candidate.startMinutes === horaAMinutos(data.hora));
@@ -255,6 +256,7 @@ export async function reprogramarTurnoPet(
   localId: number,
   turnoId: number,
   data: ReprogramarTurnoPetPayload,
+  history?:HistoricalRecoveryScope,
 ): Promise<TurnoPetReprogramado> {
   const connection = await pool.getConnection();
   try {
@@ -267,7 +269,7 @@ export async function reprogramarTurnoPet(
       throw new TurnoPetError(403, "PET_LOCAL_REQUIRED", "Funcionalidad solo para PET_GROOMING");
     }
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
-    await expirePetHoldsLocked(connection, localId);
+    await expirePetHoldsLocked(connection, localId,undefined,undefined,history);
 
     const [turnos] = await connection.query<TurnoPetSnapshotRow[]>(
       `SELECT id, fecha, hora, hora_fin, estado, mascota_id, cliente_id, servicio_id,
@@ -315,7 +317,7 @@ export async function reprogramarTurnoPet(
       settings,
       petConcurrentCapacity,
       excludeTurnoId: turnoId,
-      rolloutLocal: locales[0],
+      rolloutLocal: locales[0],history,
     });
     const slot = slots.find(candidate => candidate.startMinutes === horaAMinutos(data.hora));
     if (!slot) throw new TurnoPetError(409, "PET_SLOT_UNAVAILABLE", "El horario ya no está disponible");
@@ -350,6 +352,7 @@ async function cambiarEstadoTurnoPet(
   localId: number,
   turnoId: number,
   nuevoEstado: "cancelado" | "completado",
+  history?:HistoricalRecoveryScope,
 ): Promise<{ id: number; estado: "cancelado" | "completado" }> {
   const code = nuevoEstado === "cancelado"
     ? "PET_TURNO_STATE_NOT_CANCELLABLE"
@@ -375,8 +378,9 @@ async function cambiarEstadoTurnoPet(
       [turnoId, localId],
     );
     if (!turnos.length) throw new TurnoPetError(404, "PET_TURNO_NOT_FOUND", "Turno no encontrado");
-    if (nuevoEstado === "cancelado" && turnos[0].estado === "pendiente_pago" && isPetRolloutLocal(locales[0])) {
-      await cancelPendingPetHoldLocked(connection, localId, turnoId);
+    if (nuevoEstado === "cancelado" && turnos[0].estado === "pendiente_pago"
+      && (history?await hasHistoricalPendingHold(connection,localId,turnoId,history):isPetRolloutLocal(locales[0]))) {
+      await cancelPendingPetHoldLocked(connection, localId, turnoId,undefined,history);
       await connection.commit();
       transactionStarted = false;
       return { id: turnoId, estado: "cancelado" };
@@ -406,8 +410,8 @@ async function cambiarEstadoTurnoPet(
   }
 }
 
-export function cancelarTurnoPet(localId: number, turnoId: number) {
-  return cambiarEstadoTurnoPet(localId, turnoId, "cancelado");
+export function cancelarTurnoPet(localId: number, turnoId: number,history?:HistoricalRecoveryScope) {
+  return cambiarEstadoTurnoPet(localId, turnoId, "cancelado",history);
 }
 
 export function completarTurnoPet(localId: number, turnoId: number) {
@@ -418,6 +422,7 @@ export async function obtenerDisponibilidadReprogramarTurnoPet(
   localId: number,
   turnoId: number,
   fecha: string,
+  history?:HistoricalRecoveryScope,
 ): Promise<{ fecha: string; duracionMinutos: number; slots: Array<{ horaInicio: string; horaFin: string }> }> {
   // Read-only snapshot; the PATCH reprogramar transaction remains authoritative.
   const [turnos] = await pool.query<TurnoDisponibilidadReprogramarRow[]>(
@@ -457,6 +462,7 @@ export async function obtenerDisponibilidadReprogramarTurnoPet(
   const altaExigencia = mascotas[0].alta_exigencia === 1;
   const settings = altaExigencia ? await obtenerSettingsHighDemand(pool, localId) : null;
   const slots = await prepararSlotsPorContexto(pool, localId, {
+    history,
     fecha,
     duracionMinutos,
     mascotaId: turno.mascota_id,

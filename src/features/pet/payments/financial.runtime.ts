@@ -1,5 +1,5 @@
 import type { Pool, RowDataPacket } from 'mysql2/promise';
-import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credentialCipher';
+import { credentialCipherFromEnvironment, type CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { resolveMpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.config';
 import { createMpOAuthProvider } from '../../mercadopago/oauth/oauth.provider';
 import { validId } from '../../mercadopago/oauth/oauth.types';
@@ -7,11 +7,13 @@ import { createFinancialCredentialResolver, type FinancialCredential } from './c
 import { createPetOrderDispatcher } from './orders.dispatch';
 import { createOrdersGateway, OrdersGatewayError } from './orders.gateway';
 import { createPetOrderReconciler } from './orders.reconcile';
-import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, PetFinancialConfigurationError, type FinancialOperationScope } from './financial.policy';
+import { financialScopeFilter, matchesFinancialScope, resolvePetFinancialPolicy, PetFinancialConfigurationError, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResult } from './orders.inspection';
 import { productionPilotCreationAllowed } from './productionPilot.admission';
+import type { FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
+import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -123,4 +125,44 @@ export function createPetFinancialRuntime(input: {
     return reconciler.runOperation(scope.local.localId,operationId);
   };
   return { dispatcher, reconciler, reconcileLocalOperation,inspectLocalOperation };
+}
+
+/** 3A: explicit injection only. Neither the server bootstrap nor any environment profile selects it. */
+export function createPetHistoricalRecoveryRuntime(input: {
+  db: Database; scope: HistoricalRecoveryScope; executionEnabled?: boolean;
+  config: MpOAuthRuntimeConfig; cipher: CredentialCipher; fetchImpl: typeof fetch;
+}) {
+  if (input.executionEnabled !== true) return null;
+  const {db,cipher,fetchImpl}=input;
+  const config=Object.freeze({...input.config});
+  const scope=Object.freeze({...input.scope});
+  if (!isHistoricalRecoveryScope(scope) || scope.applicationId!==config.clientId || scope.environment!==config.environment) {
+    throw new PetFinancialConfigurationError();
+  }
+  const filter=financialScopeFilter(scope);
+  async function authorized(reader: Pick<Database,'query'>, localId:number, operationId:string,
+    remote:boolean, credential?:FinancialCredential) {
+    if (!validId(localId) || !OPERATION_ID.test(operationId)) return false;
+    const [rows]=await reader.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+      WHERE o.id=? AND o.local_id=? AND ${filter.sql}
+      ${remote?"AND o.claim_action IN ('get','search','cancel') AND o.claim_expires_at>UTC_TIMESTAMP(3)":''}
+      ${credential?'AND o.account_id=? AND o.binding_id=? AND o.seller_id=?':''}`,
+    [operationId,localId,...filter.values,...(credential?[credential.accountId,credential.bindingId,credential.sellerId]:[])]);
+    return rows.length===1;
+  }
+  const authorize=(localId:number,operationId:string)=>authorized(db,localId,operationId,true);
+  const provider=(localId:number,operationId:string)=>createMpOAuthProvider(async (url,init)=>{
+    if (!await authorize(localId,operationId)) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+    return fetchImpl(url,init);
+  },5000,{redirectUri:config.redirectUri,sandboxOnly:config.localSandbox});
+  const resolver=createFinancialCredentialResolver(db,cipher,config,provider,()=>false,authorize,undefined,
+    (connection,context:FinancialOAuthContext)=>authorized(connection,context.localId,context.financialOperationId,false));
+  const diagnostics=createFinancialDiagnostics(db);
+  const gateway=createOrdersGateway(fetchImpl,5000,async credential=>{
+    if(credential.purpose!=='reconciliation'||credential.applicationId!==scope.applicationId||credential.environment!==scope.environment
+      ||!await authorized(db,credential.localId,credential.operationId,true,credential))throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+  },diagnostics);
+  const reconciler=createPetOrderReconciler({db,scope,resolver,gateway,diagnostics,
+    dispatcher:{dispatchCreation:async()=>({status:'disabled'})}});
+  return {scope,reconciler};
 }

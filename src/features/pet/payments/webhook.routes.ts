@@ -3,7 +3,7 @@ import type { PetOrderWebhookQueue } from './webhook.service';
 import { PetWebhookQueueError } from './webhook.service';
 import { resolvePetWebhookSecret, verifyOrderWebhook } from './webhook.signature';
 import type { MpEnvironment } from '../../mercadopago/oauth/oauth.types';
-import { resolvePetFinancialPolicy, type FinancialOperationScope } from './financial.policy';
+import { isHistoricalRecoveryScope, resolvePetFinancialPolicy, type FinancialOperationScope } from './financial.policy';
 
 export interface PetOrderWebhookRuntime {
   applicationId: string;
@@ -15,7 +15,11 @@ export interface PetOrderWebhookRuntime {
 }
 export function createPetOrderWebhookHandler(runtime: PetOrderWebhookRuntime) {
   return async (req: Request, res: Response): Promise<void> => {
-    if (!runtime.secret || !runtime.scope?.local || !runtime.scope.pilot) { res.status(503).json({ error: 'PET_WEBHOOK_VERIFICATION_UNAVAILABLE' }); return; }
+    const scope=runtime.scope;
+    if (!runtime.secret || (!isHistoricalRecoveryScope(scope)&&(!scope?.local||!scope.pilot))
+      || scope?.applicationId!==runtime.applicationId || scope.environment!==runtime.environment) {
+      res.status(503).json({ error: 'PET_WEBHOOK_VERIFICATION_UNAVAILABLE' }); return;
+    }
     const verified = verifyOrderWebhook({ secret: runtime.secret, signature: req.get('x-signature'),
       requestId: req.get('x-request-id'), queryDataId: req.query['data.id'], body: req.body, nowMs: runtime.now?.() });
     if (!verified.ok) { res.status(401).json({ error: 'PET_WEBHOOK_SIGNATURE_INVALID' }); return; }

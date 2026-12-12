@@ -4,7 +4,7 @@ import type { OAuthMetadataReceiver } from '../../mercadopago/oauth/oauth.metada
 import { buildLocalTestOrderPayload,buildProductionPilotOrderPayload, orderPayloadHash } from './orders.gateway';
 import type { SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { projectReceipt, readReceiptRow, receiptClock, type BookingOperationReceipt } from './receipt';
-import { resolveProductionPilotContract, type ProductionPilotContract } from './financial.policy';
+import { resolveProductionPilotContract, type HistoricalRecoveryScope, type ProductionPilotContract } from './financial.policy';
 import { assertProductionPilotSlot } from './productionPilot.admission';
 export type { BookingOperationReceipt } from './receipt';
 
@@ -34,9 +34,9 @@ export interface BookingOperationResult { receipt: BookingOperationReceipt; repl
 
 /** Caller holds local then session locks. This is scoped to original customer, never session ID. */
 export async function readBookingOperation(
-  connection: PoolConnection, localId: number, clienteId: number, key: string, hash: Buffer,
+  connection: PoolConnection, localId: number, clienteId: number, key: string, hash: Buffer, history?: HistoricalRecoveryScope,
 ): Promise<BookingOperationReceipt | null> {
-  const row=await readReceiptRow(connection,localId,clienteId,{key});
+  const row=await readReceiptRow(connection,localId,clienteId,{key},history);
   if(!row)return null;
   if (!Buffer.isBuffer(row.request_payload_hash) || !row.request_payload_hash.equals(hash)) {
     throw new BookingOperationError(409, "PET_IDEMPOTENCY_CONFLICT");

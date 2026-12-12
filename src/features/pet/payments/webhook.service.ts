@@ -1,5 +1,5 @@
 import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
-import { financialScopeFilter, type FinancialOperationScope } from './financial.policy';
+import { financialScopeFilter, isHistoricalRecoveryScope, type FinancialOperationScope } from './financial.policy';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { preserveJournalRetryAfter, prioritizeReconcile } from './orders.schedule';
 
@@ -11,7 +11,8 @@ export function createPetOrderWebhookQueue(db: Database, env: Readonly<Record<st
   const rolloutEnv = { ...env };
   return { async enqueue(applicationId: string, environment: 'test' | 'production', orderId: string,
     scope?:FinancialOperationScope): Promise<boolean> {
-    if (!scope?.local || !scope.pilot || scope.local.localId !== resolvePetRolloutLocalId(rolloutEnv)
+    const historical=isHistoricalRecoveryScope(scope);
+    if (!scope || (!historical&&(!scope.local||!scope.pilot||scope.local.localId!==resolvePetRolloutLocalId(rolloutEnv)))
       || scope.applicationId !== applicationId || scope.environment !== environment) return false;
     const filter=financialScopeFilter(scope,'');
     let refs: RowDataPacket[];
@@ -28,7 +29,8 @@ export function createPetOrderWebhookQueue(db: Database, env: Readonly<Record<st
       await connection.beginTransaction();
       const [locals] = await connection.query<RowDataPacket[]>(
         "SELECT id,slug,business_type FROM locales WHERE id=? FOR UPDATE", [localId]);
-      if (locals.length !== 1 || !isPetRolloutLocal(locals[0] as RowDataPacket & {id:number;slug:string;business_type:string},rolloutEnv)) {
+      if (locals.length !== 1 || (historical?locals[0].business_type!=='PET_GROOMING'
+        :!isPetRolloutLocal(locals[0] as RowDataPacket & {id:number;slug:string;business_type:string},rolloutEnv))) {
         await connection.commit(); return false;
       }
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE', [turnoId,localId]);

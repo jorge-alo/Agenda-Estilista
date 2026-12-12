@@ -2,7 +2,7 @@ import type { Pool } from 'mysql2/promise';
 import type { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import type { MpOAuthProvider } from '../../mercadopago/oauth/oauth.provider';
 import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service';
-import { createFinancialOAuthStore } from '../../mercadopago/oauth/oauth.store';
+import { createFinancialOAuthStore, type HistoricalFinancialOrigin } from '../../mercadopago/oauth/oauth.store';
 import { executeOAuthRefresh } from '../../mercadopago/oauth/oauth.refresh-flow';
 import { MpOAuthError, validId, validMpId, type FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
 import type { OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
@@ -25,13 +25,13 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
   config: MpOAuthRuntimeConfig, provider: MpOAuthProvider | ((localId: number, operationId: string) => MpOAuthProvider),
   creationReady: () => boolean = () => false,
   authorize: (localId: number, operationId: string) => Promise<boolean> = async () => true,
-  rolloutEnv?: OAuthRolloutEnvironment) {
+   rolloutEnv?: OAuthRolloutEnvironment, historicalOrigin?: HistoricalFinancialOrigin) {
   async function resolve(localId: number, operationId: string, purpose: FinancialOAuthContext['purpose'],allowRefresh=true): Promise<CredentialResolution> {
     if (purpose === 'creation' && !creationReady()) return { available: false, code: 'PET_INTEGRATION_UNAVAILABLE' };
     try {
       if (!await authorize(localId, operationId)) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
       const store = createFinancialOAuthStore(db, cipher,
-        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose, rolloutEnv);
+        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose, rolloutEnv, historicalOrigin);
       let access = await store.readUsableAccess(allowRefresh?300:0);
       if (!access) {
         if(!allowRefresh)return {available:false,code:'PET_MP_CREDENTIAL_UNAVAILABLE'};

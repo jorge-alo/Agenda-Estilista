@@ -3,6 +3,7 @@ import type { PetSessionContext } from '../session/session.types';
 import { BookingOperationError } from './bookingOperation';
 import { OPERATION_UUID, receiptClock, utcMillis, type BookingOperationReceipt, type PaymentStatus } from './receipt';
 import { readOwnBooking } from './receipt.service';
+import { bookingHistoryFilter, type HistoricalRecoveryScope } from './financial.policy';
 
 interface Cursor { v: 1; localId: number; clienteId: number; createdAt: string; id: string }
 interface ReservationRow extends RowDataPacket {
@@ -34,11 +35,12 @@ function parseQuery(query: Record<string, unknown>, context: PetSessionContext) 
   } catch { throw invalidQuery(); }
 }
 
-export function listOwnReservations(context: PetSessionContext, slug: string, query: Record<string, unknown>) {
+export function listOwnReservations(context: PetSessionContext, slug: string, query: Record<string, unknown>, history?:HistoricalRecoveryScope) {
   return readOwnBooking(context, slug, async connection => {
     const { limit, cursor } = parseQuery(query, context);
     const serverTime = await receiptClock(connection);
     const now = dbTime(serverTime);
+    const filter=bookingHistoryFilter(history,'o',true);
     // Age never hides unresolved financial exposure. A projected expiry is a recent
     // agenda result even if the hold scheduler hasn't materialized it yet.
     const [rows] = await connection.query<ReservationRow[]>(`SELECT o.id, m.nombre AS mascota,
@@ -48,7 +50,7 @@ export function listOwnReservations(context: PetSessionContext, slug: string, qu
         o.deposit_required, o.payment_state, o.requires_review, o.review_reason, o.checkout_state
       FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
       LEFT JOIN mascotas m ON m.id=t.mascota_id AND m.local_id=t.local_id
-      WHERE o.local_id=? AND o.cliente_original_id=? AND (
+       WHERE o.local_id=? AND o.cliente_original_id=? ${history?`AND ${filter.sql}`:''} AND (
         (t.estado='pendiente_pago' AND o.expires_at>?)
         OR o.requires_review=1
         OR (o.create_admitted_at IS NOT NULL AND (o.payment_state NOT IN ('paid','closed_unpaid','refunded')
@@ -57,7 +59,7 @@ export function listOwnReservations(context: PetSessionContext, slug: string, qu
             >= TIMESTAMPADD(DAY,-30,CAST(? AS DATETIME(3))))
       ${cursor ? 'AND (o.created_at < ? OR (o.created_at = ? AND o.id < ?))' : ''}
       ORDER BY o.created_at DESC,o.id DESC LIMIT ?`,
-    [context.localId, context.clienteId, now, now, now,
+    [context.localId, context.clienteId, ...filter.values, now, now, now,
       ...(cursor ? [dbTime(cursor.createdAt), dbTime(cursor.createdAt), cursor.id] : []), limit + 1]);
     const page = rows.slice(0, limit);
     const last = page[page.length - 1];
@@ -77,5 +79,5 @@ export function listOwnReservations(context: PetSessionContext, slug: string, qu
           verifyingPayment: row.payment_state === 'processing' || row.checkout_state === 'uncertain' || row.checkout_state === 'rejected',
         };
       }) };
-  });
+  },history);
 }
