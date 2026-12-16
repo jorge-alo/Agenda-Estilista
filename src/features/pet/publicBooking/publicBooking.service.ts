@@ -17,6 +17,7 @@ import { createPetFinancialRuntime } from '../payments/financial.runtime';
 import { getOwnBookingReceipt } from '../payments/receipt.service';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import type { HistoricalRecoveryScope } from '../payments/financial.policy';
+import type { CommercialBooking, CommercialPolicy } from '../payments/commercial.policy';
 import { TurnoPetError, type SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { PetPublicBookingUnavailableError, PetPublicLocalUnavailableError, requirePetPublicBookingForLocal } from "../shared/publicBookingAccess";
 import {
@@ -78,7 +79,8 @@ async function listarExtrasPublicos(localId: number, mascotaId: number): Promise
  * Read-only, non-durable snapshot: availability and booking will revalidate.
  * Servicios and extras are fetched separately to avoid a cartesian product.
  */
-export async function obtenerOpcionesReserva(localId: number, clienteId: number, mascotaId: number,_slug?:string): Promise<OpcionesReserva> {
+export async function obtenerOpcionesReserva(localId: number, clienteId: number, mascotaId: number,_slug?:string,
+  commercial?:CommercialPolicy): Promise<OpcionesReserva> {
   try {
     const local = await requirePetPublicBookingForLocal(pool, localId);
     await autorizarMascota(localId, clienteId, mascotaId);
@@ -86,11 +88,17 @@ export async function obtenerOpcionesReserva(localId: number, clienteId: number,
       listarServiciosPublicos(localId, mascotaId),
       listarExtrasPublicos(localId, mascotaId),
     ]);
-    if(!isPetRolloutLocal(local))return {servicios,extras};
+    if(!commercial&&!isPetRolloutLocal(local))return {servicios,extras};
     const bookingContext={localId,clienteId,slug:local.slug};
     const [rows] = await pool.query<(RowDataPacket & DepositPolicyRow)[]>(
       'SELECT pet_deposit_enabled,pet_deposit_amount FROM locales WHERE id=?', [localId]);
     if (rows.length !== 1) throw new PublicBookingError(404,'PET_PUBLIC_LOCAL_UNAVAILABLE','Local no disponible');
+    if(commercial){
+      const deposit=commercial.deposit(rows[0]);
+      const available=!deposit.required||(await commercial.integration(pool,localId)).serviceAvailable;
+      return {servicios,extras,bookingContract:{version:1,idempotencyRequired:deposit.required},deposit:{...deposit,currency:'ARS',available},
+        offerPrecondition:{version:1,required:deposit.required},offerVersion:bookingOfferVersion(bookingContext,deposit)};
+    }
     const {idempotencyRequired,deposit} = resolvePublicBookingPolicy(rows[0],bookingContext);
     const available = !deposit.required || (await readDepositIntegration(pool,localId,process.env,bookingContext)).readiness === 'ready';
     return { servicios, extras, bookingContract:{version:1,idempotencyRequired}, deposit:{...deposit,currency:'ARS',available},
@@ -180,9 +188,10 @@ export async function crearReservaPublica(
   seleccion: SeleccionCreacionTurnoPet,
   expectedOfferVersion?: string,
   history?:HistoricalRecoveryScope,
+  commercial?:CommercialPolicy,
 ): Promise<TurnoPublicoCreado> {
   try {
-    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion, expectedOfferVersion,history);
+    const turno = await crearTurnoPetDesdeSesion(context, slugEsperado, seleccion, expectedOfferVersion,history,commercial);
     // Explicit projection; the shared ADMIN result also carries internal IDs.
     return { id: turno.id, fecha: turno.fecha, hora: turno.hora, horaFin: turno.horaFin, estado: turno.estado };
   } catch (error: unknown) {
@@ -192,10 +201,11 @@ export async function crearReservaPublica(
 
 export async function crearReservaPublicaIdempotente(
   context: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string, expectedOfferVersion?: string,
+  commercial?:CommercialBooking,
 ): Promise<BookingOperationResult> {
   let result: BookingOperationResult;
   try {
-    result = await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey, expectedOfferVersion);
+    result = await crearTurnoPetIdempotenteDesdeSesion(context, slugEsperado, seleccion, requestKey, expectedOfferVersion,commercial?.policy);
   } catch (error: unknown) {
     if (error && typeof error === "object" && "code" in error
       && (error.code === "ER_LOCK_WAIT_TIMEOUT" || error.code === "ER_LOCK_DEADLOCK")) {
@@ -207,15 +217,15 @@ export async function crearReservaPublicaIdempotente(
   if (result.replay || !result.receipt.deposit.required) return result;
   let dispatchFailed = false;
   try {
-    const financial = createPetFinancialRuntime({db:pool,env:process.env});
-    if (!financial) dispatchFailed = true;
+    const dispatched = commercial ? await commercial.dispatchNew(context.localId,result.receipt.operationId)
+      : await createPetFinancialRuntime({db:pool,env:process.env})?.dispatcher.dispatchCreation(context.localId,result.receipt.operationId);
+    if (!dispatched) dispatchFailed = true;
     else {
-      const dispatched = await financial.dispatcher.dispatchCreation(context.localId,result.receipt.operationId);
       dispatchFailed = dispatched.status === 'disabled' || dispatched.status === 'not_admitted';
     }
   } catch { dispatchFailed = true; /* The durable operation survives post-commit uncertainty. */ }
   try {
-    const receipt = await getOwnBookingReceipt(context,slugEsperado,result.receipt.operationId);
+    const receipt = await getOwnBookingReceipt(context,slugEsperado,result.receipt.operationId,commercial?.policy.history);
     if (dispatchFailed && receipt.checkout.status === 'generating' && receipt.checkout.code === null) {
       receipt.checkout.code = 'PET_CHECKOUT_UNAVAILABLE';
     }

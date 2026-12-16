@@ -3,7 +3,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import type { FinancialCredentialResolver } from './credentials';
 import { amountInCents, hasCompleteOrderEvidence, hasVerifiedUnpaidEvidence, orderSearchRange, OrderCancelDeferred, OrdersGatewayError,
   financialEvidenceObject,checkoutAlreadyBlocked,isAwaitingPayerObservation,
-  isProductionPilotOrderPayload,orderObservation,withInitialNavigation,
+   isCommercialOrderPayload,isProductionPilotOrderPayload,orderObservation,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot,type OrdersGateway } from './orders.gateway';
 import { financialScopeFilter, matchesFinancialScope, type FinancialOperationScope } from './financial.policy';
 import type { FinancialDiagnostics } from './financial.diagnostics';
@@ -495,13 +495,27 @@ export function createPetOrderReconciler(input: {
       const pollSeconds=due?nextPollSeconds(work,expired,clockRows[0]?.near_deadline===1,changed):null;
       const checkoutClosed=['paid','refunded','closed_unpaid','disputed'].includes(paymentState)
         ||observed.terminal||row.turn_state==='cancelado'||expiredPending;
-      const priorUrl=row.order_id===snapshot.id?safeCheckoutUrl(row.checkout_url):null;
-      const publish=waiting&&!finalReviewRequired;
-      let checkoutUrl=snapshot.checkoutUrl??row.checkout_url;
-      if(b1){
-        checkoutUrl=blocked?null:priorUrl;
-        if(publish&&snapshot.checkoutUrl&&(remoteTime!==null||!priorUrl))checkoutUrl=snapshot.checkoutUrl;
-      }
+       const priorUrl=row.order_id===snapshot.id?safeCheckoutUrl(row.checkout_url):null;
+       const publish=waiting&&!finalReviewRequired;
+       // A search may associate the ID, but only a current GET of that ID can recover its link.
+       // Keep this separate from B1: its navigation latch also participates in review resolution.
+       const commercialCheckout=historical&&!b1&&isCommercialOrderPayload({externalReference:row.external_reference,
+         amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash});
+       const mayNavigate=commercialCheckout&&work.claim_action==='get'&&work.order_id===snapshot.id&&row.order_id===snapshot.id
+         &&row.create_admitted_at!==null&&row.turn_state==='pendiente_pago'&&row.cancellation_reason===null
+         &&clockRows[0]?.expired===0&&clockRows[0]?.coherent===1&&row.requires_review===0&&!finalReviewRequired
+         &&!checkoutAlreadyBlocked(row)&&!checkoutClosed&&!complex&&!inspected.facts.terminal&&!inspected.facts.attempt
+         &&!inspected.facts.held&&['none','pending'].includes(paymentState)&&isAwaitingPayerObservation(snapshot);
+       const recoveredUrl=mayNavigate&&row.checkout_state==='uncertain'?safeCheckoutUrl(snapshot.checkoutUrl):null;
+       let checkoutUrl=snapshot.checkoutUrl??row.checkout_url;
+       if(b1){
+         checkoutUrl=blocked?null:priorUrl;
+         if(publish&&snapshot.checkoutUrl&&(remoteTime!==null||!priorUrl))checkoutUrl=snapshot.checkoutUrl;
+       }
+       if(commercialCheckout){
+         // Do not promote a stored URL or replace a published URL based on a later observation.
+         checkoutUrl=recoveredUrl??(row.checkout_state==='ready'&&mayNavigate?priorUrl:null);
+       }
       const checkoutState=blocked||paymentState==='closed_unpaid'?'rejected':publish&&checkoutUrl?'ready':row.checkout_state;
       const providerTime=remoteTime===null?null:new Date(remoteTime).toISOString();
       const providerTimeDb=providerTime===null?null:providerTime.slice(0,23).replace('T',' ');
@@ -510,7 +524,8 @@ export function createPetOrderReconciler(input: {
         provider_updated_at=COALESCE(CAST(? AS DATETIME(3)),provider_updated_at),
         payment_state=?,accredited_amount=?,refunded_amount=?,financial_evidence=CAST(? AS JSON),
         verified_at=UTC_TIMESTAMP(3),last_attempt_at=UTC_TIMESTAMP(3),paid_at=IF(?=1,COALESCE(paid_at,UTC_TIMESTAMP(3)),paid_at),
-         checkout_url=?,checkout_state=?,
+          checkout_url=IF(? AND (expires_at<=UTC_TIMESTAMP(3) OR claim_expires_at IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3)),NULL,?),
+          checkout_state=IF(? AND expires_at>UTC_TIMESTAMP(3) AND claim_expires_at>UTC_TIMESTAMP(3),'ready',?),
         cancellation_reason=IF(?=1,COALESCE(cancellation_reason,'expired'),cancellation_reason),
         requires_review=?,review_reason=?,
         review_opened_at=IF(?,IF(?,UTC_TIMESTAMP(3),COALESCE(review_opened_at,UTC_TIMESTAMP(3))),IF(?,NULL,review_opened_at)),
@@ -522,7 +537,7 @@ export function createPetOrderReconciler(input: {
         updated_at=UTC_TIMESTAMP(3),version=version+1
         WHERE id=? AND local_id=? AND claim_id=? AND reconcile_generation=?`,
         [snapshot.id,snapshot.status,snapshot.statusDetail,providerTimeDb,paymentState,formatCents(accredited),formatCents(refunded),safeEvidence,
-           accredited>0n?1:0,checkoutClosed?null:checkoutUrl,checkoutState,
+            accredited>0n?1:0,Boolean(recoveredUrl),checkoutClosed?null:checkoutUrl,Boolean(recoveredUrl),checkoutState,
           expiredPending?1:0,finalReviewRequired,finalReviewReason,finalReviewRequired,newReview?1:0,clearTechnicalReview?1:0,
            newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,newReview?1:0,clearTechnicalReview?1:0,
            review==='FINANCIAL_MISMATCH'?'PET_PAYMENT_FINANCIAL_MISMATCH':review==='UNKNOWN_PROVIDER_STATE'?'PET_ORDER_INVALID_RESPONSE':null,due,pollSeconds??0,

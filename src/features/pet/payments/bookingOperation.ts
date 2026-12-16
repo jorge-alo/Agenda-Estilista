@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PoolConnection, RowDataPacket } from "mysql2/promise";
 import type { OAuthMetadataReceiver } from '../../mercadopago/oauth/oauth.metadata';
-import { buildLocalTestOrderPayload,buildProductionPilotOrderPayload, orderPayloadHash } from './orders.gateway';
+import { buildCommercialOrderPayload,buildLocalTestOrderPayload,buildProductionPilotOrderPayload, orderPayloadHash } from './orders.gateway';
 import type { SeleccionCreacionTurnoPet } from "../turnos/turnos.types";
 import { projectReceipt, readReceiptRow, receiptClock, type BookingOperationReceipt } from './receipt';
 import { resolveProductionPilotContract, type HistoricalRecoveryScope, type ProductionPilotContract } from './financial.policy';
@@ -59,17 +59,19 @@ export async function insertFreeBookingOperation(
 export interface PreparedDepositOperation {
   id: string; amount: string; receiver: OAuthMetadataReceiver; created: string; expires: string;
   mpKey: string; payload: string; payloadHash: Buffer;
+  profile: 'local_test'|'production_pilot'|'commercial';
 }
 
 /** No credentials or remote calls. Capture the DB instant once, only after slot/config locks. */
 export async function prepareDepositOperation(connection: PoolConnection, slug: string, amount: string,
   receiver: OAuthMetadataReceiver, frontendOrigin: string | undefined,
-   payloadProfile: 'local_test'|'production_pilot'): Promise<PreparedDepositOperation> {
+   payloadProfile: PreparedDepositOperation['profile']): Promise<PreparedDepositOperation> {
   const id = randomUUID(), mpKey = randomUUID();
   let payload: string;
   try {
-    if(!['local_test','production_pilot'].includes(payloadProfile))throw new Error('PET_ORDER_PAYLOAD_PROFILE_UNSUPPORTED');
-    const build=payloadProfile==='production_pilot'?buildProductionPilotOrderPayload:buildLocalTestOrderPayload;
+    if(!['local_test','production_pilot','commercial'].includes(payloadProfile))throw new Error('PET_ORDER_PAYLOAD_PROFILE_UNSUPPORTED');
+    const build=payloadProfile==='production_pilot'?buildProductionPilotOrderPayload
+      :payloadProfile==='commercial'?buildCommercialOrderPayload:buildLocalTestOrderPayload;
     payload=build({operationId:id,amount,slug,frontendOrigin:frontendOrigin??''});
   }
   catch { throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY'); }
@@ -79,14 +81,14 @@ export async function prepareDepositOperation(connection: PoolConnection, slug: 
   if (!times[0] || ![times[0].created, times[0].expires].every(value => typeof value === 'string'
     && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{6}$/.test(value))) throw new Error('PET_OPERATION_CLOCK_INVALID');
   return { id, amount, receiver, created: times[0].created, expires: times[0].expires,
-     mpKey,payload,payloadHash:orderPayloadHash(payload) };
+     mpKey,payload,payloadHash:orderPayloadHash(payload),profile:payloadProfile };
 }
 
 export async function insertDepositBookingOperation(connection: PoolConnection, localId: number, clienteId: number,
   turnoId: number, key: string, hash: Buffer, prepared: PreparedDepositOperation,
   pilot?:ProductionPilotContract): Promise<BookingOperationReceipt> {
   const { receiver } = prepared;
-  if(pilot||process.env.PET_FINANCIAL_PROFILE==='production_pilot'){
+  if(prepared.profile!=='commercial'&&(pilot||process.env.PET_FINANCIAL_PROFILE==='production_pilot')){
     try{
       const contract=process.env.PET_FINANCIAL_PROFILE==='production_pilot'?resolveProductionPilotContract(process.env):pilot!;
       await assertProductionPilotSlot(connection,contract,{localId,clienteId,amount:prepared.amount,receiver});

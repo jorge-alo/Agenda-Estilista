@@ -14,6 +14,7 @@ import { cancelPendingPetHoldLocked, expirePetHoldsLocked, hasHistoricalPendingH
 import { isProductionPilotParticipant,resolvePetFinancialPolicy, resolveProductionPilotContract, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { assertBookingOffer, bookingOfferCapability } from '../payments/bookingOffer';
+import type { CommercialPolicy } from '../payments/commercial.policy';
 
 interface LocalRow extends RowDataPacket { id: number; slug: string; business_type: string; pet_concurrent_capacity: number }
 interface LocalCreacionRow extends LocalRow, PetPublicBookingLocal, DepositPolicyRow { slug: string }
@@ -72,14 +73,16 @@ export async function crearTurnoPetDesdeSesion(
   seleccion: SeleccionCreacionTurnoPet,
   expectedOfferVersion?: string,
   history?:HistoricalRecoveryScope,
+  commercial?:CommercialPolicy,
 ): Promise<TurnoPetCreado> {
-  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, expectedOfferVersion }, seleccion,history);
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, expectedOfferVersion }, seleccion,history,commercial);
 }
 
 export async function crearTurnoPetIdempotenteDesdeSesion(
   session: PetSessionContext, slugEsperado: string, seleccion: SeleccionCreacionTurnoPet, requestKey: string, expectedOfferVersion?: string,
+  commercial?:CommercialPolicy,
 ): Promise<BookingOperationResult> {
-  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, requestKey, expectedOfferVersion }, seleccion);
+  return crearTurnoPetTransaccional({ tipo: "PUBLIC", session, slugEsperado, requestKey, expectedOfferVersion }, seleccion,undefined,commercial);
 }
 
 type AutoridadCreacion =
@@ -88,19 +91,19 @@ type AutoridadCreacion =
 
 function crearTurnoPetTransaccional(
   autoridad: Exclude<AutoridadCreacion, { tipo: "PUBLIC" }> | { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey?: never; expectedOfferVersion?: string },
-  data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,
+  data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,commercial?:CommercialPolicy,
 ): Promise<TurnoPetCreado>;
 function crearTurnoPetTransaccional(
   autoridad: { tipo: "PUBLIC"; session: PetSessionContext; slugEsperado: string; requestKey: string; expectedOfferVersion?: string },
-  data: SeleccionCreacionTurnoPet,
+  data: SeleccionCreacionTurnoPet,history?:undefined,commercial?:CommercialPolicy,
 ): Promise<BookingOperationResult>;
 async function crearTurnoPetTransaccional(
-  autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,
+  autoridad: AutoridadCreacion, data: SeleccionCreacionTurnoPet,history?:HistoricalRecoveryScope,commercial?:CommercialPolicy,
 ): Promise<TurnoPetCreado | BookingOperationResult> {
   const session = autoridad.tipo === "PUBLIC" ? autoridad.session : null;
   const requestKey = autoridad.tipo === "PUBLIC" ? autoridad.requestKey : undefined;
   const bookingContext=autoridad.tipo==='PUBLIC'?{...autoridad.session,slug:autoridad.slugEsperado}:undefined;
-  if(requestKey!==undefined&&(!bookingContext||!isPetRolloutLocal({id:bookingContext.localId,slug:bookingContext.slug,business_type:'PET_GROOMING'}))){
+  if(requestKey!==undefined&&(!bookingContext||(!commercial&&!isPetRolloutLocal({id:bookingContext.localId,slug:bookingContext.slug,business_type:'PET_GROOMING'})))){
     throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
   }
   if(requestKey!==undefined)optionalBookingKey(requestKey);
@@ -128,28 +131,39 @@ async function crearTurnoPetTransaccional(
     if (locales[0].business_type !== "PET_GROOMING") {
       throw new TurnoPetError(403, "PET_LOCAL_REQUIRED", "Funcionalidad solo para PET_GROOMING");
     }
-    if(requestKey&&!isPetRolloutLocal({...locales[0],id:localId}))throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
+    if(requestKey&&!commercial&&!isPetRolloutLocal({...locales[0],id:localId}))throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
     if (session) await bloquearSesionParaReserva(connection, session);
     if (session && requestKey && payloadHash) {
-      const receipt = await readBookingOperation(connection, localId, clienteId, requestKey, payloadHash);
+      const receipt = await readBookingOperation(connection, localId, clienteId, requestKey, payloadHash,commercial?.history);
       if (receipt) {
         await comprobarVigenciaSesion(connection, session);
         await connection.commit();
         return { receipt, replay: true };
       }
+      if(commercial){
+        const [occupiedKey]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
+          WHERE local_id=? AND cliente_original_id=? AND request_key=?`,[localId,clienteId,requestKey]);
+        if(occupiedKey.length)throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
+      }
     }
     // Replays retain their original policy. New bookings use the preference under local X.
-    const policy = bookingContext ? resolvePublicBookingPolicy(locales[0],bookingContext) : null;
+    const commercialDeposit = commercial && commercial.deposit(locales[0]);
+    const policy = commercialDeposit ? {deposit:commercialDeposit,idempotencyRequired:commercialDeposit.required}
+      : bookingContext ? resolvePublicBookingPolicy(locales[0],bookingContext) : null;
     if (autoridad.tipo === 'PUBLIC' && policy && bookingContext) {
-      if (isPetRolloutLocal(locales[0])) {
+      if(commercialDeposit){
+        assertBookingOffer(bookingContext,commercialDeposit,autoridad.expectedOfferVersion,commercialDeposit.required);
+      } else if (isPetRolloutLocal(locales[0])) {
         assertBookingOffer(bookingContext, policy.deposit, autoridad.expectedOfferVersion, bookingOfferCapability().required);
       }
       else if (autoridad.expectedOfferVersion !== undefined) throw new BookingOperationError(409, 'PET_BOOKING_OFFER_CHANGED');
     }
     if (policy) assertPublicBookingKey(requestKey,policy.idempotencyRequired);
+    if(commercialDeposit?.required&&!commercial?.permits(localId))throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
+    const holdHistory=commercial?.history??history;
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);
-    await expirePetHoldsLocked(connection, localId,undefined,undefined,history);
+    await expirePetHoldsLocked(connection, localId,undefined,undefined,holdHistory);
 
     const [mascotas] = await connection.query<MascotaRow[]>(
       session
@@ -180,7 +194,7 @@ async function crearTurnoPetTransaccional(
     }
     if (session) await bloquearConfiguracionCreacion(connection, localId, data);
     const context = await prepararDisponibilidad(connection, localId, data, {
-      lockSettings: true, petConcurrentCapacity, rolloutLocal: locales[0],history,
+      lockSettings: true, petConcurrentCapacity, rolloutLocal: locales[0],history:holdHistory,
     });
 
     const slot = context.slots.find(candidate => candidate.startMinutes === horaAMinutos(data.hora));
@@ -189,16 +203,16 @@ async function crearTurnoPetTransaccional(
 
     const deposit = policy?.deposit;
     let prepared = null;
-    const pilot = deposit?.required && isProductionPilotParticipant(process.env,bookingContext)
+    const pilot = !commercial && deposit?.required && isProductionPilotParticipant(process.env,bookingContext)
       ? resolveProductionPilotContract(process.env) : undefined;
     if (deposit?.required) {
-      const integration = await readDepositIntegration(connection,localId,process.env,bookingContext);
-      if (!requestKey || !deposit.amount || integration.readiness !== 'ready' || !integration.receiver
-        || integration.payloadProfile === null) {
+      const integration = commercial ? {...await commercial.integration(connection,localId),payloadProfile:'commercial' as const}
+        : await readDepositIntegration(connection,localId,process.env,bookingContext);
+      if (!requestKey || !deposit.amount || integration.readiness !== 'ready' || !integration.receiver || integration.payloadProfile === null) {
         throw new BookingOperationError(409, 'PET_DEPOSIT_NOT_READY');
       }
       prepared = await prepareDepositOperation(connection, locales[0].slug, deposit.amount, integration.receiver,
-         process.env.FRONTEND_URL,integration.payloadProfile);
+         commercial?.frontendOrigin??process.env.FRONTEND_URL,integration.payloadProfile);
     }
 
     const [turno] = await connection.query<ResultSetHeader>(

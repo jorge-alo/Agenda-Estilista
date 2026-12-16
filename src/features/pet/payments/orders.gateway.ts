@@ -87,6 +87,10 @@ function buildOrderPayloadForTypes(input: OrderPayloadInput, blockedTypes: reado
 export function buildOrderPayload(input: OrderPayloadInput): string {
   return buildOrderPayloadForTypes(input, LEGACY_BLOCKED_TYPES);
 }
+/** Distinct durable profile without adding fields to the provider contract. */
+export function buildCommercialOrderPayload(input: OrderPayloadInput): string {
+  return JSON.stringify(JSON.parse(buildOrderPayload(input)), null, 2);
+}
 /** E2-validated payload shape; only the explicitly authorized local-test runtime may dispatch it. */
 export function buildLocalTestOrderPayload(input: OrderPayloadInput): string {
   return buildOrderPayloadForTypes(input, LOCAL_TEST_BLOCKED_TYPES);
@@ -427,7 +431,10 @@ function parseOrder(value: unknown, credential: FinancialCredential, expected: O
 export function isProductionPilotOrderPayload(expected:OrderExpectation):boolean{
   try{return validatePayload(expected,false,true)===expected.payload;}catch{return false;}
 }
-function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean,productionPilot=false): string {
+export function isCommercialOrderPayload(expected: OrderExpectation): boolean {
+  try { return validatePayload(expected,false,false,true) === expected.payload; } catch { return false; }
+}
+function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean,productionPilot=false,commercial=false): string {
   try {
     if (!expected.payload || !Buffer.isBuffer(expected.payloadHash)
       || !orderPayloadHash(expected.payload).equals(expected.payloadHash)) throw new Error();
@@ -435,8 +442,9 @@ function validatePayload(expected: OrderExpectation, allowLocalTestPayload: bool
     const url = new URL(String(online.success_url));
     const input = { operationId: expected.externalReference, amount: expected.amount,
       frontendOrigin: url.origin, slug: url.pathname.slice(1) };
-    if(productionPilot){
-      if(buildProductionPilotOrderPayload(input)!==expected.payload)throw new Error();
+    if(productionPilot || commercial){
+      const build=productionPilot?buildProductionPilotOrderPayload:buildCommercialOrderPayload;
+      if(build(input)!==expected.payload)throw new Error();
       return expected.payload;
     }
     const historicalCanonical = buildOrderPayload(input);
@@ -449,7 +457,7 @@ function validatePayload(expected: OrderExpectation, allowLocalTestPayload: bool
 /** Explicit injected transport, fixed API origin, no import-time calls and no retry loop. */
 export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_TIMEOUT_MS,
   beforeRequest?: (credential: FinancialCredential) => Promise<void>, diagnostics?:FinancialDiagnostics,
-  options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot'; observeAccreditedMethod?:boolean } = {}) {
+   options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot'|'commercial'; observeAccreditedMethod?:boolean } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ORDERS_TIMEOUT_MS) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
   async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>,reserved?:FinancialAttempt):Promise<T>{
     await beforeRequest?.(credential);
@@ -567,7 +575,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       if (credential.purpose !== 'creation' || !UUID.test(key)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       return execute(credential,'create',async(attempt,facts)=>{
         const result=parseOrder(await request('',credential,facts,attempt,'POST',
-          validatePayload(expected, options.allowLocalTestPayload === true,options.payloadProfile==='production_pilot'),key),credential,expected);
+          validatePayload(expected, options.allowLocalTestPayload === true,options.payloadProfile==='production_pilot',options.payloadProfile==='commercial'),key),credential,expected);
         Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result));result.diagnosticAttemptId=attempt?.id;return result;
       });
     },

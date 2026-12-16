@@ -9,6 +9,7 @@ import { assertPublicBookingKey, publicBookingMode } from '../payments/booking.p
 import { isProductionPilotParticipant, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { pool } from '../../../config/db';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../shared/rolloutScope';
+import type { CommercialBooking, CommercialPolicy } from '../payments/commercial.policy';
 
 export async function recibo(req:Request,res:Response,next:NextFunction,history?:HistoricalRecoveryScope):Promise<void>{
   res.set('Cache-Control','no-store');
@@ -38,7 +39,7 @@ export async function reservas(req: Request, res: Response, next: NextFunction,h
   }
 }
 
-export async function obtener(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function obtener(req: Request, res: Response, next: NextFunction,commercial?:CommercialPolicy): Promise<void> {
   res.set("Cache-Control", "no-store");
   try {
     const context = req.petSession;
@@ -48,7 +49,7 @@ export async function obtener(req: Request, res: Response, next: NextFunction): 
     }
     const mascotaId = validarMascotaId(req.params.mascotaId);
     const opciones = await obtenerOpcionesReserva(context.localId, context.clienteId, mascotaId,
-      typeof req.params.slug==='string'?req.params.slug:undefined);
+      typeof req.params.slug==='string'?req.params.slug:undefined,commercial);
     res.status(200).json(opciones);
   } catch (error: unknown) {
     if (error instanceof PublicBookingError || error instanceof BookingOperationError) {
@@ -79,7 +80,7 @@ export async function disponibilidad(req: Request, res: Response, next: NextFunc
   }
 }
 
-export async function crear(req: Request, res: Response, next: NextFunction,history?:HistoricalRecoveryScope): Promise<void> {
+export async function crear(req: Request, res: Response, next: NextFunction,history?:HistoricalRecoveryScope,commercial?:CommercialBooking): Promise<void> {
   res.set("Cache-Control", "no-store");
   try {
     const context = req.petSession;
@@ -91,6 +92,15 @@ export async function crear(req: Request, res: Response, next: NextFunction,hist
     if (history) {
       const {seleccion}=validarSolicitudCreacionPublica(req.body,true);
       res.status(200).json(await replayOwnBooking(context,slug,req.headers['idempotency-key'],seleccion,history));
+      return;
+    }
+    if (commercial) {
+      const requestKey=optionalBookingKey(req.headers['idempotency-key']);
+      const {seleccion,expectedOfferVersion}=validarSolicitudCreacionPublica(req.body,true);
+      if(requestKey){
+        const result=await crearReservaPublicaIdempotente(context,slug,seleccion,requestKey,expectedOfferVersion,commercial);
+        res.status(result.replay?200:201).json(result.receipt);
+      }else res.status(201).json(await crearReservaPublica(context,slug,seleccion,expectedOfferVersion,undefined,commercial.policy));
       return;
     }
     const rollout = isPetRolloutLocal(await readPetRolloutLocal(pool,context.localId));

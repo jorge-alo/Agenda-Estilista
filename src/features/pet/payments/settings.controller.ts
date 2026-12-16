@@ -2,6 +2,7 @@ import type { NextFunction, Response } from "express";
 import type { AuthRequest } from "../../../middlewares/auth.middleware";
 import * as service from "./settings.service";
 import { PetDepositSettingsError, validarPayload } from "./settings.types";
+import type { CommercialPolicy } from './commercial.policy';
 
 function localDelJwt(req: AuthRequest): number {
   const id: unknown = req.user?.localId;
@@ -25,14 +26,14 @@ function errorHttp(res: Response, error: unknown) {
   return res.status(500).json({ error: "Error interno" });
 }
 
-export async function obtener(req: AuthRequest, res: Response) {
+export async function obtener(req: AuthRequest, res: Response,commercial?:CommercialPolicy) {
   res.set("Cache-Control", "no-store");
-  try { return res.json(await service.obtener(localDelJwt(req))); }
+  try { return res.json(await service.obtener(localDelJwt(req),commercial)); }
   catch (error: unknown) { return errorHttp(res, error); }
 }
 
-export async function guardar(req: AuthRequest, res: Response) {
+export async function guardar(req: AuthRequest, res: Response,commercial?:CommercialPolicy) {
   res.set("Cache-Control", "no-store");
-  try { return res.json(await service.guardar(localDelJwt(req), validarPayload(req.body))); }
+  try { return res.json(await service.guardar(localDelJwt(req), validarPayload(req.body),commercial)); }
   catch (error: unknown) { return errorHttp(res, error); }
 }

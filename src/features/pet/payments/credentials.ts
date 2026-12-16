@@ -56,7 +56,7 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
         access.credentialRevision, access.expiresAt, access.accessToken) };
     } catch { return { available: false, code: 'PET_MP_CREDENTIAL_UNAVAILABLE' }; }
   }
-  return { resolveForCreation: (localId: number, operationId: string) => resolve(localId, operationId, 'creation'),
+  return { resolveForCreation: (localId: number, operationId: string, allowRefresh = true) => resolve(localId, operationId, 'creation',allowRefresh),
     resolveForReconciliation: (localId: number, operationId: string) => resolve(localId, operationId, 'reconciliation'),
     resolveForInspection:(localId:number,operationId:string)=>resolve(localId,operationId,'reconciliation',false) };
 }

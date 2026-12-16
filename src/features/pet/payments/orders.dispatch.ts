@@ -3,7 +3,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { authorizeFinancialOrigin } from '../../mercadopago/oauth/oauth.financial-authority';
 import type { FinancialCredential, FinancialCredentialResolver } from './credentials';
 import { orderPayloadHash, OrdersGatewayError, financialEvidenceObject, checkoutAlreadyBlocked,
-  isAwaitingPayerObservation,isProductionPilotOrderPayload,withInitialNavigation,
+  isAwaitingPayerObservation,isCommercialOrderPayload,isProductionPilotOrderPayload,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot, type OrdersGateway } from './orders.gateway';
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import type { ProductionPilotContract } from './financial.policy';
@@ -14,6 +14,8 @@ import { preserveJournalRetryAfter, preserveLateRetryAfter, prioritizeReconcile,
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 type DispatchResult = { status: 'disabled' | 'not_admitted' | 'already_admitted' | 'ready' | 'uncertain'; code?: string };
+export type CommercialDispatchAuthority = (reader: Pick<Database,'query'>, localId: number, operationId: string,
+  phase: 'prepared'|'sending'|'historical', credential?: FinancialCredential) => Promise<boolean>;
 interface Operation extends RowDataPacket,InitialNavigationHistory {
   turno_id: number; amount: string; external_reference: string; mp_idempotency_key: string;
   order_payload: string; order_payload_hash: Buffer; account_id: number; binding_id: number; seller_id: string;
@@ -47,15 +49,21 @@ function matches(row: Operation, credential: FinancialCredential) {
   return row.account_id === credential.accountId && row.binding_id === credential.bindingId
     && row.seller_id === credential.sellerId && row.application_id === credential.applicationId && row.environment === credential.environment;
 }
+function commercialPayload(row: Pick<Operation,'external_reference'|'amount'|'order_payload'|'order_payload_hash'>) {
+  return isCommercialOrderPayload({ externalReference:row.external_reference,amount:row.amount,
+    payload:row.order_payload,payloadHash:row.order_payload_hash });
+}
 
 /** No runtime registration: pilot_compatible stays unchanged. Only explicit injected readiness can admit. */
 export function createPetOrderDispatcher(db: Database, resolver: FinancialCredentialResolver, gateway: OrdersGateway,
-  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract) {
+  creationReady: () => boolean = () => false,diagnostics?:FinancialDiagnostics,pilot?:ProductionPilotContract,
+  commercial?:CommercialDispatchAuthority) {
+  if (pilot && commercial) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
   const creationPilot=pilot?Object.freeze({...pilot}):undefined;
   async function rejectPrepared(localId:number,id:string):Promise<boolean>{
     if(!creationPilot||localId!==creationPilot.localId)return false;
     return locked(db,localId,id,async(connection,row)=>{
-      if(row.create_admitted_at!==null||row.checkout_state!=='prepared'||row.application_id!==creationPilot.applicationId
+      if(commercialPayload(row)||row.create_admitted_at!==null||row.checkout_state!=='prepared'||row.application_id!==creationPilot.applicationId
         ||row.environment!=='production'||row.binding_id!==creationPilot.bindingId||row.seller_id!==creationPilot.sellerId
         ||row.cliente_original_id!==creationPilot.clienteId||row.amount!==creationPilot.amount||row.order_id!==null||row.claim_id!==null
         ||row.requires_review!==0||row.payment_state!=='none'||row.accredited_amount!=='0.00'||row.refunded_amount!=='0.00'
@@ -72,18 +80,21 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
     let admitted: Operation;
     let received:OrderSnapshot|undefined;
     try {
-      const [existing] = await db.query<RowDataPacket[]>(`SELECT o.create_admitted_at FROM pet_booking_operations o
+      const [existing] = await db.query<Operation[]>(`SELECT o.create_admitted_at,o.external_reference,o.amount,o.order_payload,o.order_payload_hash FROM pet_booking_operations o
         JOIN locales l ON l.id=o.local_id WHERE o.id=? AND o.local_id=? AND o.deposit_required=1
         AND l.business_type='PET_GROOMING'`, [operationId, localId]);
       if (existing.length !== 1) return { status: 'not_admitted' };
       if (existing[0].create_admitted_at !== null) return { status: 'already_admitted' };
+      if (commercialPayload(existing[0]) !== Boolean(commercial)) return { status: 'not_admitted' };
+      if (commercial && !await commercial(db,localId,operationId,'prepared')) return { status: 'not_admitted' };
       if(creationPilot&&!await productionPilotCreationAllowed(db,creationPilot,localId,operationId,'creation_credentials'))return {status:'not_admitted'};
       if(!creationReady())return {status:'not_admitted'};
-      const resolved = await resolver.resolveForCreation(localId, operationId);
+      const resolved = commercial ? await resolver.resolveForCreation(localId,operationId,false)
+        : await resolver.resolveForCreation(localId, operationId);
       if (!resolved.available) {await rejectPrepared(localId,operationId);return { status: 'not_admitted', code: resolved.code };}
       credential = resolved.credential;
       admitted = await locked(db, localId, operationId, async (connection, row) => {
-        if (!creationReady() || !matches(row, credential) || credential.localId !== localId || credential.operationId !== operationId
+        if (!creationReady() || commercialPayload(row)!==Boolean(commercial) || !matches(row, credential) || credential.localId !== localId || credential.operationId !== operationId
           || credential.purpose !== 'creation' || row.create_admitted_at !== null || row.order_id !== null
           || row.claim_id !== null || row.checkout_state !== 'prepared' || row.requires_review !== 0
           || !Buffer.isBuffer(row.order_payload_hash) || !orderPayloadHash(row.order_payload).equals(row.order_payload_hash)) {
@@ -110,6 +121,9 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
           if(!isProductionPilotOrderPayload({externalReference:row.external_reference,amount:row.amount,
             payload:row.order_payload,payloadHash:row.order_payload_hash}))throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
           await assertProductionPilotDispatch(connection,creationPilot,localId,operationId);
+        }
+        if(commercial&&!await commercial(connection,localId,operationId,'prepared',credential)){
+          throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
         }
         // Re-read DB clock after every lock/guard. Never admit known-expired hold/credential.
         if (!creationReady()) throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
@@ -142,7 +156,7 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       const result = await gateway.create(credential, { externalReference: admitted.external_reference, amount: admitted.amount,
         payload: admitted.order_payload, payloadHash: admitted.order_payload_hash }, admitted.mp_idempotency_key);
       received=result;
-      const ready = await associate(db, localId, operationId, credential, claimId, result,creationPilot);
+      const ready = await associate(db, localId, operationId, credential, claimId, result,creationPilot,commercial);
       if(result.diagnosticAttemptId)await diagnostics?.association(credential,result.diagnosticAttemptId,'associated').catch(()=>undefined);
       return { status: ready ? 'ready' : 'uncertain' };
     } catch (error) {
@@ -152,6 +166,7 @@ export function createPetOrderDispatcher(db: Database, resolver: FinancialCreden
       try {
         await locked(db, localId, operationId, async (connection, row) => {
           if (!matches(row, credential)) return;
+          if (commercial && !await commercial(connection,localId,operationId,'historical',credential)) return;
           const lostClaim=row.claim_id!==claimId;
           if(lostClaim)await preserveLateRetryAfter(connection,localId,operationId,safe.retryAfterMs??0,
             'create',credential.credentialRevision);
@@ -192,18 +207,21 @@ function isB1Operation(row:Operation):boolean{
 }
 
 async function associate(db: Database, localId: number, operationId: string, credential: FinancialCredential,
-  claimId: string, result: OrderSnapshot,pilot?:ProductionPilotContract): Promise<boolean> {
+  claimId: string, result: OrderSnapshot,pilot?:ProductionPilotContract,commercial?:CommercialDispatchAuthority): Promise<boolean> {
   return locked(db, localId, operationId, async (connection, row) => {
     if (!matches(row, credential) || !row.create_admitted_at || result.externalReference !== row.external_reference
       || result.applicationId !== row.application_id || result.sellerId !== row.seller_id
       || (row.order_id !== null && row.order_id !== result.id)) throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
+    if (commercial && !await commercial(connection,localId,operationId,'historical',credential)) {
+      throw new OrdersGatewayError('PET_ORDER_IDENTITY_MISMATCH');
+    }
     await preserveJournalRetryAfter(connection,localId,operationId);
     const [time] = await connection.query<RowDataPacket[]>(`SELECT (t.estado='pendiente_pago' AND o.expires_at>UTC_TIMESTAMP(3)
       AND t.pet_deposit_expires_at=o.expires_at AND o.requires_review=0 AND o.cancellation_reason IS NULL) AS live
       FROM pet_booking_operations o JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
       WHERE o.id=? AND o.local_id=?`, [operationId, localId]);
     const b1=isB1Operation(row),blocked=b1&&(checkoutAlreadyBlocked(row)||!isAwaitingPayerObservation(result));
-    if(b1&&row.claim_id!==claimId&&isAwaitingPayerObservation(result)){
+    if(row.claim_id!==claimId&&(commercial||(b1&&isAwaitingPayerObservation(result)))){
       // Identity only: a late CREATE cannot publish, replace or erase the link.
       if(row.order_id===null)await connection.query(blocked?`UPDATE pet_booking_operations SET order_id=?,
         updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=?`:`UPDATE pet_booking_operations SET order_id=?,next_reconcile_at=${prioritizeReconcile},
@@ -214,6 +232,7 @@ async function associate(db: Database, localId: number, operationId: string, cre
     const evidence=inspected?withInitialNavigation(retainEvidence(inspected),blocked):null;
     const url=result.checkoutUrl??(b1&&row.order_id===result.id?safeCheckoutUrl(row.checkout_url):null);
     const ready = time[0]?.live === 1 && url !== null && ['dispatched','uncertain','ready'].includes(row.checkout_state)
+       && (!commercial || isAwaitingPayerObservation(result))
       &&(!b1||(!blocked&&Boolean(pilot)&&isProductionPilotOrderPayload({externalReference:row.external_reference,
         amount:row.amount,payload:row.order_payload,payloadHash:row.order_payload_hash})));
     await connection.query(`UPDATE pet_booking_operations SET order_id=COALESCE(order_id,?),
