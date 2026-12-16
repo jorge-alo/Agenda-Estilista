@@ -1,7 +1,7 @@
 import type { Request, Response } from 'express';
 import { pool } from '../../../config/db';
 import { createMpOAuthRuntime, MpOAuthConfigurationError } from './oauth.service';
-import { MpOAuthError, validId, type OAuthContext } from './oauth.types';
+import { MpOAuthError, OAuthUnlinkObligationsError, validId, type OAuthContext } from './oauth.types';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../../pet/shared/rolloutScope';
 
 interface JwtContextRequest extends Request { user?: unknown; }
@@ -32,6 +32,8 @@ function safeError(error: MpOAuthError): { status: number; message: string } {
     case 'AUTHORIZATION_BUSY': return { status: 409, message: 'Hay una autorización de Mercado Pago en curso. Esperá a que finalice.' };
     case 'EXCHANGE_REVIEW_REQUIRED': return { status: 503, message: 'Un canje de Mercado Pago requiere revisión antes de iniciar otra autorización.' };
     case 'RECONNECT_REQUIRED': return { status: 409, message: 'La cuenta requiere una nueva autorización de Mercado Pago.' };
+    case 'UNLINK_DEPOSITS_ENABLED': return { status: 409, message: 'Desactivá las señas antes de desvincular Mercado Pago.' };
+    case 'UNLINK_OBLIGATIONS_PENDING': return { status: 409, message: 'Hay cobros de señas que requieren resolución antes de desvincular Mercado Pago.' };
   }
 }
 
@@ -109,9 +111,11 @@ export function createMpOAuthController(service: OAuthService) {
     },
 
     disconnect: async (req: JwtContextRequest, res: Response) => {
+      res.set('Cache-Control', 'no-store');
       const base = contextFromRequest(req);
       if (!base) return res.status(403).json({ error: 'No autorizado' });
-      if (req.body && typeof req.body === 'object' && Object.keys(req.body).length > 0) {
+      if (req.body !== undefined && (req.body === null || typeof req.body !== 'object'
+        || Array.isArray(req.body) || Object.keys(req.body).length !== 0)) {
         return res.status(400).json({ error: 'Solicitud inválida' });
       }
       try {
@@ -169,6 +173,10 @@ function sendFailure(res: Response, error: unknown) {
   }
   if (error instanceof MpOAuthError) {
     const mapped = safeError(error);
+    if (error instanceof OAuthUnlinkObligationsError) return res.status(mapped.status).json({
+      error:mapped.message, code:error.code, obligations:error.obligations, hasMore:error.hasMore,
+    });
+    if (error.code==='UNLINK_DEPOSITS_ENABLED') return res.status(mapped.status).json({error:mapped.message,code:error.code});
     return res.status(mapped.status).json({ error: mapped.message });
   }
   return res.status(500).json({ error: 'No se pudo completar la vinculación de Mercado Pago.' });

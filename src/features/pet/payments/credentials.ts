@@ -6,17 +6,9 @@ import { createFinancialOAuthStore, type HistoricalFinancialOrigin } from '../..
 import { executeOAuthRefresh } from '../../mercadopago/oauth/oauth.refresh-flow';
 import { MpOAuthError, validId, validMpId, type FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
 import type { OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
+import { FinancialCredential } from './financialCredential';
 
-/** No secret-bearing enumerable field, JSON representation or refresh token crosses this boundary. */
-export class FinancialCredential {
-  #token: string;
-  constructor(readonly localId: number, readonly operationId: string, readonly purpose: FinancialOAuthContext['purpose'],
-    readonly applicationId: string, readonly environment: FinancialOAuthContext['environment'], readonly accountId: number,
-    readonly bindingId: number, readonly sellerId: string, readonly credentialRevision: number, readonly expiresAt: string, token: string) {
-    this.#token = token;
-  }
-  authorization(): string { return `Bearer ${this.#token}`; }
-}
+export { FinancialCredential } from './financialCredential';
 export type CredentialResolution = { available: true; credential: FinancialCredential }
   | { available: false; code: 'PET_MP_CREDENTIAL_UNAVAILABLE' | 'PET_INTEGRATION_UNAVAILABLE' };
 

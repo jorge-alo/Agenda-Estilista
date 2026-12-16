@@ -41,6 +41,13 @@ export async function fixture(applicationId = `6${BigInt(`0x${randomBytes(10).to
       environment: ctx.environment, frontendUrl: 'https://fixture.test' } };
 }
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
+/** Model a historical detach that predates 3C.1; unsafe detach is no longer a production operation. */
+export async function seedDetachedHistory(f: Pick<Fixture,'bindingId'|'ctx'>) {
+  const result=await q<ResultSetHeader>(`UPDATE mp_oauth_bindings SET disconnected_at=UTC_TIMESTAMP(3)
+    WHERE id=? AND local_id=? AND application_id=? AND environment=? AND disconnected_at IS NULL`,
+  [f.bindingId,f.ctx.localId,f.ctx.applicationId,f.ctx.environment]);
+  if(result.affectedRows!==1)throw new Error('LOCAL_FINANCIAL_FIXTURE_BINDING_NOT_FOUND');
+}
 export async function operation(f: Fixture, seconds = 900) {
   const [time] = await q<RowDataPacket[]>(`SELECT
     DATE_FORMAT(TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(3)),'%Y-%m-%d %H:%i:%s.%f') AS created,

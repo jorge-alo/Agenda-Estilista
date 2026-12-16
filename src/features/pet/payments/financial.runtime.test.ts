@@ -6,7 +6,7 @@ import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
 import { createPetFinancialRuntime } from './financial.runtime';
 import { buildLocalTestOrderPayload, orderPayloadHash } from './orders.gateway';
-import { fixture, harness, operation, pool, q, response, state, type Fixture, type Operation } from './financial.test-support';
+import { fixture, harness, operation, pool, q, response, seedDetachedHistory, state, type Fixture, type Operation } from './financial.test-support';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 import { readDepositIntegration } from './booking.policy';
 
@@ -76,7 +76,7 @@ test('shared runtime: discovery excludes other locals, bindings, sellers, apps a
   const others = await Promise.all([operation(sameSeller), operation(otherSeller), operation(otherApp), operation(testFixture)]);
   const owners = [sameSeller, otherSeller, otherApp, testFixture];
   for (let i = 0; i < others.length; i++) await admitted(owners[i], others[i]);
-  await store.disconnectCurrentBinding(f.ctx);
+  await seedDetachedHistory(f);
   const replacement = await store.saveVerifiedGrant(f.ctx, { ...f.grant, expectedRevision: 2 });
   const replaced = { ...f, bindingId: replacement.id }, otherBinding = await operation(replaced);
   await admitted(replaced, otherBinding);
@@ -116,7 +116,7 @@ test('shared runtime: denied origin cannot read credentials or initiate refresh'
 
 test('shared runtime: locked claim rejects a stale candidate from another binding before any mutation', async () => {
   const { f, env } = await localFixture(), own = await operation(f);
-  await store.disconnectCurrentBinding(f.ctx);
+  await seedDetachedHistory(f);
   const replacement = await store.saveVerifiedGrant(f.ctx, { ...f.grant, expectedRevision: 1 });
   const other = await operation({ ...f, bindingId: replacement.id });
   const before = await state(f, other);

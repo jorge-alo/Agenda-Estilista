@@ -160,6 +160,16 @@ export function provesAppliedCredit(root:Evidence,amount:string,id:string):boole
   return provesCredit(reading,expected,id)&&!contradictions(reading,facts,context).review;
 }
 
+/** An applied closure cannot use a later diagnostic snapshot or hide prior financial facts. */
+export function provesAppliedUnpaid(root:Evidence,amount:string,id:string):boolean {
+  if(['lastObservation','knownAttempt','unappliedCredit','reviewObservation','disputeObservation','truncated','observedCounts']
+    .some(key=>key in root)||JSON.stringify(observationOnly(root)).length>60000) return false;
+  if('terminalOrderObserved' in root&&root.terminalOrderObserved!==true) return false;
+  const reading=read(root);
+  return (reading.orderDetail===undefined||['canceled','cancelled','rejected','expired'].includes(String(reading.orderDetail)))
+    &&provesUnpaid(reading,cents(amount),id);
+}
+
 function rememberAttempt(previous:Evidence|null,r:Reading):Evidence|null {
   if(!r.payment||(tag(previous?.id)&&r.paymentId!==null&&previous.id!==r.paymentId))return previous;
   const attempt:Evidence=r.paymentId===null?{...previous}:{...previous,id:r.paymentId};

@@ -7,6 +7,7 @@ import type { OAuthExchangeDiagnostic } from './oauth.types';
 import { hasRequiredOAuthScopes,isOAuthScopeToken } from './oauth.scopes';
 import { assertExclusiveOAuthSeller, assertOAuthRolloutLocal, type OAuthRolloutEnvironment } from './oauth.rollout';
 import { readPetRolloutLocal } from '../../pet/shared/rolloutScope';
+import { assertUnlinkObligationsClosed, lockUnlinkObligations } from '../../pet/payments/unlinkObligations';
 import { MpOAuthError, validateContext as validateAdminContext, validId, validMpId, type ExchangedOAuthGrant, type OAuthBinding,
   type OAuthCallbackClaim, type OAuthActorContext as OAuthContext, type OAuthContext as AdminContext,
   type FinancialOAuthContext, type MpEnvironment, type OAuthStatus, type VerifiedGrant, type CredentialState,
@@ -163,18 +164,20 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       : (op.principal_kind ?? 'admin') === 'admin' && !op.financial_operation_id);
   }
   async function run<T>(ctx: OAuthContext, write: boolean,
-    action: (connection: PoolConnection, legacyConfigured: boolean) => Promise<T>): Promise<T> {
+    action: (connection: PoolConnection, legacyConfigured: boolean, local: RowDataPacket) => Promise<T>,
+    mode?: 'unlink'): Promise<T> {
     validateActor(ctx);
     let connection: PoolConnection | undefined;
     try {
       connection = await db.getConnection();
       // Scoped fast reads need current committed exclusivity metadata, not an RR snapshot pinned
       // by origin lookup. They never take the gate or foreign binding/journal locks.
-      if(historicalOrigin||(rolloutEnv&&!write))await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
+      if(historicalOrigin||(rolloutEnv&&!write)||mode==='unlink')await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
       await connection.beginTransaction();
       // Same serialization point for binding admission/disconnection; no external I/O under locks.
       const [locals] = await connection.query<RowDataPacket[]>(
-        `SELECT id, slug, business_type, (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
+        `SELECT id, slug, business_type, ${mode==='unlink'?'pet_deposit_enabled, ':''}
+         (mp_access_token IS NOT NULL AND LENGTH(TRIM(mp_access_token)) > 0) AS legacy_configured
          FROM locales WHERE id = ? ${write ? 'FOR UPDATE' : 'FOR SHARE'}`, [ctx.localId]);
       if (!locals.length) throw new MpOAuthError('NOT_AUTHORIZED');
       if (rolloutEnv) assertOAuthRolloutLocal(locals[0] as RowDataPacket & { id:number; slug:string; business_type:string }, rolloutEnv);
@@ -186,9 +189,9 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       }
       // Scoped writes use the SAME gate before any account/binding lock; fast reads never touch it.
       // Protocol/local_test consumers retain their contract; the pilot runtime supplies rollout scope.
-      if ((rolloutEnv||historicalOrigin)&&write) await lockGate(connection, ctx);
+      if ((rolloutEnv||historicalOrigin)&&write&&mode!=='unlink') await lockGate(connection, ctx);
       if (principal && historicalOrigin && write) await financialOrigin(connection, principal);
-      const result = await action(connection, Number(locals[0].legacy_configured) === 1);
+      const result = await action(connection, Number(locals[0].legacy_configured) === 1, locals[0]);
       if (principal) await financialOrigin(connection, principal);
       await connection.commit();
       return result;
@@ -197,6 +200,57 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       // No SQL, crypto error cause, tokens, headers or original DB object cross this boundary.
       throw error instanceof MpOAuthError ? error : new MpOAuthError('PERSISTENCE_UNAVAILABLE');
     } finally { connection?.release(); }
+  }
+
+  function disconnectBinding(ctx: AdminContext, bindingId?: number): Promise<OAuthBinding | null> {
+    return run(ctx, true, async (connection, legacyConfigured, local) => {
+      const pet = local.business_type === 'PET_GROOMING';
+      if (pet && local.pet_deposit_enabled !== 0) throw new MpOAuthError('UNLINK_DEPOSITS_ENABLED');
+      // Local X protects the inventory against admission and reconciliation. Take the financial
+      // row locks in their normal order, then coordinate with the OAuth writers under the gate.
+      const obligations = pet ? await lockUnlinkObligations(connection,ctx) : [];
+      const gate = await lockGate(connection,ctx,true);
+      const binding = bindingId === undefined ? undefined : await bindingById(connection,ctx,bindingId);
+      const [rows] = await connection.query<BindingRow[]>(`${bindingSelect} AND b.disconnected_at IS NULL FOR UPDATE`,scope(ctx));
+      const active = rows[0] ? projection(rows[0]) : null;
+      if (binding?.disconnectedAt && active) return binding; // An old binding ID must never detach a newer one.
+
+      const [attempts] = await connection.query<AttemptRow[]>(
+        `SELECT id,exchange_fence,callback_status FROM mp_oauth_attempts
+         WHERE local_id=? AND application_id=? AND environment=?
+           AND callback_status IN ('pending','exchanging','awaiting_confirmation') FOR UPDATE`, scope(ctx));
+      for (const attempt of attempts) {
+        await closeAttemptGate(connection, ctx, attempt, gate);
+        await clearAttempt(connection, ctx, attempt.id);
+      }
+      if (!active) return binding ?? null; // There is nothing to detach; always commit closure of older OAuth attempts.
+      if (pet) await assertUnlinkObligationsClosed(connection,ctx,obligations,async(accountId,sellerId)=>{
+        // `exchanging` already has a durable dispatch. Closing its local fence cannot stop
+        // a remote token exchange from affecting the historical seller, even before we know its identity.
+        if (attempts.some(a=>a.callback_status==='exchanging')) return false;
+        const [accounts] = await connection.query<(AccountRow & {scopes:string})[]>(
+          `SELECT a.credentials_ciphertext,a.scopes FROM mp_oauth_accounts a
+           WHERE a.id=? AND a.application_id=? AND a.environment=? AND a.seller_id=? AND a.credential_state='ready'
+             AND (?=0 OR a.expires_at>TIMESTAMPADD(SECOND,300,UTC_TIMESTAMP(3)))
+             AND NOT EXISTS (SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount}) FOR SHARE OF a`,
+          // A manual token does not replace OAuth. If the historical resolver would need
+          // refresh (300 s margin), its existing legacy guard makes that path unavailable.
+          [accountId,ctx.applicationId,ctx.environment,sellerId,legacyConfigured?1:0]);
+        if (accounts.length!==1 || !hasRequiredOAuthScopes(accounts[0].scopes.split(' '))) return false;
+        try {
+          const pair: unknown = JSON.parse(cipher.decrypt(accounts[0].credentials_ciphertext,accountAAD(ctx,sellerId)));
+          return pair!==null && typeof pair==='object' && 'accessToken' in pair && 'refreshToken' in pair
+            && [pair.accessToken,pair.refreshToken].every(token=>typeof token==='string'&&token.length>0);
+        } catch { return false; }
+      });
+      const [updated] = await connection.query<ResultSetHeader>(
+        `UPDATE mp_oauth_bindings SET disconnected_at=UTC_TIMESTAMP(3)
+         WHERE id=? AND local_id=? AND application_id=? AND environment=? AND disconnected_at IS NULL`,
+        [active.id,...scope(ctx)]);
+      if (updated.affectedRows !== 1) throw new MpOAuthError('REVISION_CONFLICT');
+      await event(connection,ctx,active,'disconnected',active.credentialRevision);
+      return bindingById(connection,ctx,active.id);
+    }, 'unlink');
   }
 
   async function event(connection: PoolConnection, ctx: OAuthContext, binding: OAuthBinding,
@@ -217,7 +271,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
   // Lock order: local -> actor -> application/environment gate -> attempt -> account.
   // Never hold SQL locks during HTTP. This is a short ordering mutex for ALL token POSTs.
   // Its expiry cannot cancel HTTP or fence Mercado Pago, including a paused process before send.
-  async function lockGate(connection: PoolConnection, ctx: OAuthContext): Promise<GateRow> {
+  async function lockGate(connection: PoolConnection, ctx: OAuthContext, preserveForeign = false): Promise<GateRow> {
     await connection.query(
       `INSERT INTO mp_oauth_exchange_gates (application_id,environment,updated_at) VALUES (?,?,UTC_TIMESTAMP(3))
        ON DUPLICATE KEY UPDATE generation=generation`, [ctx.applicationId, ctx.environment]);
@@ -229,7 +283,7 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
     // Pilot admission must not recover/quarantine another tenant's historical exchange as a side
     // effect of status/start/refresh. A stale foreign owner stays blocked for explicit recovery.
     // Continuations still retain their OWN result and can never release this foreign fence.
-    if (rolloutEnv && gate.phase !== 'idle' && gate.owner_local_id !== ctx.localId) return gate;
+    if ((rolloutEnv || preserveForeign) && gate.phase !== 'idle' && gate.owner_local_id !== ctx.localId) return gate;
     if (gate.phase !== 'idle' && (gate.phase === 'uncertain' || !gate.unexpired)) {
       if (gate.operation_id) {
         const operation=await journal.load(connection,ctx,gate.operation_id);
@@ -883,40 +937,15 @@ function createStore(db: Pick<Pool, 'getConnection'>, cipher: CredentialCipher, 
       });
     },
 
-    disconnect(ctx: OAuthContext, bindingId: number): Promise<OAuthBinding> {
-      return run(ctx, true, async connection => {
-        const binding = await bindingById(connection, ctx, bindingId);
-        if (binding.disconnectedAt !== null) return binding;
-        await connection.query(
-          'UPDATE mp_oauth_bindings SET disconnected_at = UTC_TIMESTAMP(3) WHERE id = ? AND local_id = ? AND disconnected_at IS NULL',
-          [bindingId, ctx.localId]);
-        await event(connection, ctx, binding, 'disconnected', binding.credentialRevision);
-        return bindingById(connection, ctx, bindingId);
-      });
+    async disconnect(ctx: AdminContext, bindingId: number): Promise<OAuthBinding> {
+      if (!validId(bindingId)) throw new MpOAuthError('INVALID_INPUT');
+      const binding = await disconnectBinding(ctx,bindingId);
+      if (!binding) throw new MpOAuthError('NOT_FOUND');
+      return binding;
     },
 
-    disconnectCurrentBinding(ctx: OAuthContext): Promise<OAuthBinding | null> {
-      return run(ctx, true, async connection => {
-        const gate = await lockGate(connection, ctx);
-        const [rows] = await connection.query<BindingRow[]>(
-          `${bindingSelect} AND b.disconnected_at IS NULL FOR UPDATE`, scope(ctx));
-        if (!rows.length) return null;
-        const binding = projection(rows[0]);
-        const [attempts] = await connection.query<AttemptRow[]>(
-          `SELECT id,exchange_fence,callback_status FROM mp_oauth_attempts
-           WHERE local_id=? AND application_id=? AND environment=?
-           AND callback_status IN ('pending','exchanging','awaiting_confirmation') FOR UPDATE`, scope(ctx));
-        for (const attempt of attempts) {
-          await closeAttemptGate(connection, ctx, attempt, gate);
-          await clearAttempt(connection, ctx, attempt.id);
-        }
-        const [updated] = await connection.query<ResultSetHeader>(
-          `UPDATE mp_oauth_bindings SET disconnected_at = UTC_TIMESTAMP(3)
-           WHERE id = ? AND local_id = ? AND disconnected_at IS NULL`, [binding.id, ctx.localId]);
-        if (updated.affectedRows !== 1) throw new MpOAuthError('REVISION_CONFLICT');
-        await event(connection, ctx, binding, 'disconnected', binding.credentialRevision);
-        return bindingById(connection, ctx, binding.id);
-      });
+    disconnectCurrentBinding(ctx: AdminContext): Promise<OAuthBinding | null> {
+      return disconnectBinding(ctx);
     },
 
     // Secret-bearing INTERNAL read, including disconnected history for reconciliation/refresh.

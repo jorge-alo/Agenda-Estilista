@@ -84,9 +84,23 @@ export class MpOAuthError extends Error {
   constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND'
     | 'SELLER_CHANGE_UNAVAILABLE' | 'LEGACY_REQUIRES_REVIEW' | 'REVISION_CONFLICT'
     | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE'
-    | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | 'RECONNECT_REQUIRED') {
+    | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | 'RECONNECT_REQUIRED'
+    | 'UNLINK_DEPOSITS_ENABLED' | 'UNLINK_OBLIGATIONS_PENDING') {
     super(`MP_OAUTH_${code}`);
     this.name = 'MpOAuthError';
+  }
+}
+
+export type OAuthUnlinkReason = 'checkout_open' | 'payment_in_progress' | 'financial_review'
+  | 'service_not_completed' | 'historical_receiver_unavailable' | 'financial_result_unverified';
+export interface OAuthUnlinkObligation {
+  operationId: string;
+  turnoId: number;
+  reason: OAuthUnlinkReason;
+}
+export class OAuthUnlinkObligationsError extends MpOAuthError {
+  constructor(readonly obligations: readonly OAuthUnlinkObligation[], readonly hasMore: boolean) {
+    super('UNLINK_OBLIGATIONS_PENDING');
   }
 }
 

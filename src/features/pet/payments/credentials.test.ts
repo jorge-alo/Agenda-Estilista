@@ -8,7 +8,7 @@ import { createMpOAuthService } from '../../mercadopago/oauth/oauth.service';
 import { createOAuthJournal, type OAuthOperation } from '../../mercadopago/oauth/oauth.journal';
 import { MpOAuthError } from '../../mercadopago/oauth/oauth.types';
 import type { MpOAuthProvider } from '../../mercadopago/oauth/oauth.provider';
-import { adminStore, cipher, fixture, harness, nextGrant, operation, pool, q } from './financial.test-support';
+import { adminStore, cipher, fixture, harness, nextGrant, operation, pool, q, seedDetachedHistory } from './financial.test-support';
 
 harness();
 const forbidden: MpOAuthProvider = { exchangeAuthorizationCode: async () => { throw new Error('NO_AUTH_EXCHANGE'); },
@@ -39,7 +39,7 @@ test('financial principal: default creation closed; ready access requires own or
 
 test('financial principal: historical refresh remains on original receiver after unlink and another current binding; no admin or reactivation', async () => {
   const a = await fixture(), op = await operation(a);
-  await adminStore.disconnectCurrentBinding(a.ctx);
+  await seedDetachedHistory(a);
   const other = await fixture(a.ctx.applicationId,'7712346');
   // Explicit owned fixture: a different current binding does NOT authorize substitution.
   await q(`INSERT INTO mp_oauth_bindings(local_id,account_id,application_id,environment,connected_by,connected_at)
@@ -158,7 +158,7 @@ test('financial principal: post-dispatch cancellation/unlink preserves rotated p
   }},()=>true);
   const running=resolver.resolveForCreation(a.localId,op.id); await entered.wait;
   try {
-    await adminStore.disconnectCurrentBinding(a.ctx);
+    await seedDetachedHistory(a);
     await q("UPDATE turnos SET estado='cancelado' WHERE id=? AND local_id=?",[op.turnoId,a.localId]);
   } finally { finish.resolve(); }
   assert.equal((await running).available,false);

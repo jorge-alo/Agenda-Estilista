@@ -18,7 +18,7 @@ import { createPaymentOperationsRouter } from './operations.routes';
 import { requestPaymentReconciliation } from './operations.service';
 import { createPetOrderWebhookRouter } from './webhook.routes';
 import { createPetOrderWebhookQueue } from './webhook.service';
-import { adminStore, cipher, fixture, harness, operation, pool, q, response, state, type Fixture, type Operation } from './financial.test-support';
+import { cipher, fixture, harness, operation, pool, q, response, seedDetachedHistory, state, type Fixture, type Operation } from './financial.test-support';
 
 const loopbackFetch=globalThis.fetch;
 harness();
@@ -61,7 +61,7 @@ test('VERIFY 3A: aplicar revalida el receptor histórico después del GET sin de
     assert.ok(id);seen.push(id);
     if(id===orderId(x)){
       assert.equal(new Headers(init.headers).get('Authorization'),`Bearer ${a.grant.accessToken}`);
-      await adminStore.disconnectCurrentBinding(a.ctx);
+      await seedDetachedHistory(a);
       return Response.json(accredited(a,x));
     }
     assert.equal(id,orderId(y));
@@ -125,7 +125,7 @@ test('3A worker: histórico por local y receptor, prepared excluido, fallo con b
   const x=await operation(a),y=await operation(b),prepared=await operation(b);
   await admitted(a,x);await admitted(b,y);
   const before=await state(b,y),unprepared=await state(b,prepared);
-  await adminStore.disconnectCurrentBinding(b.ctx);
+  await seedDetachedHistory(b);
   await q("UPDATE locales SET activo=0,pet_deposit_enabled=0,pet_deposit_amount='19.00' WHERE id=?",[b.localId]);
   await q("UPDATE mascotas SET activo=0,reserva_online_habilitada=0 WHERE local_id=? AND id=?",[b.localId,b.mascotaId]);
   // Cambiar el receptor actual solamente en el fixture; no ejerce un flujo OAuth comercial.
@@ -171,7 +171,7 @@ test('3A worker: refresh por receptor histórico, claim único y 404/búsqueda v
   const a=await fixture(),b=await fixture(a.ctx.applicationId,'7712346');
   const x=await operation(a),y=await operation(b);
   await admitted(a,x,false);await admitted(b,y);
-  await adminStore.disconnectCurrentBinding(a.ctx);
+  await seedDetachedHistory(a);
   await q(`UPDATE mp_oauth_accounts SET expires_at=TIMESTAMPADD(SECOND,60,UTC_TIMESTAMP(3))
     WHERE id=? AND application_id=? AND environment=?`,[a.accountId,a.ctx.applicationId,a.ctx.environment]);
   const methods:string[]=[];
@@ -217,7 +217,7 @@ test('3A worker: scope de app/ambiente, cuenta compartida, seller incoherente y 
   const x=await operation(a),bad=await operation(b),y=await operation(b);
   await admitted(a,x);await admitted(b,bad);await admitted(b,y);
   await q('UPDATE pet_booking_operations SET seller_id=? WHERE local_id=? AND id=?',[a.grant.sellerId,b.localId,bad.id]);
-  await adminStore.disconnectCurrentBinding(b.ctx);
+  await seedDetachedHistory(b);
   await q(`INSERT INTO mp_oauth_bindings(local_id,account_id,application_id,environment,connected_by,connected_at)
     VALUES (?,?,?,?,?,UTC_TIMESTAMP(3))`,[b.localId,a.accountId,b.ctx.applicationId,b.ctx.environment,b.ctx.userId]);
   const calls:string[]=[];

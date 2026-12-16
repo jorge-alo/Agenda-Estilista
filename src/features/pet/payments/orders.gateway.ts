@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type { CreateOrderRequest } from 'mercadopago/dist/clients/order/create/types';
-import { FinancialCredential } from './credentials';
+import { FinancialCredential } from './financialCredential';
 import { providerDiagnostic, type FinancialAttempt, type FinancialDiagnostics, type AttemptKind } from './financial.diagnostics';
 import { isPilotPaymentMethod,type PilotPaymentMethod } from './financial.policy';
 

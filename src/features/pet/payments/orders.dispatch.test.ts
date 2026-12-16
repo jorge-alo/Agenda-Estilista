@@ -8,7 +8,7 @@ import { createPetOrderDispatcher } from './orders.dispatch';
 import { createPetOrderReconciler } from './orders.reconcile';
 import { classifyPilotResolution,type PilotQuotaOperation } from './productionPilot.quota';
 import { cancelarTurnoPet } from '../turnos/turnos.service';
-import { adminStore,cipher,fixture,harness,operation,pool,q,response,state,type Fixture,type Operation } from './financial.test-support';
+import { adminStore,cipher,fixture,harness,operation,pool,q,response,seedDetachedHistory,state,type Fixture,type Operation } from './financial.test-support';
 import type { ProductionPilotContract } from './financial.policy';
 import { selectPrivateRolloutFixture } from '../shared/rolloutScope.test-support';
 
@@ -115,7 +115,7 @@ test('Orders admission: scope, expired hold, closed readiness, changed credentia
   assert.equal((await createPetOrderDispatcher(pool,changing,r.gateway,()=>true).dispatchCreation(f.localId,op.id)).status,'uncertain');
   assert.equal((await state(f,op)).create_admitted_at,null); assert.equal(r.seen.length,0);
   const unlinking={...r.credentials,resolveForCreation:async(localId:number,id:string)=>{
-    const access=await r.credentials.resolveForCreation(localId,id);await adminStore.disconnectCurrentBinding(f.ctx);return access;
+    const access=await r.credentials.resolveForCreation(localId,id);await seedDetachedHistory(f);return access;
   }};
   await createPetOrderDispatcher(pool,unlinking,r.gateway,()=>true).dispatchCreation(f.localId,op.id);
   assert.equal((await state(f,op)).create_admitted_at,null);assert.equal(r.seen.length,0);
@@ -168,7 +168,7 @@ test('Orders admission: late valid response after cancel/unlink records identity
   const running=r.dispatcher.dispatchCreation(f.localId,op.id);await entered.wait;
   const otherClaim=randomUUID();
   try{
-    await cancelarTurnoPet(f.localId,op.turnoId);await adminStore.disconnectCurrentBinding(f.ctx);
+    await cancelarTurnoPet(f.localId,op.turnoId);await seedDetachedHistory(f);
     await q("UPDATE pet_booking_operations SET claim_id=?,claim_action='get',claim_expires_at=TIMESTAMPADD(SECOND,30,UTC_TIMESTAMP(3)) WHERE id=? AND local_id=?",[otherClaim,op.id,f.localId]);
   }finally{finish.resolve();}
   assert.equal((await running).status,'uncertain');
@@ -227,7 +227,7 @@ for(const change of ['creation_gate','settings','unlink','credential_revision'] 
     const db=pilotDatabase(f,async()=>{
       if(change==='creation_gate')open=false;
       else if(change==='settings')await q('UPDATE locales SET pet_deposit_enabled=0 WHERE id=?',[f.localId]);
-      else if(change==='unlink')await adminStore.disconnectCurrentBinding(f.ctx);
+       else if(change==='unlink')await seedDetachedHistory(f);
       else await adminStore.rewrapCredentials(f.ctx,f.bindingId,1);
     });
     const dispatcher=createPetOrderDispatcher(db,r.credentials,r.gateway,()=>open,undefined,pilot);
