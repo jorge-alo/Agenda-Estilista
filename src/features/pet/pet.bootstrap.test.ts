@@ -7,9 +7,13 @@ import type { ResultSetHeader } from 'mysql2/promise';
 import { mountPetBackend } from './pet.bootstrap';
 import { hashOpaqueSecret } from './session/opaqueSecret';
 import { selectPrivateRolloutFixture } from './shared/rolloutScope.test-support';
-import { bindFixtureScope, cipher, fixture, harness, operation, q, response, state, type Fixture } from './payments/financial.test-support';
+import { adminStore, bindFixtureScope, cipher, fixture, harness, nextGrant, operation, pool, q, response, state, type Fixture } from './payments/financial.test-support';
 import { PET_HOLD_EXPIRATION_CRON } from './payments/holds.scheduler';
 import { PET_FINANCIAL_RECONCILIATION_CRON } from './payments/orders.reconcile.scheduler';
+import { resolveSupervisedCommercial } from './payments/commercial.configuration';
+import { inspectCommercialPreflight } from './payments/commercial.preflight';
+import { accountAAD } from '../mercadopago/oauth/oauth.store';
+import { MP_OAUTH_REDIRECT_URI } from '../mercadopago/oauth/oauth.redirect';
 
 const loopback=globalThis.fetch;
 const jwtKey='pet-bootstrap-fixture-jwt',webhookSecret='pet-bootstrap-fixture-webhook';
@@ -56,22 +60,217 @@ async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend
   const address=server.address();assert.ok(address&&typeof address!=='string');
   const {port}=address;
   async function call(path:string,token?:string,method='GET',body?:object,headers:Record<string,string>={}){
-    const res=await loopback(`http://127.0.0.1:${port}${path}`,{method,signal:AbortSignal.timeout(8000),
+    const res=await loopback(`http://127.0.0.1:${port}${path}`,{method,redirect:'manual',signal:AbortSignal.timeout(8000),
       headers:{...(token?{Authorization:`Bearer ${token}`} : {}),...(body?{'Content-Type':'application/json'}:{}),...headers},
       body:body?JSON.stringify(body):undefined});
-    return {status:res.status,body:res.headers.get('content-type')?.includes('json')?await res.json():await res.text()};
+    return {status:res.status,body:res.headers.get('content-type')?.includes('json')?await res.json():await res.text(),
+      ...(res.status===303?{location:res.headers.get('location')}: {})};
   }
   const post=(b:Buyer,body:object,key:string)=>call(`${publicPath(b)}/turnos`,b.token,'POST',body,{'Idempotency-Key':key});
   return {call,post,ticks,stop};
 }
 
-function webhook(api:Awaited<ReturnType<typeof http>>,id:string,valid=true){
+function webhook(api:Awaited<ReturnType<typeof http>>,id:string,valid=true,commercial=false){
   const ts=String(Math.floor(Date.now()/1000)),requestId='fixture-commercial-order';
   const sig=createHmac('sha256',valid?webhookSecret:'fixture-mismatch')
     .update(`id:${id.toLowerCase()};request-id:${requestId};ts:${ts};`).digest('hex');
-  return api.call(`/api/mercadopago/webhooks?data.id=${id}`,undefined,'POST',{type:'order',data:{id}},
+  return api.call(`/api/mercadopago/webhooks${commercial?'/pet-commercial':''}?data.id=${id}`,undefined,'POST',{type:'order',data:{id}},
     {'x-request-id':requestId,'x-signature':`ts=${ts},v1=${sig}`});
 }
+
+const oauth='/api/mercadopago/oauth';
+function supervised(b:Buyer, extra:Record<string,string>={}) {
+  return {NODE_ENV:'production',PET_COMMERCIAL_SUPERVISED_ENABLED:'true',PET_COMMERCIAL_SUPERVISED_LOCAL_ID:String(b.localId),
+    PET_COMMERCIAL_SUPERVISED_SLUG:b.slug,PET_COMMERCIAL_SUPERVISED_SELLER_ID:b.grant.sellerId,
+    PET_COMMERCIAL_MP_CLIENT_ID:b.ctx.applicationId,PET_COMMERCIAL_MP_CLIENT_SECRET:'fixture-commercial-only',
+    PET_COMMERCIAL_MP_WEBHOOK_SECRET:webhookSecret,FRONTEND_URL:b.config.frontendUrl,
+    MP_CREDENTIALS_ACTIVE_KEY_ID:'v1',MP_CREDENTIALS_ENCRYPTION_KEY_V1:randomBytes(32).toString('base64'),...extra};
+}
+
+test('supervisado: el preflight es de lectura, acepta el alcance y veta identidad, legacy, gate, binding y journal extranjeros',async t=>{
+  const b=await bookable(await fixture()),outside=await bookable(await fixture(b.ctx.applicationId,'7712346'));
+  const env=supervised(b),candidate=resolveSupervisedCommercial(env)!;
+  const bound=await bindFixtureScope(b,b.ctx.applicationId,'production',b.grant.sellerId);
+  const rewrap=candidate.cipher.encrypt(JSON.stringify(bound.grant),accountAAD(candidate.oauthScope,b.grant.sellerId));
+  await q('UPDATE mp_oauth_accounts SET credentials_ciphertext=? WHERE id=? AND application_id=? AND environment=\'production\'',[rewrap,bound.accountId,b.ctx.applicationId]);
+  const check=()=>inspectCommercialPreflight(pool,env);
+  const snapshot=()=>q(`SELECT b.id,b.local_id,b.account_id,b.disconnected_at,a.credential_revision,a.credential_state,
+    a.credentials_ciphertext,a.scopes FROM mp_oauth_bindings b JOIN mp_oauth_accounts a
+    ON a.id=b.account_id AND a.application_id=b.application_id AND a.environment=b.environment
+    WHERE b.local_id=? AND b.application_id=? AND b.environment='production'`,[b.localId,b.ctx.applicationId]);
+  const original=await snapshot();
+  assert.deepEqual(await check(),{status:'GO',blockers:[]});
+  assert.deepEqual(await snapshot(),original);
+  await q("UPDATE usuarios SET activo=0 WHERE local_id=? AND rol='admin'",[b.localId]);
+  assert.deepEqual(await check(),{status:'NO_GO',blockers:['ADMIN_UNAVAILABLE']});
+  await q("UPDATE usuarios SET activo=1 WHERE local_id=? AND rol='admin'",[b.localId]);
+  assert.deepEqual(await check(),{status:'GO',blockers:[]});
+  assert.deepEqual(await inspectCommercialPreflight(pool,{...env,PET_COMMERCIAL_SUPERVISED_SLUG:outside.slug}),{status:'NO_GO',blockers:['LOCAL_IDENTITY']});
+  assert.deepEqual(await snapshot(),original);
+  assert.deepEqual(await inspectCommercialPreflight(pool,{...env,PET_FINANCIAL_PILOT_LOCAL_ID:String(outside.localId),
+    MP_DEPOSITS_CLIENT_ID:b.ctx.applicationId,MP_DEPOSITS_ENVIRONMENT:'production'}),{status:'NO_GO',blockers:['CONFIGURATION']});
+  await q("UPDATE locales SET mp_access_token='fixture-not-a-token' WHERE id=?",[b.localId]);
+  assert.deepEqual(await check(),{status:'NO_GO',blockers:['LEGACY_TOKEN']});
+  await q('UPDATE locales SET mp_access_token=NULL WHERE id=?',[b.localId]);
+  const historicalScope=await fixture(undefined,'7712347');
+  const historicalBinding=await q<ResultSetHeader>(`INSERT INTO mp_oauth_bindings(local_id,account_id,application_id,environment,connected_by,connected_at)
+    VALUES (?,?,?,?,?,UTC_TIMESTAMP(3))`,[b.localId,historicalScope.accountId,historicalScope.ctx.applicationId,
+      historicalScope.ctx.environment,historicalScope.ctx.userId]);
+  const historical=await operation({...b,ctx:{...historicalScope.ctx,localId:b.localId},accountId:historicalScope.accountId,
+    bindingId:historicalBinding.insertId,grant:historicalScope.grant});
+  await q('UPDATE pet_booking_operations SET create_admitted_at=UTC_TIMESTAMP(3) WHERE id=?',[historical.id]);
+  assert.ok((await check()).blockers.includes('HISTORICAL_SCOPE_CONFLICT'));
+  await q('DELETE FROM pet_booking_operations WHERE id=?',[historical.id]);
+  await q('DELETE FROM turnos WHERE id=?',[historical.turnoId]);
+  await q('DELETE FROM mp_oauth_bindings WHERE id=?',[historicalBinding.insertId]);
+  assert.deepEqual(await check(),{status:'GO',blockers:[]});
+  const foreignCtx={...outside.ctx,applicationId:b.ctx.applicationId,environment:'production' as const};
+  await q(`INSERT INTO mp_oauth_bindings(local_id,account_id,application_id,environment,connected_by,connected_at,disconnected_at)
+    VALUES (?,?,?,'production',?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`,[outside.localId,bound.accountId,b.ctx.applicationId,foreignCtx.userId]);
+  assert.ok((await check()).blockers.includes('SELLER_CONFLICT'));
+  await q('DELETE FROM mp_oauth_bindings WHERE local_id=? AND application_id=? AND environment=\'production\'',[outside.localId,b.ctx.applicationId]);
+  const attempt=await adminStore.createAttempt(foreignCtx,MP_OAUTH_REDIRECT_URI);
+  const claim=await adminStore.claimCallback(foreignCtx.applicationId,foreignCtx.environment,attempt.state);
+  await adminStore.receiveAuthorizationSubject(foreignCtx,claim.attemptId,b.grant.sellerId);
+  const gate=()=>q('SELECT * FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=?',[foreignCtx.applicationId,foreignCtx.environment]);
+  const occupied=await gate();
+  assert.deepEqual((await check()).blockers,['SELLER_CONFLICT','EXCHANGE_GATE','ACTIVE_ATTEMPT','BINDING_NOT_READY']);
+  assert.deepEqual(await gate(),occupied);
+  await q('UPDATE mp_oauth_exchange_gates SET deadline_at=UTC_TIMESTAMP(3) WHERE application_id=? AND environment=?',[foreignCtx.applicationId,foreignCtx.environment]);
+  const stranded=await gate();assert.ok((await check()).blockers.includes('EXCHANGE_GATE'));assert.deepEqual(await gate(),stranded);
+  await adminStore.failCallback(foreignCtx,claim.attemptId);
+  const evidence=()=>q('SELECT * FROM mp_oauth_operations WHERE local_id=? AND application_id=?',[outside.localId,foreignCtx.applicationId]);
+  const before=await evidence();
+  assert.deepEqual((await check()).blockers,['SELLER_CONFLICT','BINDING_NOT_READY']);
+  assert.deepEqual(await evidence(),before);
+  const unavailable=({getConnection:async()=>{throw new Error('fixture-db');}} as unknown) as Parameters<typeof inspectCommercialPreflight>[0];
+  assert.deepEqual(await inspectCommercialPreflight(unavailable,env),{status:'NO_GO',blockers:['DATABASE_UNAVAILABLE']});
+});
+
+test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar acceso y recuperación de la misma Order',async t=>{
+  t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
+  const b=await bookable(await fixture()),pilot=await bookable(await fixture());
+  selectPrivateRolloutFixture(t,pilot.localId);
+  const initial=supervised(b,{PET_FINANCIAL_PILOT_LOCAL_ID:String(pilot.localId),MP_DEPOSITS_CLIENT_ID:pilot.ctx.applicationId,
+    MP_DEPOSITS_CLIENT_SECRET:'fixture-pilot',MP_DEPOSITS_ENVIRONMENT:'test'});
+  const closed=await http(t,undefined,{...initial,PET_COMMERCIAL_SUPERVISED_ENABLED:'false'});
+  assert.equal((await closed.call(settingsPath,b.admin)).body.commercial,undefined);
+  assert.equal((await closed.call(`${oauth}/status`,b.admin)).status,403);
+  await closed.stop();
+
+  let grant=nextGrant(b.grant.sellerId),gets=0,creates=0,exchanges=0,refreshes=0,nextGet:()=>Promise<Response>;
+  let previousRefreshToken:string|undefined;
+  const provider=t.mock.fn<typeof fetch>(async(url,init)=>{
+    const target=new URL(String(url));
+    if(target.pathname==='/oauth/token'){
+      const input=JSON.parse(String(init?.body));
+      assert.equal(input.client_id,b.ctx.applicationId);assert.equal(input.test_token,'false');
+      if(input.grant_type==='refresh_token'){
+        assert.ok(previousRefreshToken);assert.equal(input.refresh_token,previousRefreshToken);refreshes++;
+      }else{
+        assert.equal(input.grant_type,'authorization_code');assert.equal(input.redirect_uri,MP_OAUTH_REDIRECT_URI);
+        assert.ok(input.code_verifier);exchanges++;
+      }
+      return Response.json({access_token:grant.accessToken,refresh_token:grant.refreshToken,user_id:grant.sellerId,
+        token_type:'Bearer',scope:'read write offline_access',expires_in:3600,live_mode:true});
+    }
+    if(target.pathname==='/users/me'){
+      assert.equal(new Headers(init?.headers).get('authorization'),`Bearer ${grant.accessToken}`);
+      return Response.json({id:grant.sellerId});
+    }
+    assert.ok(target.pathname.startsWith('/v1/orders'));
+    assert.equal(new Headers(init?.headers).get('authorization'),`Bearer ${grant.accessToken}`);
+    if(init?.method==='GET'){gets++;return nextGet();}
+    assert.equal(init?.method,'POST');creates++;
+    return Response.json(response(b,{id:JSON.parse(String(init?.body)).external_reference},{total_amount:amount}));
+  });
+  t.mock.method(globalThis,'fetch',provider);
+  const activeEnv={...initial,PET_COMMERCIAL_ADMISSION_ENABLED:'true',PET_COMMERCIAL_EXECUTION_ENABLED:'true'};
+  const api=await http(t,undefined,activeEnv);
+  assert.equal((await api.call(settingsPath,b.admin)).body.commercial.connection,'not_linked');
+  assert.equal((await api.call(`${oauth}/status`,pilot.admin)).status,200);
+  assert.equal((await api.call(`${oauth}/binding`,b.admin,'DELETE')).status,403);
+  assert.deepEqual([...api.ticks.keys()],[PET_HOLD_EXPIRATION_CRON,PET_FINANCIAL_RECONCILIATION_CRON]);
+  const reauth=async(client:typeof api)=>{
+    const started=await client.call(`${oauth}/start`,b.admin,'POST');assert.equal(started.status,200);
+    const authorization=new URL(started.body.authorizationUrl);
+    assert.equal(authorization.searchParams.get('code_challenge_method'),'S256');
+    const callback=await client.call(`${oauth}/callback?state=${authorization.searchParams.get('state')}&code=fixture-code`);
+    assert.equal(callback.status,303);
+    const redirected=new URL(callback.location!);assert.equal(redirected.searchParams.get('mp_oauth'),'confirmation');
+    const attemptId=Number(redirected.searchParams.get('attempt_id'));
+    assert.equal((await client.call(`${oauth}/confirm`,b.admin,'POST',{attemptId})).status,200);
+  };
+  const account=async()=>(await q(`SELECT a.id,b.id AS binding,a.credential_revision,a.credential_state,a.credentials_ciphertext
+    FROM mp_oauth_accounts a JOIN mp_oauth_bindings b ON b.account_id=a.id WHERE b.local_id=? AND a.application_id=?
+      AND a.environment='production'`,[b.localId,b.ctx.applicationId]))[0];
+  await reauth(api);
+  const first=await account();
+  assert.equal(first.credential_revision,1);
+  assert.deepEqual(await inspectCommercialPreflight(pool,initial),{status:'GO',blockers:[]});
+  await api.call(settingsPath,b.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount});
+  const offer=(await api.call(offerPath(b),b.token)).body;
+  const noBooking=async()=>{
+    assert.deepEqual(await api.post(b,{...b.selection,expectedOfferVersion:offer.offerVersion},randomUUID()),
+      {status:409,body:{error:'PET_DEPOSIT_NOT_READY'}});
+    assert.deepEqual(await q('SELECT id FROM turnos WHERE local_id=?',[b.localId]),[]);
+    assert.deepEqual(await q('SELECT id FROM pet_booking_operations WHERE local_id=?',[b.localId]),[]);
+  };
+  await q('UPDATE mp_oauth_accounts SET expires_at=UTC_TIMESTAMP(3) WHERE id=?',[first.id]);await noBooking();
+  await q("UPDATE mp_oauth_accounts SET expires_at=TIMESTAMPADD(HOUR,1,UTC_TIMESTAMP(3)),credential_state='review_required' WHERE id=?",[first.id]);await noBooking();
+  await q("UPDATE mp_oauth_accounts SET credential_state='ready',credentials_ciphertext='invalid' WHERE id=?",[first.id]);await noBooking();
+  await q('UPDATE mp_oauth_accounts SET credentials_ciphertext=? WHERE id=?',[first.credentials_ciphertext,first.id]);
+  await q("UPDATE mp_oauth_accounts SET seller_id='7712347' WHERE id=?",[first.id]);await noBooking();
+  await q('UPDATE mp_oauth_accounts SET seller_id=? WHERE id=?',[b.grant.sellerId,first.id]);
+  const key=randomUUID(),created=await api.post(b,{...b.selection,expectedOfferVersion:offer.offerVersion},key);
+  assert.equal(created.status,201);
+  const id=created.body.operationId as string,orderId=`ORD_${id}`,original=await state(b,{id});
+  assert.equal(original.checkout_state,'ready');
+  await api.stop();
+
+  const paused=await http(t,undefined,{...activeEnv,PET_COMMERCIAL_ADMISSION_ENABLED:'false'});
+  assert.equal((await webhook(paused,orderId,false,true)).status,401);
+  assert.equal((await webhook(paused,orderId,true)).status,503);
+  const tick=paused.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
+  const due=async()=>{
+    assert.equal((await webhook(paused,orderId,true,true)).status,200);
+    await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[id,b.localId]);
+  };
+  nextGet=async()=>Response.json({error:'invalid_token'},{status:403});
+  await due();await tick();assert.equal((await account()).credential_state,'ready');
+  nextGet=async()=>Response.json({error:'invalid_token'},{status:401});
+  await due();await tick();assert.equal((await account()).credential_state,'review_required');
+  assert.equal((await paused.call(settingsPath,b.admin)).body.commercial.connection,'reconnect_required');
+  assert.equal((await paused.post(b,b.selection,key)).body.operationId,id);
+  grant=nextGrant(b.grant.sellerId);await reauth(paused);
+  const recovered=await account();assert.equal(recovered.id,first.id);assert.equal(recovered.binding,first.binding);
+  assert.equal(recovered.credential_revision,2);assert.equal(recovered.credential_state,'ready');
+  let signalEntered!:()=>void,reply!: (response:Response)=>void;
+  const entered=new Promise<void>(resolve=>{signalEntered=resolve;});
+  const finish=new Promise<Response>(resolve=>{reply=resolve;});
+  nextGet=()=>{signalEntered();return finish;};
+  await due();const pending=tick();await entered;
+  try { grant=nextGrant(b.grant.sellerId);await reauth(paused); }
+  finally { reply(Response.json({error:'invalid_access_token'},{status:401}));await pending; }
+  assert.equal((await account()).credential_revision,3);assert.equal((await account()).credential_state,'ready');
+
+  const expireCredential=()=>q('UPDATE mp_oauth_accounts SET expires_at=UTC_TIMESTAMP(3) WHERE id=?',[first.id]);
+  previousRefreshToken=grant.refreshToken;grant=nextGrant(b.grant.sellerId);
+  await expireCredential();
+  assert.deepEqual(await paused.call(`${oauth}/refresh`,b.admin,'POST',{}),{status:200,body:{status:'renewed'}});
+  assert.equal((await account()).credential_revision,4);
+  previousRefreshToken=grant.refreshToken;grant=nextGrant(b.grant.sellerId);
+  await expireCredential();
+  nextGet=async()=>Response.json(response(b,{id},{total_amount:amount,status:'processed',status_detail:'accredited',total_paid_amount:amount,
+    transactions:{payments:[{id:'P1',status:'processed',status_detail:'accredited',amount,paid_amount:amount,currency:'ARS'}],refunds:[],chargebacks:[]}}));
+  await due();await tick();
+  assert.equal((await account()).credential_revision,5);
+  const settled=await state(b,{id});
+  assert.equal(settled.estado,'activo');assert.equal(settled.order_id,orderId);assert.equal(settled.accredited_amount,amount);
+  assert.deepEqual([settled.account_id,settled.binding_id,settled.seller_id,settled.expires_at],
+    [original.account_id,original.binding_id,original.seller_id,original.expires_at]);
+  assert.equal(gets,4);assert.equal(creates,1);assert.equal(exchanges,3);assert.equal(refreshes,2);
+});
 
 test('arranque cerrado: sin opt-in conserva legacy; scope explícito conserva contrato con ambos gates OFF',async t=>{
   t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey,PET_FINANCIAL_PILOT_LOCAL_ID:undefined});

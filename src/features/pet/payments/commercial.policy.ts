@@ -1,5 +1,8 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { readLocalOAuthMetadata } from '../../mercadopago/oauth/oauth.metadata';
+import { accountAAD } from '../../mercadopago/oauth/oauth.store';
+import { assertExclusiveOAuthSeller, type CommercialOAuthScope } from '../../mercadopago/oauth/oauth.rollout';
+import type { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { validId } from '../../mercadopago/oauth/oauth.types';
 import { historicalScopeIncludesLocal, isHistoricalRecoveryScope, PetFinancialConfigurationError, type HistoricalRecoveryScope } from './financial.policy';
 import { BookingOperationError } from './bookingOperation';
@@ -10,6 +13,7 @@ type Reader = Pick<PoolConnection, 'query'>;
 export function createCommercialPolicy(input: {
   history: HistoricalRecoveryScope; frontendOrigin: string;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
+  cipher: CredentialCipher; oauthScope?:CommercialOAuthScope;
 }) {
   if (!isHistoricalRecoveryScope(input.history)) throw new PetFinancialConfigurationError();
   const history = Object.freeze({...input.history});
@@ -33,16 +37,35 @@ export function createCommercialPolicy(input: {
     try {
       const metadata = await readLocalOAuthMetadata(reader, localId, history);
       const receiver = metadata.receiver;
-      const [exclusive] = receiver ? await reader.query<RowDataPacket[]>(`SELECT id FROM mp_oauth_bindings
-        WHERE id=? AND local_id=? AND account_id=? AND application_id=? AND environment=? AND disconnected_at IS NULL
-          AND NOT EXISTS (SELECT 1 FROM mp_oauth_bindings other WHERE other.account_id=? AND other.local_id<>?)`,
-      [receiver.bindingId,localId,receiver.accountId,history.applicationId,history.environment,receiver.accountId,localId]) : [[]];
-      const serviceAvailable = permits(localId) && metadata.metadataAvailable && exclusive.length === 1;
+      let usable=false;
+      if (receiver && metadata.metadataAvailable && permits(localId)) {
+        try {
+          const scope=input.oauthScope;
+          const [rows]=await reader.query<RowDataPacket[]>(`SELECT a.credentials_ciphertext FROM mp_oauth_bindings b
+            JOIN mp_oauth_accounts a ON a.id=b.account_id AND a.application_id=b.application_id AND a.environment=b.environment
+            JOIN locales l ON l.id=b.local_id
+            WHERE b.id=? AND b.local_id=? AND b.account_id=? AND b.application_id=? AND b.environment=? AND b.disconnected_at IS NULL
+              AND a.seller_id=? AND a.credential_state='ready' AND a.expires_at>UTC_TIMESTAMP(3)
+              ${scope?'AND l.slug=? AND l.business_type=\'PET_GROOMING\' AND l.activo=1':''}
+              AND NOT EXISTS (SELECT 1 FROM mp_oauth_bindings other WHERE other.account_id=a.id AND other.local_id<>b.local_id)`,
+          [receiver.bindingId,localId,receiver.accountId,history.applicationId,history.environment,scope?.sellerId??receiver.sellerId,
+            ...(scope?[scope.slug]:[])]);
+          if(rows.length===1) {
+            if(scope) await assertExclusiveOAuthSeller(reader,scope,receiver.sellerId,false);
+            const pair=JSON.parse(input.cipher.decrypt(rows[0].credentials_ciphertext,accountAAD(history,receiver.sellerId))) as Record<string,unknown>;
+            usable=typeof pair?.accessToken==='string'&&pair.accessToken.length>0&&pair.accessToken.length<=8192
+              &&!/[\s\x00-\x1f\x7f]/.test(pair.accessToken);
+          }
+        } catch {/* Linked but unusable; don't expose decryption or exclusivity details. */}
+      }
+      const serviceAvailable = permits(localId) && usable;
       const readiness: NonNullable<PetDepositSettings['depositReadiness']> = serviceAvailable ? 'ready'
-        : !metadata.linked ? 'not_linked' : !metadata.metadataAvailable || exclusive.length !== 1 ? 'credential_unavailable' : 'integration_unavailable';
+        : !metadata.linked ? 'not_linked' : !metadata.metadataAvailable || (permits(localId) && !usable) ? 'credential_unavailable' : 'integration_unavailable';
+      const credentialStatus=metadata.accountInReview && input.oauthScope ? 'reconnect_required'
+        : metadata.metadataAvailable && permits(localId) && !usable ? 'unknown_or_review' : metadata.credentialStatus;
       return { mpConfigured: metadata.linked, readiness, serviceAvailable, receiver: serviceAvailable ? receiver : null,
-        connection: !metadata.linked ? 'not_linked' as const : metadata.credentialStatus === 'reconnect_required'
-          ? 'reconnect_required' as const : 'linked' as const, credentialStatus: metadata.credentialStatus };
+        connection: !metadata.linked ? 'not_linked' as const : credentialStatus === 'reconnect_required'
+          ? 'reconnect_required' as const : 'linked' as const, credentialStatus };
     } catch {
       return { mpConfigured: false, readiness: 'integration_unavailable' as const, serviceAvailable: false, receiver: null,
         connection: 'unknown' as const, credentialStatus: 'unknown_or_review' as const };

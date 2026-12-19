@@ -1,8 +1,13 @@
 import type { Request, Response } from 'express';
+import type { RowDataPacket } from 'mysql2/promise';
 import { pool } from '../../../config/db';
-import { createMpOAuthRuntime, MpOAuthConfigurationError } from './oauth.service';
+import { createMpOAuthRuntime, createMpOAuthService, MpOAuthConfigurationError, type MpOAuthRuntimeConfig } from './oauth.service';
 import { MpOAuthError, OAuthUnlinkObligationsError, validId, type OAuthContext } from './oauth.types';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../../pet/shared/rolloutScope';
+import { createMpOAuthStore, stateHash } from './oauth.store';
+import { createMpOAuthProvider } from './oauth.provider';
+import type { CredentialCipher } from './credentialCipher';
+import type { CommercialOAuthScope } from './oauth.rollout';
 
 interface JwtContextRequest extends Request { user?: unknown; }
 type OAuthService = ReturnType<typeof createMpOAuthRuntime>['service'];
@@ -182,18 +187,37 @@ function sendFailure(res: Response, error: unknown) {
   return res.status(500).json({ error: 'No se pudo completar la vinculación de Mercado Pago.' });
 }
 
-export function createRuntimeMpOAuthController() {
+export function createRuntimeMpOAuthController(env:Readonly<Record<string,string|undefined>>=process.env, commercial?:{
+  scope:CommercialOAuthScope; config:MpOAuthRuntimeConfig; cipher:CredentialCipher; fetchImpl:typeof fetch;
+}) {
   let controller: ReturnType<typeof createMpOAuthController> | undefined;
+  const scoped = commercial && createMpOAuthController(createMpOAuthService(commercial.config,
+    createMpOAuthStore(pool,commercial.cipher,undefined,commercial.scope),
+    createMpOAuthProvider(commercial.fetchImpl,5000,{redirectUri:commercial.config.redirectUri})));
   const getController = () => {
-    controller ??= createMpOAuthController(runtimeService());
+    controller ??= createMpOAuthController(env===process.env ? runtimeService() : createMpOAuthRuntime(pool,env).service);
     return controller;
   };
   const forward = (name: keyof ReturnType<typeof createMpOAuthController>) => async (req: Request, res: Response) => {
     res.set('Cache-Control','no-store');
     try {
-      if(name!=='callback'){
+      if(name==='callback' && commercial && scoped){
+        res.set('Referrer-Policy','no-referrer');
+        let hash:Buffer|undefined;
+        if(typeof req.query.state==='string')try{hash=stateHash(req.query.state);}catch{/* existing controller handles malformed state */}
+        if(hash){
+          const {localId,applicationId,environment}=commercial.scope;
+          const [rows]=await pool.query<RowDataPacket[]>(`SELECT id FROM mp_oauth_attempts
+            WHERE local_id=? AND application_id=? AND environment=? AND state_hash=?`,[localId,applicationId,environment,hash]);
+          if(rows.length===1)return await scoped.callback(req,res);
+        }
+      }else if(name!=='callback'){
         const ctx=contextFromRequest(req as JwtContextRequest);
-        if(!ctx||!isPetRolloutLocal(await readPetRolloutLocal(pool,ctx.localId)))throw new MpOAuthError('NOT_AUTHORIZED');
+        if(ctx && commercial && scoped && ctx.localId===commercial.scope.localId){
+          if(name==='disconnect')throw new MpOAuthError('NOT_AUTHORIZED');
+          return await scoped[name](req as JwtContextRequest,res);
+        }
+        if(!ctx||!isPetRolloutLocal(await readPetRolloutLocal(pool,ctx.localId,env),env))throw new MpOAuthError('NOT_AUTHORIZED');
       }
       return await getController()[name](req as JwtContextRequest, res);
     }

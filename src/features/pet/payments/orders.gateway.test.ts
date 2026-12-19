@@ -446,6 +446,25 @@ test('account money metadata: exact balance tuple is audited without returning r
   assert.equal(body.capture_mode,'automatic');assert.equal(body.payer,undefined);assert.equal(body.transactions,undefined);
 });
 
+test('commercial access rejection: only an exact Orders 401 invalid token blocks the observed revision',async()=>{
+  const f=sample();
+  const cases:[string,()=>Promise<Response>,boolean,string][]=[
+    ['invalid_token',async()=>Response.json({error:'invalid_token'},{status:401}),true,'PET_ORDER_UNAVAILABLE'],
+    ['invalid_access_token',async()=>Response.json({error:'invalid_access_token'},{status:401}),true,'PET_ORDER_UNAVAILABLE'],
+    ['generic 401',async()=>Response.json({error:'other'},{status:401}),false,'PET_ORDER_UNAVAILABLE'],
+    ['403',async()=>Response.json({error:'invalid_token'},{status:403}),false,'PET_ORDER_UNAVAILABLE'],
+    ['500',async()=>Response.json({error:'invalid_token'},{status:500}),false,'PET_ORDER_UNAVAILABLE'],
+    ['timeout',()=>new Promise<Response>(()=>{}),false,'PET_ORDER_TIMEOUT'],
+    ['network',async()=>{throw new Error('fixture-network');},false,'PET_ORDER_UNAVAILABLE'],
+  ];
+  for(const [name,fetcher,expected,errorCode] of cases){
+    let rejected=0;
+    const gateway=createOrdersGateway(fetcher,20,undefined,undefined,{onAccessRejected:async()=>{rejected++;}});
+    await assert.rejects(gateway.get(f.credential,f.expected,f.row.id),code(errorCode),name);
+    assert.equal(rejected,expected?1:0,name);
+  }
+});
+
 test('account money metadata: absent, inactive, mismatched, duplicate or insufficient limits cannot use another available method',async()=>{
   const f=sample(),money={id:'account_money',payment_type_id:'account_money',status:'active',min_allowed_amount:'0.50',max_allowed_amount:'100.00'};
   const alternatives=[{id:'visa',payment_type_id:'credit_card',status:'active',min_allowed_amount:0,max_allowed_amount:1000}];

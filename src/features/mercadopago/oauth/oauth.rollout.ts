@@ -1,8 +1,19 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { isPetRolloutLocal, type PetRolloutLocal } from '../../pet/shared/rolloutScope';
-import { MpOAuthError, validMpId, type OAuthActorContext } from './oauth.types';
+import { MpOAuthError, validMpId, type MpEnvironment, type OAuthActorContext } from './oauth.types';
 
 export type OAuthRolloutEnvironment = Readonly<Record<string, string | undefined>>;
+export interface CommercialOAuthScope {
+  readonly localId: number;
+  readonly slug: string;
+  readonly applicationId: string;
+  readonly environment: MpEnvironment;
+  readonly sellerId: string;
+}
+
+export function isCommercialOAuthLocal(local: PetRolloutLocal | null | undefined, scope: CommercialOAuthScope): boolean {
+  return local?.id===scope.localId && local.slug===scope.slug && local.business_type==='PET_GROOMING';
+}
 
 export function assertOAuthRolloutLocal(local: PetRolloutLocal | null | undefined, env: OAuthRolloutEnvironment): void {
   if (!isPetRolloutLocal(local, env)) throw new MpOAuthError('NOT_AUTHORIZED');
@@ -13,7 +24,7 @@ export function assertOAuthRolloutLocal(local: PetRolloutLocal | null | undefine
  * History counts too: unlink does not make a remotely shared rotating credential exclusive.
  * OAuth authorization is independent of the financial manifest and money flags.
  * Only pre-exchange admission may discover a seller; credential consumers require one. */
-export async function assertExclusiveOAuthSeller(connection: PoolConnection, ctx: OAuthActorContext,
+export async function assertExclusiveOAuthSeller(connection: Pick<PoolConnection,'query'>, ctx: Pick<OAuthActorContext,'localId'|'applicationId'|'environment'>,
   sellerId?: string, locking=true, allowDiscovery=false): Promise<string|undefined> {
   const lock=locking?'FOR SHARE':'';
   const [history] = await connection.query<RowDataPacket[]>(`SELECT a.seller_id FROM mp_oauth_bindings b

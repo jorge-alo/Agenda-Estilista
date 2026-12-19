@@ -6,11 +6,12 @@ import { requirePetBusiness } from '../../../middlewares/requirePetBusiness';
 import type { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service';
 import { impactForAccount } from '../../mercadopago/oauth/oauth.store';
+import { assertExclusiveOAuthSeller, type CommercialOAuthScope } from '../../mercadopago/oauth/oauth.rollout';
 import { createCommercialPublicBookingRouter } from '../publicBooking/publicBooking.routes';
 import { createPetDepositSettingsRouter } from './settings.routes';
 import { createCommercialPolicy, type CommercialBooking } from './commercial.policy';
 import { financialScopeFilter, historicalRecoveryScope, PetFinancialConfigurationError, type HistoricalRecoveryScope } from './financial.policy';
-import { createFinancialCredentialResolver } from './credentials';
+import { commercialAccessRejection, createFinancialCredentialResolver } from './credentials';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createPetOrderDispatcher, type CommercialDispatchAuthority } from './orders.dispatch';
 import { buildCommercialOrderPayload, createOrdersGateway, orderPayloadHash, OrdersGatewayError } from './orders.gateway';
@@ -20,8 +21,9 @@ export function createPetCommercialRuntime(input: {
   config: MpOAuthRuntimeConfig; cipher: CredentialCipher; fetchImpl: typeof fetch;
   history?: HistoricalRecoveryScope;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
+  oauthScope?:CommercialOAuthScope;
 }) {
-  const {cipher,fetchImpl} = input;
+  const {cipher,fetchImpl,oauthScope} = input;
   const config = Object.freeze({...input.config});
   const history = input.history ?? historicalRecoveryScope(config.clientId,config.environment);
   if (history.applicationId!==config.clientId || history.environment!==config.environment) throw new PetFinancialConfigurationError();
@@ -48,6 +50,7 @@ export function createPetCommercialRuntime(input: {
       WHERE o.id=? AND o.local_id=? AND o.application_id=? AND o.environment=? AND o.deposit_required=1
         AND o.currency='ARS' AND o.external_reference=o.id AND o.expires_at>UTC_TIMESTAMP(3)
         AND l.business_type='PET_GROOMING' AND l.activo=1 AND l.pet_deposit_enabled=1 AND l.pet_deposit_amount=o.amount
+        ${oauthScope?'AND l.slug=? AND a.seller_id=?':''}
         AND a.credential_state='ready' AND a.expires_at>UTC_TIMESTAMP(3)
         AND LOCATE(' read ',CONCAT(' ',a.scopes,' '))>0 AND LOCATE(' write ',CONCAT(' ',a.scopes,' '))>0
         AND LOCATE(' offline_access ',CONCAT(' ',a.scopes,' '))>0
@@ -59,24 +62,25 @@ export function createPetCommercialRuntime(input: {
         AND ${phase==='prepared'?"o.create_admitted_at IS NULL AND o.checkout_state='prepared' AND o.claim_id IS NULL"
           :"o.create_admitted_at IS NOT NULL AND o.checkout_state='dispatched' AND o.claim_action='create' AND o.claim_id IS NOT NULL AND o.claim_expires_at>UTC_TIMESTAMP(3)"}
         ${identity}${credential?' AND a.credential_revision=?':''}${phase==='sending'?' AND o.credential_revision_used=?':''}`,
-    [id,localId,history.applicationId,history.environment,...values,...(credential?[credential.credentialRevision]:[]),
+    [id,localId,history.applicationId,history.environment,...(oauthScope?[oauthScope.slug,oauthScope.sellerId]:[]),...values,...(credential?[credential.credentialRevision]:[]),
       ...(phase==='sending'?[credential?.credentialRevision??-1]:[])]);
     if (rows.length!==1) return false;
     const row=rows[0];
     try {
+      if(oauthScope)await assertExclusiveOAuthSeller(reader,oauthScope,oauthScope.sellerId,false);
       const payload=buildCommercialOrderPayload({operationId:id,amount:row.amount,slug:row.slug,frontendOrigin:policy.frontendOrigin});
       return row.order_payload===payload&&Buffer.isBuffer(row.order_payload_hash)&&row.order_payload_hash.equals(orderPayloadHash(payload));
     } catch { return false; }
   };
   const resolver = createFinancialCredentialResolver(db,cipher,config,{
     exchangeAuthorizationCode: async () => { throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE'); },
-  },()=>true,(localId,id)=>authorize(db,localId,id,'prepared'));
+  },()=>true,(localId,id)=>authorize(db,localId,id,'prepared'),undefined,undefined,oauthScope);
   const diagnostics = createFinancialDiagnostics(db);
   const gateway = createOrdersGateway(fetchImpl,5000,async credential=>{
     if (!await authorize(db,credential.localId,credential.operationId,'sending',credential)) {
       throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
     }
-  },diagnostics,{payloadProfile:'commercial'});
+  },diagnostics,{payloadProfile:'commercial',onAccessRejected:oauthScope&&commercialAccessRejection(db,oauthScope)});
   const dispatcher = createPetOrderDispatcher(db,resolver,gateway,()=>true,diagnostics,undefined,authorize);
   const commercial: CommercialBooking = Object.freeze({policy, dispatchNew:(localId:number,id:string)=>
     policy.permits(localId) ? dispatcher.dispatchCreation(localId,id) : Promise.resolve({status:'disabled'})});

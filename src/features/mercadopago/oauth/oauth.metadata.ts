@@ -26,5 +26,6 @@ export async function readLocalOAuthMetadata(connection:Pick<PoolConnection,'que
     : row.credential_state !== 'ready' || typeof row.scopes !== 'string'
       || !['read','write','offline_access'].every(value=>row.scopes.split(' ').includes(value)) ? 'unknown_or_review'
     : row.unexpired === 1 ? 'usable' : row.unexpired === 0 ? 'expired_refresh_candidate' : 'unknown_or_review';
-  return {receiver,linked:rows.length===1,credentialStatus,metadataAvailable:credentialStatus==='usable'};
+  return {receiver,linked:rows.length===1,credentialStatus,metadataAvailable:credentialStatus==='usable',
+    accountInReview:Boolean(receiver && row.affected===0 && row.credential_state==='review_required')};
 }

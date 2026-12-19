@@ -20,7 +20,6 @@ import suscripcionRouter from "./features/suscripcion/suscripcion.routes";
 import { mountPetBackend } from './features/pet/pet.bootstrap';
 import publicLocalRouter from "./features/publicLocal/publicLocal.routes";
 import { sanitizedErrorMiddleware } from "./middlewares/sanitizedError.middleware";
-import { mpOAuthRouter } from "./features/mercadopago/oauth/oauth.routes";
 import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./features/pet/recordatorios/recordatorios.scheduler";
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
 import { inspectLocalOAuthConfiguration,shouldReportLocalOAuth } from './features/mercadopago/oauth/oauth.config';
@@ -74,7 +73,6 @@ app.use("/api/configuracion", routerConfiguracion);
 app.use("/api/pagos", pagosRouter);
 app.use('/api/suscripcion', suscripcionRouter); 
 const pet = mountPetBackend(app);
-app.use("/api/mercadopago/oauth", mpOAuthRouter);
 
 // Keep Express' default 404 behavior; sanitize only errors passed through next(err).
 app.use(sanitizedErrorMiddleware);

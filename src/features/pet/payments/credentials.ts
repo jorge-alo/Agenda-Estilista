@@ -1,11 +1,11 @@
-import type { Pool } from 'mysql2/promise';
+import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import type { MpOAuthProvider } from '../../mercadopago/oauth/oauth.provider';
 import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service';
 import { createFinancialOAuthStore, type HistoricalFinancialOrigin } from '../../mercadopago/oauth/oauth.store';
 import { executeOAuthRefresh } from '../../mercadopago/oauth/oauth.refresh-flow';
 import { MpOAuthError, validId, validMpId, type FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
-import type { OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
+import { isCommercialOAuthLocal, type CommercialOAuthScope, type OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
 import { FinancialCredential } from './financialCredential';
 
 export { FinancialCredential } from './financialCredential';
@@ -17,13 +17,13 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
   config: MpOAuthRuntimeConfig, provider: MpOAuthProvider | ((localId: number, operationId: string) => MpOAuthProvider),
   creationReady: () => boolean = () => false,
   authorize: (localId: number, operationId: string) => Promise<boolean> = async () => true,
-   rolloutEnv?: OAuthRolloutEnvironment, historicalOrigin?: HistoricalFinancialOrigin) {
+   rolloutEnv?: OAuthRolloutEnvironment, historicalOrigin?: HistoricalFinancialOrigin, commercial?:CommercialOAuthScope) {
   async function resolve(localId: number, operationId: string, purpose: FinancialOAuthContext['purpose'],allowRefresh=true): Promise<CredentialResolution> {
     if (purpose === 'creation' && !creationReady()) return { available: false, code: 'PET_INTEGRATION_UNAVAILABLE' };
     try {
       if (!await authorize(localId, operationId)) throw new MpOAuthError('CREDENTIAL_UNAVAILABLE');
       const store = createFinancialOAuthStore(db, cipher,
-        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose, rolloutEnv, historicalOrigin);
+        { applicationId: config.clientId, environment: config.environment }, localId, operationId, purpose, rolloutEnv, historicalOrigin, commercial);
       let access = await store.readUsableAccess(allowRefresh?300:0);
       if (!access) {
         if(!allowRefresh)return {available:false,code:'PET_MP_CREDENTIAL_UNAVAILABLE'};
@@ -53,3 +53,32 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
     resolveForInspection:(localId:number,operationId:string)=>resolve(localId,operationId,'reconciliation',false) };
 }
 export type FinancialCredentialResolver = ReturnType<typeof createFinancialCredentialResolver>;
+
+/** Orders can reject a live access token before its local expiry. Only the observed revision is affected. */
+export function commercialAccessRejection(db:Pick<Pool,'getConnection'>,scope:CommercialOAuthScope) {
+  return async (credential:FinancialCredential):Promise<void> => {
+    const {localId,applicationId,environment,sellerId}=scope;
+    if(credential.localId!==localId||credential.applicationId!==applicationId||credential.environment!==environment
+      ||credential.sellerId!==sellerId) return;
+    const connection=await db.getConnection();
+    try {
+      await connection.beginTransaction();
+      const [locals]=await connection.query<(RowDataPacket & {id:number;slug:string;business_type:string})[]>(
+        'SELECT id,slug,business_type FROM locales WHERE id=? FOR UPDATE',[localId]);
+      if(isCommercialOAuthLocal(locals[0],scope))await connection.query(`UPDATE mp_oauth_accounts a
+        JOIN mp_oauth_bindings b ON b.account_id=a.id AND b.application_id=a.application_id AND b.environment=a.environment
+        JOIN pet_booking_operations o ON o.local_id=b.local_id AND o.binding_id=b.id AND o.account_id=a.id
+          AND o.application_id=a.application_id AND o.environment=a.environment AND o.seller_id=a.seller_id
+        SET a.credential_state='review_required'
+        WHERE o.id=? AND o.deposit_required=1 AND o.create_admitted_at IS NOT NULL
+          AND b.id=? AND b.local_id=? AND a.id=? AND a.application_id=? AND a.environment=? AND a.seller_id=?
+          AND a.credential_revision=? AND a.credential_state='ready'
+          AND NOT EXISTS (SELECT 1 FROM mp_oauth_bindings other WHERE other.account_id=a.id AND other.local_id<>b.local_id)`,
+      [credential.operationId,credential.bindingId,localId,credential.accountId,applicationId,environment,sellerId,credential.credentialRevision]);
+      await connection.commit();
+    } catch {
+      try { await connection.rollback(); } catch {/* sanitized */}
+      throw new MpOAuthError('PERSISTENCE_UNAVAILABLE');
+    } finally { connection.release(); }
+  };
+}

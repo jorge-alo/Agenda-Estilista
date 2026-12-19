@@ -457,7 +457,8 @@ function validatePayload(expected: OrderExpectation, allowLocalTestPayload: bool
 /** Explicit injected transport, fixed API origin, no import-time calls and no retry loop. */
 export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_TIMEOUT_MS,
   beforeRequest?: (credential: FinancialCredential) => Promise<void>, diagnostics?:FinancialDiagnostics,
-   options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot'|'commercial'; observeAccreditedMethod?:boolean } = {}) {
+   options: { allowLocalTestPayload?: boolean; payloadProfile?:'production_pilot'|'commercial'; observeAccreditedMethod?:boolean;
+     onAccessRejected?:(credential:FinancialCredential)=>Promise<void> } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > ORDERS_TIMEOUT_MS) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
   async function execute<T>(credential:FinancialCredential,kind:AttemptKind,work:(attempt:FinancialAttempt|undefined,facts:Record<string,unknown>)=>Promise<T>,reserved?:FinancialAttempt):Promise<T>{
     await beforeRequest?.(credential);
@@ -518,7 +519,15 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
         }
         throw error;
       }
-      if(!response.ok){Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});throw httpError();}
+      if(!response.ok){
+        Object.assign(facts,providerDiagnostic(parsed),{outcome:'http_error'});
+        const error=parsed && typeof parsed==='object' && !Array.isArray(parsed) ? (parsed as Record<string,unknown>).error : undefined;
+        if(resource==='orders' && response.status===401 && (error==='invalid_token'||error==='invalid_access_token') && options.onAccessRejected){
+          await options.onAccessRejected(credential);
+          throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
+        }
+        throw httpError();
+      }
       // Quarantined hint only. It is NOT used for association or money unless the complete parser succeeds.
       if(parsed&&typeof parsed==='object'&&!Array.isArray(parsed))facts.candidateOrderId=(parsed as Record<string,unknown>).id;
       return parsed;
