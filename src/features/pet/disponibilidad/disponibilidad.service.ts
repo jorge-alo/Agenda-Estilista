@@ -2,7 +2,7 @@ import type { Pool, PoolConnection, RowDataPacket } from "mysql2/promise";
 import { pool } from "../../../config/db";
 import { calcularDuracionTotal, calcularSlotsDisponibles, horaAMinutos, minutosAHora } from "./disponibilidad.engine";
 import type { AvailabilityBlock, AvailableInterval, HighDemandInput, HighDemandInterval, HighDemandSettings, MinuteInterval, OccupiedInterval } from "./disponibilidad.types";
-import { assertPetHoldIntegrity, historicalHoldMarker, readPetHoldClock } from "../payments/holds";
+import { AGENDA_HOLD, assertPetHoldIntegrity, readPetHoldClock } from "../payments/holds";
 import { isHistoricalRecoveryScope, type HistoricalRecoveryScope } from '../payments/financial.policy';
 import { isPetRolloutLocal, readPetRolloutLocal, type PetRolloutLocal } from '../shared/rolloutScope';
 
@@ -89,7 +89,7 @@ interface BloqueoRow extends RowDataPacket {
 }
 
 interface TurnoPetRow extends RowDataPacket {
-  historical_hold?: number;
+  agenda_hold?: number;
   mascota_id: number;
   hora: string;
   hora_fin: string | null;
@@ -206,24 +206,23 @@ async function obtenerBloqueos(reader: SqlReader, localId: number, fecha: string
   });
 }
 
-function availabilityHoldFilter(clock:string|null,history?:HistoricalRecoveryScope){
+function availabilityHoldFilter(clock:string|null,commercialAgenda:boolean){
   if(clock===null)return {sql:'',values:[] as string[]};
-  const marker=history&&historicalHoldMarker(history,'turnos');
-  return {sql:` AND (estado<>'pendiente_pago' OR ${marker?`NOT (${marker.sql}) OR `:''}pet_deposit_expires_at>CAST(? AS DATETIME(3)))`,
-    values:[...(marker?.values??[]),clock]};
+  return {sql:` AND (estado<>'pendiente_pago' OR ${commercialAgenda?`NOT (${AGENDA_HOLD}) OR `:''}pet_deposit_expires_at>CAST(? AS DATETIME(3)))`,
+     values:[clock]};
 }
 
 async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: string, holdClock: string | null, excludeTurnoId?: number,
-  history?:HistoricalRecoveryScope): Promise<{
+  commercialAgenda = false): Promise<{
   occupiedIntervals: OccupiedInterval[];
   highDemandIntervals: HighDemandInterval[];
   highDemandCount: number;
 }> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const filter=availabilityHoldFilter(holdClock,history),marker=history&&historicalHoldMarker(history,'turnos');
-  const values: (string | number)[] = [...(marker?.values??[]),localId, fecha, ...filter.values, ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
+  const filter=availabilityHoldFilter(holdClock,commercialAgenda);
+  const values: (string | number)[] = [localId, fecha, ...filter.values, ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
   const [rows] = await reader.query<TurnoPetRow[]>(
-    `SELECT mascota_id, hora, hora_fin, estado, alta_exigencia_snapshot${marker?`, (${marker.sql}) AS historical_hold`:''}
+    `SELECT mascota_id, hora, hora_fin, estado, alta_exigencia_snapshot${commercialAgenda?`, (${AGENDA_HOLD}) AS agenda_hold`:''}
      FROM turnos
      WHERE local_id = ? AND fecha = ? AND mascota_id IS NOT NULL
          ${filter.sql}${exclusion}`,
@@ -244,7 +243,7 @@ async function obtenerTurnosPet(reader: SqlReader, localId: number, fecha: strin
 
     // The schema requires hora_fin for every PET row. Keep a runtime guard for legacy/corrupt rows.
     const interval = intervaloDb(row.hora, row.hora_fin, `turnos PET[${index}]`);
-    if (row.estado === "activo" || (holdClock !== null && row.estado === "pendiente_pago"&&(!history||row.historical_hold===1))) {
+    if (row.estado === "activo" || (holdClock !== null && row.estado === "pendiente_pago"&&(!commercialAgenda||row.agenda_hold===1))) {
       occupiedIntervals.push({ ...interval, mascotaId: numeroEnteroPositivo(row.mascota_id, "turnos.mascota_id"),
         isHighDemand: row.alta_exigencia_snapshot === 1 });
     }
@@ -295,10 +294,10 @@ async function obtenerVecinosHighDemand(
   fecha: string,
   holdClock: string | null,
   excludeTurnoId?: number,
-  history?:HistoricalRecoveryScope,
+  commercialAgenda = false,
 ): Promise<HighDemandInterval[]> {
   const exclusion = excludeTurnoId === undefined ? "" : " AND id <> ?";
-  const holdFilter=availabilityHoldFilter(holdClock,history);
+  const holdFilter=availabilityHoldFilter(holdClock,commercialAgenda);
   const values: (string | number)[] = [fecha, localId, ...holdFilter.values, fecha,
     ...(excludeTurnoId === undefined ? [] : [excludeTurnoId])];
   const columnas = `hora, hora_fin, estado, DATEDIFF(fecha, ?) AS day_offset`;
@@ -389,7 +388,8 @@ export async function prepararSlotsPorContexto(
   const diaSemana = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
   const schedules = await obtenerHorarios(reader, localId, diaSemana);
   const blocks = await obtenerBloqueos(reader, localId, input.fecha);
-  const turns = await obtenerTurnosPet(reader, localId, input.fecha, holdClock, input.excludeTurnoId,scoped?input.history:undefined);
+  const commercialAgenda = scoped && input.history !== undefined;
+  const turns = await obtenerTurnosPet(reader, localId, input.fecha, holdClock, input.excludeTurnoId,commercialAgenda);
 
   const minimumStartMinutes = input.fecha === temporal.fecha ? temporal.minimumStartMinutes : null;
   if (minimumStartMinutes !== null && minimumStartMinutes >= 1440) return [];
@@ -399,7 +399,7 @@ export async function prepararSlotsPorContexto(
     highDemand = { isHighDemand: false, settings: null };
   } else if (input.settings?.rule === "MIN_GAP") {
     // Only MIN_GAP needs the cross-date axis; MAX_PER_DAY keeps counting the candidate day alone.
-    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, holdClock, input.excludeTurnoId,scoped?input.history:undefined);
+    const vecinos = await obtenerVecinosHighDemand(reader, localId, input.fecha, holdClock, input.excludeTurnoId,commercialAgenda);
     highDemand = {
       isHighDemand: true,
       settings: input.settings,
@@ -500,8 +500,9 @@ export async function prepararDisponibilidad(
 export async function obtenerDisponibilidad(
   localId: number,
   consulta: ConsultaDisponibilidadPet,
+  history?: HistoricalRecoveryScope,
 ): Promise<RespuestaDisponibilidadPet> {
   // GET is only a snapshot; POST reuses the preparation with its locked connection.
-  const result = await prepararDisponibilidad(pool, localId, consulta);
+  const result = await prepararDisponibilidad(pool, localId, consulta, {history});
   return { fecha: consulta.fecha, duracionMinutos: result.duracionMinutos, slots: formatearSlots(result.slots) };
 }

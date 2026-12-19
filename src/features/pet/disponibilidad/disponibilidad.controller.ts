@@ -3,6 +3,7 @@ import type { AuthRequest } from "../../../middlewares/auth.middleware";
 import { DisponibilidadPetError, obtenerDisponibilidad } from "./disponibilidad.service";
 import type { ConsultaDisponibilidadPet } from "./disponibilidad.service";
 import { fechaPetValida } from "./disponibilidad.types";
+import type { HistoricalRecoveryScope } from '../payments/financial.policy';
 
 const INT_MAX = 2147483647;
 const QUERY_KEYS = new Set(["mascotaId", "servicioId", "fecha", "extraIds"]);
@@ -51,11 +52,11 @@ function localDelJwt(req: AuthRequest): number {
   return localId;
 }
 
-export async function obtener(req: AuthRequest, res: Response) {
+export async function obtener(req: AuthRequest, res: Response, history?:HistoricalRecoveryScope) {
   try {
     const localId = localDelJwt(req);
     const consulta = parsearQuery(req.query);
-    return res.json(await obtenerDisponibilidad(localId, consulta));
+    return res.json(await obtenerDisponibilidad(localId, consulta, history));
   } catch (error: unknown) {
     if (error instanceof DisponibilidadPetError) {
       const message = error.status >= 500 ? "Error calculando disponibilidad PET" : error.message;

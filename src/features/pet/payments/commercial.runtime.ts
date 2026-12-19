@@ -9,7 +9,7 @@ import { impactForAccount } from '../../mercadopago/oauth/oauth.store';
 import { createCommercialPublicBookingRouter } from '../publicBooking/publicBooking.routes';
 import { createPetDepositSettingsRouter } from './settings.routes';
 import { createCommercialPolicy, type CommercialBooking } from './commercial.policy';
-import { financialScopeFilter, historicalRecoveryScope } from './financial.policy';
+import { financialScopeFilter, historicalRecoveryScope, PetFinancialConfigurationError, type HistoricalRecoveryScope } from './financial.policy';
 import { createFinancialCredentialResolver } from './credentials';
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createPetOrderDispatcher, type CommercialDispatchAuthority } from './orders.dispatch';
@@ -18,11 +18,13 @@ import { buildCommercialOrderPayload, createOrdersGateway, orderPayloadHash, Ord
 /** Explicit composition only. Neither bootstrap nor an environment profile selects it. */
 export function createPetCommercialRuntime(input: {
   config: MpOAuthRuntimeConfig; cipher: CredentialCipher; fetchImpl: typeof fetch;
+  history?: HistoricalRecoveryScope;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
 }) {
   const {cipher,fetchImpl} = input;
   const config = Object.freeze({...input.config});
-  const history = historicalRecoveryScope(config.clientId,config.environment);
+  const history = input.history ?? historicalRecoveryScope(config.clientId,config.environment);
+  if (history.applicationId!==config.clientId || history.environment!==config.environment) throw new PetFinancialConfigurationError();
   const policy = createCommercialPolicy({...input, history, frontendOrigin:config.frontendUrl});
   const historical = financialScopeFilter(history);
   const authorize: CommercialDispatchAuthority = async (reader,localId,id,phase,credential) => {
@@ -81,5 +83,5 @@ export function createPetCommercialRuntime(input: {
   const settingsRouter=Router();
   settingsRouter.use('/payments/settings',authMiddleware,requirePetBusiness);
   settingsRouter.use(createPetDepositSettingsRouter(policy));
-  return { publicBookingRouter:createCommercialPublicBookingRouter(commercial), settingsRouter };
+  return { commercial, publicBookingRouter:createCommercialPublicBookingRouter(commercial), settingsRouter };
 }

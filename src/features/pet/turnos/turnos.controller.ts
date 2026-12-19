@@ -3,16 +3,17 @@ import type { AuthRequest } from "../../../middlewares/auth.middleware";
 import { DisponibilidadPetError } from "../disponibilidad/disponibilidad.service";
 import { cancelarTurnoPet, completarTurnoPet, crearTurnoPet, listarTurnosPetAdmin, obtenerDisponibilidadReprogramarTurnoPet, reprogramarTurnoPet } from "./turnos.service";
 import { fechaPetValida } from "../disponibilidad/disponibilidad.types";
+import type { HistoricalRecoveryScope } from '../payments/financial.policy';
 import { TurnoPetError, validarCrearTurnoPet, validarReprogramarTurnoPet, type ConsultaListadoTurnosPet } from "./turnos.types";
 
-export async function crear(req: AuthRequest, res: Response) {
+export async function crear(req: AuthRequest, res: Response, history?:HistoricalRecoveryScope) {
   try {
     const localId: unknown = req.user?.localId;
     if (typeof localId !== "number" || !Number.isInteger(localId) || localId < 1 || localId > 2147483647) {
       return res.status(401).json({ error: "No autorizado" });
     }
     const payload = validarCrearTurnoPet(req.body);
-    return res.status(201).json(await crearTurnoPet(localId, payload));
+    return res.status(201).json(await crearTurnoPet(localId, payload, history));
   } catch (error: unknown) {
     if (error instanceof TurnoPetError || error instanceof DisponibilidadPetError) {
       return res.status(error.status).json({
@@ -24,7 +25,7 @@ export async function crear(req: AuthRequest, res: Response) {
   }
 }
 
-export async function reprogramar(req: AuthRequest, res: Response) {
+export async function reprogramar(req: AuthRequest, res: Response, history?:HistoricalRecoveryScope) {
   try {
     const localId: unknown = req.user?.localId;
     if (typeof localId !== "number" || !Number.isInteger(localId) || localId < 1 || localId > 2147483647) {
@@ -39,7 +40,7 @@ export async function reprogramar(req: AuthRequest, res: Response) {
       throw new TurnoPetError(400, "PET_TURNO_INVALID_ID", "ID de turno inválido");
     }
     const payload = validarReprogramarTurnoPet(req.body);
-    return res.status(200).json(await reprogramarTurnoPet(localId, turnoId, payload));
+    return res.status(200).json(await reprogramarTurnoPet(localId, turnoId, payload, history));
   } catch (error: unknown) {
     if (error instanceof TurnoPetError || error instanceof DisponibilidadPetError) {
       return res.status(error.status).json({
@@ -79,8 +80,8 @@ async function cambiarEstadoPet(req: AuthRequest, res: Response, operation: Camb
   }
 }
 
-export async function cancelar(req: AuthRequest, res: Response) {
-  return cambiarEstadoPet(req, res, cancelarTurnoPet);
+export async function cancelar(req: AuthRequest, res: Response, history?:HistoricalRecoveryScope) {
+  return cambiarEstadoPet(req, res, (localId,id)=>cancelarTurnoPet(localId,id,history));
 }
 
 export async function completar(req: AuthRequest, res: Response) {
@@ -122,7 +123,7 @@ export async function listar(req: AuthRequest, res: Response) {
   }
 }
 
-export async function disponibilidadReprogramacion(req: AuthRequest, res: Response) {
+export async function disponibilidadReprogramacion(req: AuthRequest, res: Response, history?:HistoricalRecoveryScope) {
   try {
     const localId: unknown = req.user?.localId;
     if (typeof localId !== "number" || !Number.isInteger(localId) || localId < 1 || localId > 2147483647) {
@@ -143,7 +144,7 @@ export async function disponibilidadReprogramacion(req: AuthRequest, res: Respon
       || !fechaPetValida(query.fecha)) {
       throw new TurnoPetError(400, "PET_TURNOS_INVALID_QUERY", "Se requiere una fecha YYYY-MM-DD válida");
     }
-    return res.json(await obtenerDisponibilidadReprogramarTurnoPet(localId, turnoId, query.fecha));
+    return res.json(await obtenerDisponibilidadReprogramarTurnoPet(localId, turnoId, query.fecha, history));
   } catch (error: unknown) {
     if (error instanceof TurnoPetError || error instanceof DisponibilidadPetError) {
       return res.status(error.status).json({

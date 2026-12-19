@@ -2,7 +2,7 @@ import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { pool } from '../../../config/db';
 import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
-import { resolvePetFinancialPolicy, financialScopeFilter, bookingHistoryFilter, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
+import { resolvePetFinancialPolicy, financialScopeFilter, bookingHistoryFilter, historicalScopeIncludesLocal, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
 import { preserveJournalRetryAfter, prioritizeReconcile, reconcileError } from './orders.schedule';
 
 export class PaymentOperationError extends Error {
@@ -120,7 +120,7 @@ async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:Poo
   try{
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
     const [local]=await connection.query<RowDataPacket[]>(`SELECT id,slug,business_type FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
-    if(local.length!==1||(history?!isHistoricalRecoveryScope(history)
+    if(local.length!==1||(history?!historicalScopeIncludesLocal(history,actor.localId)
       :!isPetRolloutLocal(local[0] as RowDataPacket & {id:number;slug:string;business_type:string})))throw notFound();
     const [user]=await connection.query<RowDataPacket[]>("SELECT id FROM usuarios WHERE id=? AND local_id=? AND rol='admin' AND activo=1 FOR SHARE",[actor.userId,actor.localId]);
     if(local.length!==1||user.length!==1)throw new PaymentOperationError(403,'FORBIDDEN');
@@ -198,8 +198,8 @@ export async function requestPaymentReconciliation(actor:PaymentActor,value:unkn
     let executionScope:FinancialOperationScope|undefined;
     if(continuity){
       const configured=continuity.executionScope;
-      if(isHistoricalRecoveryScope(configured)&&configured.applicationId===history?.applicationId
-        &&configured.environment===history.environment)executionScope=configured;
+       if(isHistoricalRecoveryScope(configured)&&configured.applicationId===history?.applicationId
+         &&configured.environment===history.environment&&configured.recoveryLocalId===history.recoveryLocalId)executionScope=configured;
     } else try { const policy=resolvePetFinancialPolicy(process.env);
       if(policy.profile==='production_pilot'&&policy.executionEnabled&&policy.scope.local?.localId===actor.localId)executionScope=policy.scope;
     } catch { /* Missing/invalid configuration never writes queue work. */ }

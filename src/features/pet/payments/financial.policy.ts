@@ -20,6 +20,7 @@ export interface FinancialOperationScope {
 }
 export interface HistoricalRecoveryScope extends FinancialOperationScope {
   readonly historicalRecovery: true;
+  readonly recoveryLocalId?: number;
   readonly local?: never;
   readonly pilot?: never;
 }
@@ -30,15 +31,26 @@ export function historicalRecoveryScope(applicationId: string, environment: MpEn
 }
 export function isHistoricalRecoveryScope(scope: FinancialOperationScope | undefined): scope is HistoricalRecoveryScope {
   return scope?.historicalRecovery === true && !scope.local && !scope.pilot
-    && validMpId(scope.applicationId) && ['test','production'].includes(scope.environment);
+    && validMpId(scope.applicationId) && ['test','production'].includes(scope.environment)
+    && (!('recoveryLocalId' in scope) || validId(scope.recoveryLocalId));
+}
+export function localHistoricalRecoveryScope(applicationId: string, environment: MpEnvironment, localId: number) {
+  if (!validId(localId)) throw new PetFinancialConfigurationError();
+  return Object.freeze({ ...historicalRecoveryScope(applicationId, environment), recoveryLocalId: localId });
+}
+export function historicalScopeIncludesLocal(scope: HistoricalRecoveryScope, localId: unknown): boolean {
+  return validId(localId) && isHistoricalRecoveryScope(scope)
+    && (scope.recoveryLocalId === undefined || scope.recoveryLocalId === localId);
 }
 /** Local history does not require a usable or exclusive credential. Free rows have no provider tuple. */
 export function bookingHistoryFilter(scope: HistoricalRecoveryScope | undefined, alias: 'o' | ''='o', includeFree=false) {
-  if (!scope) return {sql:'1=1',values:[] as string[]};
-  if (!isHistoricalRecoveryScope(scope)) return {sql:'1=0',values:[] as string[]};
+  if (!scope) return {sql:'1=1',values:[] as (string|number)[]};
+  if (!isHistoricalRecoveryScope(scope)) return {sql:'1=0',values:[] as (string|number)[]};
   const p=alias?`${alias}.`:'';
   const provider=`${p}application_id=? AND ${p}environment=?`;
-  return {sql:includeFree?`(${p}deposit_required=0 OR (${provider}))`:provider,values:[scope.applicationId,scope.environment]};
+  const rows=includeFree?`(${p}deposit_required=0 OR (${provider}))`:provider;
+  return scope.recoveryLocalId === undefined ? {sql:rows,values:[scope.applicationId,scope.environment]}
+    : {sql:`${rows} AND ${p}local_id=?`,values:[scope.applicationId,scope.environment,scope.recoveryLocalId]};
 }
 export interface ProductionPilotContract {
   readonly localId: number; readonly clienteId: number; readonly bindingId: number;
@@ -185,8 +197,9 @@ export function financialScopeFilter(scope: FinancialOperationScope | undefined,
     if (!isHistoricalRecoveryScope(scope) || phase !== 'reconciliation') return { sql: '1=0', values: [] };
     // Correlate to the operation even in consumers that previously filtered an unaliased table.
     const op = alias || 'pet_booking_operations';
-    return { values: [scope.applicationId, scope.environment], sql: `
-      ${op}.application_id=? AND ${op}.environment=? AND ${op}.create_admitted_at IS NOT NULL
+    const history=bookingHistoryFilter(scope,alias);
+    return { values: history.values, sql: `
+      ${history.sql} AND ${op}.create_admitted_at IS NOT NULL
       AND ${op}.checkout_state IN ('dispatched','ready','uncertain','rejected') AND ${op}.deposit_required=1
       AND ${op}.currency='ARS' AND ${op}.amount>0 AND ${op}.external_reference=${op}.id
       AND EXISTS (SELECT 1 FROM locales hl JOIN turnos ht ON ht.local_id=hl.id
@@ -224,6 +237,7 @@ export function matchesFinancialScope(scope: FinancialOperationScope, row: {
   cliente_original_id?: number; amount?: string;
 }): boolean {
   return row.application_id === scope.applicationId && row.environment === scope.environment
+    && (!scope.historicalRecovery || (isHistoricalRecoveryScope(scope) && historicalScopeIncludesLocal(scope,row.local_id)))
     && (!scope.local || (row.local_id === scope.local.localId && row.binding_id === scope.local.bindingId
        && row.seller_id === scope.local.sellerId))
     && (!scope.pilot||(row.cliente_original_id===scope.pilot.clienteId&&row.amount===scope.pilot.amount));

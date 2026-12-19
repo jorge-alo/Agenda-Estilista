@@ -1,7 +1,7 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { readLocalOAuthMetadata } from '../../mercadopago/oauth/oauth.metadata';
 import { validId } from '../../mercadopago/oauth/oauth.types';
-import { historicalRecoveryScope, PetFinancialConfigurationError, type HistoricalRecoveryScope } from './financial.policy';
+import { historicalScopeIncludesLocal, isHistoricalRecoveryScope, PetFinancialConfigurationError, type HistoricalRecoveryScope } from './financial.policy';
 import { BookingOperationError } from './bookingOperation';
 import type { DepositPolicyRow } from './booking.policy';
 import type { PetDepositSettings } from './settings.types';
@@ -11,12 +11,13 @@ export function createCommercialPolicy(input: {
   history: HistoricalRecoveryScope; frontendOrigin: string;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
 }) {
-  const history = historicalRecoveryScope(input.history.applicationId, input.history.environment);
+  if (!isHistoricalRecoveryScope(input.history)) throw new PetFinancialConfigurationError();
+  const history = Object.freeze({...input.history});
   let origin: URL;
   try { origin = new URL(input.frontendOrigin); } catch { throw new PetFinancialConfigurationError(); }
   if (origin.protocol !== 'https:' || origin.origin !== input.frontendOrigin) throw new PetFinancialConfigurationError();
   const allowlist = new Set(input.rolloutLocalIds ?? []);
-  if (![...allowlist].every(validId)) throw new PetFinancialConfigurationError();
+  if (![...allowlist].every(id=>validId(id)&&historicalScopeIncludesLocal(history,id))) throw new PetFinancialConfigurationError();
   const enabled = input.admissionEnabled === true && input.executionEnabled === true;
   const permits = (localId: number) => enabled && allowlist.has(localId);
 

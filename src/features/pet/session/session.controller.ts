@@ -35,7 +35,7 @@ export async function consumeAccess(req: Request, res: Response, next: NextFunct
   }
 }
 
-export async function getSessionMe(req: Request, res: Response, next: NextFunction): Promise<void> {
+export async function getSessionMe(req: Request, res: Response, next: NextFunction, commercialLocalId?:number): Promise<void> {
   res.set("Cache-Control", "no-store");
   try {
     const context = req.petSession;
@@ -43,7 +43,7 @@ export async function getSessionMe(req: Request, res: Response, next: NextFuncti
       res.status(401).json({ error: "PET_SESSION_INVALID" });
       return;
     }
-    const result = await getPetSessionMe(context);
+    const result = await getPetSessionMe(context,commercialLocalId);
     if (!result) {
       res.status(401).json({ error: "PET_SESSION_INVALID" });
       return;

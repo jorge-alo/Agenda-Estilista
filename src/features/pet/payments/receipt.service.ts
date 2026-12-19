@@ -5,7 +5,7 @@ import type { PetSessionContext } from '../session/session.types';
 import { bookingPayloadHash, BookingOperationError, optionalBookingKey, readBookingOperation } from './bookingOperation';
 import { OPERATION_UUID, projectReceipt, readReceiptRow, receiptClock } from './receipt';
 import { isPetRolloutLocal } from '../shared/rolloutScope';
-import { isHistoricalRecoveryScope, type HistoricalRecoveryScope } from './financial.policy';
+import { historicalScopeIncludesLocal, isHistoricalRecoveryScope, type HistoricalRecoveryScope } from './financial.policy';
 import type { SeleccionCreacionTurnoPet } from '../turnos/turnos.types';
 
 export async function readOwnBooking<T>(context:PetSessionContext,slug:string,read:(connection:PoolConnection)=>Promise<T>,
@@ -15,7 +15,7 @@ export async function readOwnBooking<T>(context:PetSessionContext,slug:string,re
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
     const [locals]=await connection.query<RowDataPacket[]>(`SELECT id,slug,business_type FROM locales
       WHERE id=? AND slug=? AND business_type='PET_GROOMING' FOR SHARE`,[context.localId,slug]);
-    if(locals.length!==1||(history?!isHistoricalRecoveryScope(history)
+    if(locals.length!==1||(history?!historicalScopeIncludesLocal(history,context.localId)
       :!isPetRolloutLocal(locals[0] as RowDataPacket & {id:number;slug:string;business_type:string})))throw new BookingOperationError(404,'PET_RESERVATION_NOT_FOUND');
     await bloquearSesionParaReserva(connection,context);
     const result=await read(connection);

@@ -17,21 +17,12 @@ import rateLimit from "express-rate-limit";
 import helmet from "helmet";
 import pagosRouter from "./features/pagos/pagos.route";
 import suscripcionRouter from "./features/suscripcion/suscripcion.routes";
-import petRouter from "./features/pet/pet.routes";
-import { solicitudesPublicRouter } from "./features/pet/solicitudes/solicitudes.routes";
+import { mountPetBackend } from './features/pet/pet.bootstrap';
 import publicLocalRouter from "./features/publicLocal/publicLocal.routes";
 import { sanitizedErrorMiddleware } from "./middlewares/sanitizedError.middleware";
-import { petSessionPublicRouter } from "./features/pet/session/session.routes";
-import publicBookingRouter from "./features/pet/publicBooking/publicBooking.routes";
 import { mpOAuthRouter } from "./features/mercadopago/oauth/oauth.routes";
 import { isPetReminderSchedulerEnabled, startPetReminderScheduler } from "./features/pet/recordatorios/recordatorios.scheduler";
 import { startPetRecurrenceScheduler } from "./features/pet/recordatorios/recurrencia.scheduler";
-import { startPetHoldExpirationScheduler } from "./features/pet/payments/holds.scheduler";
-import { pool } from "./config/db";
-import { createPetFinancialRuntime } from "./features/pet/payments/financial.runtime";
-import { isPetFinancialReconciliationEnabled, startPetFinancialReconciliationScheduler } from "./features/pet/payments/orders.reconcile.scheduler";
-import { createPetOrderWebhookQueue } from "./features/pet/payments/webhook.service";
-import { createPetOrderWebhookRouter, petOrderWebhookRuntimeFromEnvironment } from "./features/pet/payments/webhook.routes";
 import { inspectLocalOAuthConfiguration,shouldReportLocalOAuth } from './features/mercadopago/oauth/oauth.config';
 import { configuredCors } from './config/cors';
 import { inspectLocalFinancialConfiguration } from './features/pet/payments/financial.configuration';
@@ -82,13 +73,8 @@ app.use("/api/clientes", clientesRouter);
 app.use("/api/configuracion", routerConfiguracion);
 app.use("/api/pagos", pagosRouter);
 app.use('/api/suscripcion', suscripcionRouter); 
-app.use("/api/pet/admin", petRouter);
-app.use("/api/pet/public", solicitudesPublicRouter);
-app.use("/api/pet/public", petSessionPublicRouter);
-app.use("/api/pet/public", publicBookingRouter);
+const pet = mountPetBackend(app);
 app.use("/api/mercadopago/oauth", mpOAuthRouter);
-app.use("/api/mercadopago/webhooks", createPetOrderWebhookRouter(
-  petOrderWebhookRuntimeFromEnvironment(process.env, createPetOrderWebhookQueue(pool))));
 
 // Keep Express' default 404 behavior; sanitize only errors passed through next(err).
 app.use(sanitizedErrorMiddleware);
@@ -101,13 +87,5 @@ app.listen(PORT, () => {
      startPetReminderScheduler();
    }
     startPetRecurrenceScheduler();
-    startPetHoldExpirationScheduler();
-    if (isPetFinancialReconciliationEnabled(process.env)) {
-      try {
-        const financial = createPetFinancialRuntime({ db: pool, env: process.env });
-        if (financial) startPetFinancialReconciliationScheduler(undefined, financial.reconciler.runCycle);
-      } catch {
-        console.error("PET financial reconciliation unavailable", { class: "RECONCILIATION_CONFIGURATION_UNAVAILABLE" });
-      }
-    }
+    pet.startWorkers();
 });

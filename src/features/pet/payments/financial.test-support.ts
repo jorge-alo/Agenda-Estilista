@@ -4,7 +4,7 @@ import type { QueryResult, ResultSetHeader, RowDataPacket } from 'mysql2/promise
 import { pool } from '../../../config/db';
 import { CredentialCipher } from '../../mercadopago/oauth/credentialCipher';
 import { createMpOAuthStore } from '../../mercadopago/oauth/oauth.store';
-import type { ExchangedOAuthGrant, OAuthContext } from '../../mercadopago/oauth/oauth.types';
+import type { ExchangedOAuthGrant, MpEnvironment, OAuthContext } from '../../mercadopago/oauth/oauth.types';
 import { buildOrderPayload, orderPayloadHash } from './orders.gateway';
 
 export { pool };
@@ -22,8 +22,21 @@ export function nextGrant(sellerId: string): ExchangedOAuthGrant {
   return { sellerId, accessToken: `fixture-access-${randomUUID()}`, refreshToken: `fixture-refresh-${randomUUID()}`,
     scopes: ['read','write','offline_access'], expiresInSeconds: 3600 };
 }
-export async function fixture(applicationId = `6${BigInt(`0x${randomBytes(10).toString('hex')}`).toString()}`, sellerId = '7712345') {
+const fixtureApplicationId = () => `6${BigInt(`0x${randomBytes(10).toString('hex')}`).toString()}`;
+
+export async function bindFixtureScope(f: { ctx: Pick<OAuthContext, 'localId' | 'userId'> },
+  applicationId = fixtureApplicationId(), environment: MpEnvironment = 'test', sellerId = '7712345') {
   apps.add(applicationId);
+  const ctx: OAuthContext = { localId: f.ctx.localId, userId: f.ctx.userId, applicationId, environment };
+  const [existing] = await q<RowDataPacket[]>(
+    'SELECT credential_revision FROM mp_oauth_accounts WHERE application_id=? AND environment=? AND seller_id=?', [applicationId,environment,sellerId]);
+  const grant = nextGrant(sellerId);
+  const binding = await adminStore.saveVerifiedGrant(ctx, { ...grant, expectedRevision: Number(existing?.credential_revision ?? 0) });
+  return { ctx, accountId: binding.accountId, bindingId: binding.id, grant,
+    config: { clientId: applicationId, clientSecret: 'fixture-only', environment, frontendUrl: 'https://fixture.test' } };
+}
+
+export async function fixture(applicationId = fixtureApplicationId(), sellerId = '7712345') {
   const slug = `financial4-${randomUUID()}`;
   const local = await q<ResultSetHeader>("INSERT INTO locales(nombre,slug,business_type) VALUES (?,?,'PET_GROOMING')", [slug,slug]);
   locals.push(local.insertId);
@@ -31,14 +44,8 @@ export async function fixture(applicationId = `6${BigInt(`0x${randomBytes(10).to
   const client = await q<ResultSetHeader>("INSERT INTO clientes(local_id,nombre,telefono) VALUES (?,'Fixture','1123452000')", [local.insertId]);
   const pet = await q<ResultSetHeader>("INSERT INTO mascotas(local_id,nombre) VALUES (?,'Fixture')", [local.insertId]);
   const service = await q<ResultSetHeader>("INSERT INTO servicios(local_id,nombre,duracion,precio) VALUES (?,'Fixture',60,1)", [local.insertId]);
-  const ctx: OAuthContext = { localId: local.insertId, userId: user.insertId, applicationId, environment: 'test' };
-  const [existing] = await q<RowDataPacket[]>(
-    'SELECT credential_revision FROM mp_oauth_accounts WHERE application_id=? AND environment=? AND seller_id=?', [applicationId,'test',sellerId]);
-  const grant = nextGrant(sellerId);
-  const binding = await adminStore.saveVerifiedGrant(ctx, { ...grant, expectedRevision: Number(existing?.credential_revision ?? 0) });
-  return { ctx, slug, localId: local.insertId, clienteId: client.insertId, mascotaId: pet.insertId, servicioId: service.insertId,
-    accountId: binding.accountId, bindingId: binding.id, grant, config: { clientId: applicationId, clientSecret: 'fixture-only',
-      environment: ctx.environment, frontendUrl: 'https://fixture.test' } };
+  const binding = await bindFixtureScope({ctx:{localId:local.insertId,userId:user.insertId}},applicationId,'test',sellerId);
+  return { ...binding, slug, localId: local.insertId, clienteId: client.insertId, mascotaId: pet.insertId, servicioId: service.insertId };
 }
 export type Fixture = Awaited<ReturnType<typeof fixture>>;
 /** Model a historical detach that predates 3C.1; unsafe detach is no longer a production operation. */
@@ -67,14 +74,14 @@ export async function operation(f: Fixture, seconds = 900) {
   return { id, turnoId: turno.insertId, payload, key };
 }
 export type Operation = Awaited<ReturnType<typeof operation>>;
-export function response(f: Fixture, op: Operation, overrides: Record<string, unknown> = {}) {
+export function response(f: Fixture, op: {id:string}, overrides: Record<string, unknown> = {}) {
   return { id: `ORD_${op.id}`, type: 'online', user_id: f.grant.sellerId,
     integration_data: { application_id: f.ctx.applicationId }, external_reference: op.id,
     currency: 'ARS', total_amount: '1.00', status: 'created', status_detail: 'created',
     expiration_time: 'PT15M', checkout_url: `https://www.mercadopago.com.ar/checkout/v1/redirect?pref_id=${op.id}`,
     ...overrides };
 }
-export async function state(f: Fixture, op: Operation) {
+export async function state(f: Fixture, op: {id:string}) {
   const [row] = await q<RowDataPacket[]>(`SELECT o.*,t.estado FROM pet_booking_operations o
     JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id WHERE o.id=? AND o.local_id=?`, [op.id,f.localId]);
   return row;

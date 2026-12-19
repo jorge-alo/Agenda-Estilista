@@ -3,7 +3,6 @@ import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { consumeAccess, getSessionMe, logoutSession, requestAccess } from "./session.controller";
 import { petPublicSessionMiddleware } from "./petPublicSession.middleware";
 
-export const petSessionPublicRouter = Router();
 const requestLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 10,
@@ -12,8 +11,6 @@ const requestLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Demasiadas solicitudes. Intentá nuevamente más tarde." },
 });
-
-petSessionPublicRouter.post("/:slug/session/request", requestLimiter, requestAccess);
 
 const consumeLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
@@ -24,10 +21,15 @@ const consumeLimiter = rateLimit({
   message: { error: "Demasiadas solicitudes. Intentá nuevamente más tarde." },
 });
 
-petSessionPublicRouter.post("/:slug/session/consume", (_req, res, next) => {
-  res.set("Cache-Control", "no-store");
-  next();
-}, consumeLimiter, consumeAccess);
-
-petSessionPublicRouter.get("/:slug/session/me", petPublicSessionMiddleware, getSessionMe);
-petSessionPublicRouter.post("/:slug/session/logout", logoutSession);
+export function createPetSessionPublicRouter(commercialLocalId?:number) {
+  const router = Router();
+  router.post("/:slug/session/request", requestLimiter, requestAccess);
+  router.post("/:slug/session/consume", (_req, res, next) => {
+    res.set("Cache-Control", "no-store");
+    next();
+  }, consumeLimiter, consumeAccess);
+  router.get("/:slug/session/me", petPublicSessionMiddleware, (req,res,next)=>getSessionMe(req,res,next,commercialLocalId));
+  router.post("/:slug/session/logout", logoutSession);
+  return router;
+}
+export const petSessionPublicRouter = createPetSessionPublicRouter();

@@ -2,7 +2,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from "mysql
 import { pool } from "../../../config/db";
 import { isPetRolloutLocal, readPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { preserveJournalRetryAfter, prioritizeReconcile } from './orders.schedule';
-import { bookingHistoryFilter, isHistoricalRecoveryScope, type HistoricalRecoveryScope } from './financial.policy';
+import { bookingHistoryFilter, historicalScopeIncludesLocal, isHistoricalRecoveryScope, type HistoricalRecoveryScope } from './financial.policy';
 
 type Reader = Pick<Pool, "query"> | Pick<PoolConnection, "query">;
 type Database = Pick<Pool, "query" | "getConnection">;
@@ -16,9 +16,14 @@ export class PetHoldIntegrityError extends Error {
 }
 
 // Aliases are fixed, never supplied by an HTTP caller. Expiry is checked separately.
-const COHERENT_HOLD = `t.estilista_id IS NULL AND t.pet_deposit_expires_at IS NOT NULL
+const coherentHold = (turno: 't' | 'turnos') => `${turno}.estilista_id IS NULL AND ${turno}.pet_deposit_expires_at IS NOT NULL
   AND o.id IS NOT NULL AND o.deposit_required=1 AND o.expires_at IS NOT NULL
-  AND t.pet_deposit_expires_at=o.expires_at`;
+  AND ${turno}.pet_deposit_expires_at=o.expires_at`;
+const COHERENT_HOLD = coherentHold('t');
+
+/** Read-only agenda evidence. A provider scope is not an authority over slot occupancy. */
+export const AGENDA_HOLD = `EXISTS (SELECT 1 FROM pet_booking_operations o
+  WHERE o.local_id=turnos.local_id AND o.turno_id=turnos.id AND ${coherentHold('turnos')})`;
 
 /** A persisted deposit row, not a pending state alone, opts the turno into historical hold rules. */
 export function historicalHoldMarker(scope:HistoricalRecoveryScope,turno:'t'|'turnos'='t') {
@@ -109,7 +114,7 @@ export async function expirePetHoldsLocked(
 ): Promise<number> {
   // A locking read does not pin a catalog snapshot; callers already own local X.
   if (history) {
-    if(!isHistoricalRecoveryScope(history))return 0;
+    if(!historicalScopeIncludesLocal(history,localId))return 0;
     const [locals]=await connection.query<RowDataPacket[]>("SELECT id FROM locales WHERE id=? AND business_type='PET_GROOMING' FOR UPDATE",[localId]);
     if(locals.length!==1)return 0;
   } else if (!isPetRolloutLocal(await readPetRolloutLocal(connection, localId, env, true), env)) return 0;
@@ -152,7 +157,7 @@ export async function expirePetHoldsForLocal(
   env: Environment = process.env, history?:HistoricalRecoveryScope,
 ): Promise<number> {
   if (!Number.isSafeInteger(localId) || localId < 1) throw new PetHoldIntegrityError();
-  if (history?!isHistoricalRecoveryScope(history):localId!==resolvePetRolloutLocalId(env)) return 0;
+  if (history?!historicalScopeIncludesLocal(history,localId):localId!==resolvePetRolloutLocalId(env)) return 0;
   const connection = await db.getConnection();
   try {
     await connection.beginTransaction();

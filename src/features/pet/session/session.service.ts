@@ -243,7 +243,7 @@ export async function findPetPublicSession(slug: string, secret: string): Promis
   return { sessionId, localId, clienteId };
 }
 
-export async function getPetSessionMe(context: PetSessionContext): Promise<PetSessionMe | null> {
+export async function getPetSessionMe(context: PetSessionContext, commercialLocalId?:number): Promise<PetSessionMe | null> {
   const [rows] = await pool.query<PetSessionMeRow[]>(
     `SELECT c.nombre AS clienteNombre, m.id AS mascotaId, m.nombre AS mascotaNombre,
        l.slug AS localSlug, l.business_type
@@ -284,7 +284,7 @@ export async function getPetSessionMe(context: PetSessionContext): Promise<PetSe
     [context.localId, context.clienteId],
   );
   return {
-    cliente: { nombre:rows[0].clienteNombre,...(isPetRolloutLocal({id:context.localId,slug:rows[0].localSlug,
+    cliente: { nombre:rows[0].clienteNombre,...(commercialLocalId===context.localId || isPetRolloutLocal({id:context.localId,slug:rows[0].localSlug,
       business_type:rows[0].business_type})?{id:context.clienteId}:{}) }, mascotas,
     proximosTurnos: turnos.map(turno => ({
       id: turno.id, mascota: { id: turno.mascotaId, nombre: turno.mascotaNombre },
