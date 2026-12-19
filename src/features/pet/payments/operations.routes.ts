@@ -19,7 +19,7 @@ export function createPaymentOperationsRouter(continuity?:PaymentContinuity){
     try{res.json(await listPaymentOperations(actor(req),req.query,continuity?.history));}catch(error){fail(res,error);}
   });
   router.get('/payments/operations/:operationId',async(req:AuthRequest,res)=>{
-    try{res.json(await getPaymentOperation(actor(req),req.params.operationId,continuity?.history));}catch(error){fail(res,error);}
+    try{res.json(await getPaymentOperation(actor(req),req.params.operationId,continuity));}catch(error){fail(res,error);}
   });
   router.post('/payments/operations/:operationId/acknowledge',async(req:AuthRequest,res)=>{
     try{res.json(await acknowledgePaymentOperation(actor(req),req.params.operationId,req.body,continuity?.history));}catch(error){fail(res,error);}

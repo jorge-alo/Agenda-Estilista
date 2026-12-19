@@ -165,6 +165,60 @@ test('acknowledge CAS records only actor/time and a conflicting update returns c
   assert.equal((await call(path,admin(f),'POST',{expectedVersion:row.version,localId:f.localId})).status,400);
 });
 
+test('admin commercial views paginate in order, preserve review and exclude expired, incoherent and foreign holds from activity',async t=>{
+  const remote=t.mock.method(globalThis,'fetch',async()=>{throw new Error('REAL_NETWORK_FORBIDDEN');});
+  const f=await fixture(),other=await rawFixture();
+  const slow=await operation(f,800),soon=await operation(f,300),tie=await operation(f,300);
+  const expired=await operation(f,-20),expiredProcessing=await operation(f,-10),incoherent=await operation(f,600);
+  const recent=await operation(f,-86400),older=await operation(f,-172800),old=await operation(f,-864000);
+  const reviewed=await operation(f,-500),foreign=await operation(other);
+  await q('UPDATE turnos SET pet_deposit_expires_at=TIMESTAMPADD(SECOND,1,pet_deposit_expires_at) WHERE id=? AND local_id=?',[incoherent.turnoId,f.localId]);
+  await q("UPDATE pet_booking_operations SET payment_state='processing' WHERE local_id=? AND id IN (?,?)",[f.localId,tie.id,expiredProcessing.id]);
+  await q(`UPDATE pet_booking_operations a JOIN pet_booking_operations b ON b.id=? AND b.local_id=a.local_id
+    SET a.created_at=b.created_at,a.expires_at=b.expires_at WHERE a.id=? AND a.local_id=?`,[soon.id,tie.id,f.localId]);
+  await q(`UPDATE turnos t JOIN pet_booking_operations o ON o.turno_id=t.id AND o.local_id=t.local_id
+    SET t.pet_deposit_expires_at=o.expires_at WHERE t.id=? AND t.local_id=?`,[tie.turnoId,f.localId]);
+  await q(`UPDATE pet_booking_operations SET payment_state='paid',accredited_amount=amount,paid_at=expires_at
+    WHERE local_id=? AND id IN (?,?,?)`,[f.localId,recent.id,older.id,old.id]);
+  await q(`UPDATE pet_booking_operations SET requires_review=1,review_reason='REMOTE_UNCERTAIN',
+    review_opened_at=created_at,review_acknowledged_at=created_at WHERE id=? AND local_id=?`,[reviewed.id,f.localId]);
+  const path='/api/pet/admin/payments/operations',token=admin(f);
+  async function pages(query:string){
+    let next:string|null=null;const ids:string[]=[];let firstCursor:string|null=null;
+    do{
+      const result=await call(`${path}?${query}&limit=1${next?`&cursor=${next}`:''}`,token);
+      assert.equal(result.status,200);const page=record(result);
+      assert.equal(page.reviewCount,1);
+      const rows=page.items as Array<{operationId:string}>;
+      assert.ok(rows.length<=1);ids.push(...rows.map(item=>item.operationId));
+      next=page.nextCursor as string|null;firstCursor??=next;
+      assert.ok(ids.length<=10,'unexpected extra pages or cursor loop');
+    }while(next);
+    return {ids,firstCursor};
+  }
+  const tied=[soon.id,tie.id].sort().reverse();
+  const activity=await pages('view=activity');
+  assert.deepEqual(activity.ids,[...tied,slow.id,recent.id,older.id]);
+  assert.deepEqual((await pages('view=history')).ids,[slow.id,incoherent.id,...tied,expiredProcessing.id,expired.id,reviewed.id,recent.id,older.id,old.id]);
+  assert.deepEqual((await pages('review=required')).ids,[reviewed.id]);
+  const legacy=await pages('review=all');
+  assert.equal(legacy.ids[0],reviewed.id);assert.equal(legacy.ids.length,10);
+  assert.equal(legacy.ids.includes(foreign.id),false);
+  for(const query of [`view=history&cursor=${activity.firstCursor}`,`review=all&cursor=${activity.firstCursor}`,
+    `view=activity&cursor=${legacy.firstCursor}`,'view=activity&review=all','view=other']){
+    assert.equal((await call(`${path}?${query}`,token)).status,400);
+  }
+  assert.equal((await call(`${path}?view=activity&cursor=${activity.firstCursor}`,admin(other))).status,400);
+  selectPrivateRolloutFixture(currentTest,f.localId);
+  const detail=record(await call(`${path}/${expiredProcessing.id}`,token));
+  assert.equal(detail.holdExpired,true);assert.equal(detail.canRequestReconciliation,false);
+  assert.equal((detail.deposit as Record<string,unknown>).paidAt,null);
+  assert.match(String((detail.deposit as Record<string,unknown>).expiresAt),/Z$/);
+  assert.equal((await state(f,expiredProcessing)).estado,'pendiente_pago');
+  assert.equal((await state(f,expiredProcessing)).payment_state,'processing');
+  assert.equal(remote.mock.callCount(),0);
+});
+
 test('admin reconcile coalesces and respects provider backoff when execution is authorized; no Orders are created',async t=>{
   const f=await fixture(),op=await operation(f),path=`/api/pet/admin/payments/operations/${op.id}/reconcile`;
   await q("UPDATE pet_booking_operations SET create_admitted_at=created_at,order_id=?,checkout_state='ready' WHERE id=? AND local_id=?",[`ORD_${op.id}`,op.id,f.localId]);
@@ -173,6 +227,7 @@ test('admin reconcile coalesces and respects provider backoff when execution is 
   t.mock.method(financialPolicy,'resolvePetFinancialPolicy',()=>({profile:'production_pilot',executionEnabled:true,scope:{
     applicationId:f.ctx.applicationId,environment:f.ctx.environment,local:{localId:f.localId,bindingId:f.bindingId,sellerId:f.grant.sellerId},
     pilot:{clienteId:f.clienteId,slug:f.slug as 'pelu2',amount:'1.00'}}}));
+  assert.equal(record(await call(path.replace('/reconcile',''),admin(f))).canRequestReconciliation,true);
   const results=await Promise.all([call(path,admin(f),'POST',{}),call(path,admin(f),'POST',{})]);
   assert.ok(results.every(result=>result.status===202&&Number(result.retry)>=2));
   let row=await state(f,op);assert.equal(row.reconcile_generation,before.reconcile_generation+1);assert.equal(row.mp_idempotency_key,before.mp_idempotency_key);
