@@ -159,7 +159,7 @@ async function crearTurnoPetTransaccional(
       else if (autoridad.expectedOfferVersion !== undefined) throw new BookingOperationError(409, 'PET_BOOKING_OFFER_CHANGED');
     }
     if (policy) assertPublicBookingKey(requestKey,policy.idempotencyRequired);
-    if(commercialDeposit?.required&&!commercial?.permits(localId))throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
+    if(commercialDeposit?.required&&!await commercial?.permits(connection,localId))throw new BookingOperationError(409,'PET_DEPOSIT_NOT_READY');
     const holdHistory=commercial?.history??history;
     const petConcurrentCapacity = validarCapacidadPet(locales[0].pet_concurrent_capacity);
     if (session) await requirePetPublicBookingEnabled(connection, locales[0]);

@@ -6,6 +6,7 @@ import { amountInCents, hasCompleteOrderEvidence, hasVerifiedUnpaidEvidence, ord
    isCommercialOrderPayload,isProductionPilotOrderPayload,orderObservation,withInitialNavigation,
   type InitialNavigationHistory,type OrderSnapshot,type OrdersGateway } from './orders.gateway';
 import { financialScopeFilter, matchesFinancialScope, type FinancialOperationScope } from './financial.policy';
+import { ORDER_CONTRACT_COLUMNS, orderAuthorityGates, permitsOrderAuthority, resolveOrderAuthority, type PersistedOrderContract } from './orders.authority';
 import type { FinancialDiagnostics } from './financial.diagnostics';
 import { safeCheckoutUrl } from './receipt';
 import { inspectEvidence, requiresReadOnlyReconciliation, retainEvidence } from './orders.evidence';
@@ -223,6 +224,9 @@ export function createPetOrderReconciler(input: {
     withLocalTransaction(db,localId,action,input.rolloutEnv);
   const filter = financialScopeFilter(input.scope, '');
   const historical=input.scope?.historicalRecovery===true;
+  const authorityGates=orderAuthorityGates(input.scope);
+  // Walk past blocked rows without touching their evidence or retry schedule, including backlogs larger than a page.
+  const operationCursor=new Map<number,string>();
   const claimFilter=input.scope?.pilot||historical?financialScopeFilter(input.scope,'o'):{sql:'1=1',values:[]};
   const applyGuard=historical?` AND ${claimFilter.sql}`:'';
   const applyValues=historical?claimFilter.values:[];
@@ -236,7 +240,9 @@ export function createPetOrderReconciler(input: {
   const sameOrigin=(row:Claimed,work:Work)=>row.local_id===work.local_id&&row.id===work.id&&row.account_id===work.account_id
     &&row.binding_id===work.binding_id&&row.seller_id===work.seller_id&&row.application_id===work.application_id
     &&row.environment===work.environment&&row.external_reference===work.external_reference&&row.amount===work.amount
-    &&row.cliente_original_id===work.cliente_original_id;
+    &&row.cliente_original_id===work.cliente_original_id
+    &&(!authorityGates||(permitsOrderAuthority(input.scope,row)&&row.order_payload===work.order_payload
+      &&row.order_payload_hash.equals(work.order_payload_hash)));
   /** No provider clock, money, agenda or claim writes from a result that cannot be applied. */
   async function retainFencedEvidence(connection:PoolConnection,row:Claimed,snapshot:OrderSnapshot,blockNavigation:boolean):Promise<boolean>{
     if(row.order_id!==snapshot.id)return false;
@@ -294,7 +300,7 @@ export function createPetOrderReconciler(input: {
       [operationId,localId,...claimFilter.values]);
       if(rows.length!==1)return null;
       const row=rows[0];
-      if(input.scope && !matchesFinancialScope(input.scope,row))return null;
+      if(input.scope && (!matchesFinancialScope(input.scope,row)||!permitsOrderAuthority(input.scope,row)))return null;
       const [due]=await connection.query<RowDataPacket[]>(`SELECT (
         ((o.next_reconcile_at IS NOT NULL AND o.next_reconcile_at<=UTC_TIMESTAMP(3))
           OR (o.next_reconcile_at IS NULL AND (o.checkout_state='prepared'
@@ -332,10 +338,10 @@ export function createPetOrderReconciler(input: {
       const [refs]=await connection.query<RowDataPacket[]>('SELECT turno_id FROM pet_booking_operations WHERE id=? AND local_id=?',[work.id,work.local_id]);
       if(refs.length!==1)return;
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE',[refs[0].turno_id,work.local_id]);
-      const [owned]=await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
+      const [owned]=await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT id${authorityGates?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations
         WHERE id=? AND local_id=? AND claim_id=?${historical?` AND ${filter.sql}`:''} FOR UPDATE`,
         [work.id,work.local_id,work.claim_id,...(historical?filter.values:[])]);
-      if(owned.length!==1)return;
+      if(owned.length!==1||!permitsOrderAuthority(input.scope,owned[0]))return;
       await preserveJournalRetryAfter(connection,work.local_id,work.id);
       await connection.query(`UPDATE pet_booking_operations SET claim_id=NULL,claim_action=NULL,claim_expires_at=NULL,
         updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND claim_id=?`,[work.id,work.local_id,work.claim_id]);
@@ -555,9 +561,9 @@ export function createPetOrderReconciler(input: {
       // Credential resolution can outlive a lease. Recheck before sending, including a
       // durable restriction established by a response from a previous owner in the meantime.
       const canSend=async()=>{
-        const [rows]=await db.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations WHERE id=? AND local_id=?
+        const [rows]=await db.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT id${authorityGates?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations WHERE id=? AND local_id=?
           AND claim_id=? AND claim_expires_at>UTC_TIMESTAMP(3) AND NOT ${activeReconcileBackoff}`,[work.id,work.local_id,work.claim_id]);
-        return rows.length===1;
+        return rows.length===1&&permitsOrderAuthority(input.scope,rows[0]);
       };
       if(!await canSend())return 'deferred';
       if(work.claim_action==='search'){
@@ -568,10 +574,10 @@ export function createPetOrderReconciler(input: {
       }else if(work.claim_action==='cancel'){
         if(!work.order_id||!work.cancel_idempotency_key){await fail(work,'PET_ORDER_INVALID_PAYLOAD');return 'processed';}
         const canCancel=async()=>{
-          const [rows]=await db.query<RowDataPacket[]>(`SELECT 1 AS permitted FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?
+          const [rows]=await db.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT 1 AS permitted${authorityGates?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations o WHERE o.id=? AND o.local_id=?
             AND o.claim_id=? AND o.claim_action='cancel' AND o.claim_expires_at>UTC_TIMESTAMP(3) AND o.reconcile_generation=?
             AND NOT ${activeReconcileBackoff} AND ${noJournalRetryAfter}`,[work.id,work.local_id,work.claim_id,work.reconcile_generation]);
-          return rows.length===1;
+          return rows.length===1&&permitsOrderAuthority(input.scope,rows[0]);
         };
         snapshot=await gateway.cancel(credential,expected,work.order_id,work.cancel_idempotency_key,canCancel);
       }else{
@@ -617,24 +623,36 @@ export function createPetOrderReconciler(input: {
       }
     }
     const locals=await dueLocals(db,afterLocalId,input.scope);
-    let processed=0,deferred=0,failures=0,nextLocalId=0;
+    let processed=0,deferred=0,failures=0,nextLocalId=0,authorityBlocked=false;
     for(const localId of locals){
       nextLocalId=localId;
-      let candidates:Candidate[];
-      try{[candidates]=await db.query<Candidate[]>(`SELECT local_id,id FROM pet_booking_operations
+      let candidates:(Candidate & PersistedOrderContract)[];
+      const after=operationCursor.get(localId)??'';
+      try{[candidates]=await db.query<(Candidate & PersistedOrderContract)[]>(`SELECT local_id,id${authorityGates?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations
         WHERE local_id=? AND deposit_required=1 AND ((next_reconcile_at IS NOT NULL AND next_reconcile_at<=UTC_TIMESTAMP(3))
           OR (next_reconcile_at IS NULL AND (checkout_state='prepared'
             OR (create_admitted_at IS NOT NULL AND payment_state IN ('none','pending','processing','disputed')))))
           AND (claim_id IS NULL OR claim_expires_at<=UTC_TIMESTAMP(3)) AND ${filter.sql}
-        ORDER BY next_reconcile_at,id LIMIT ${PAGE_OPERATIONS}`,[localId,...filter.values]);}
+         ${authorityGates?'AND id>? ORDER BY id':'ORDER BY next_reconcile_at,id'} LIMIT ${PAGE_OPERATIONS}`,
+        [localId,...filter.values,...(authorityGates?[after]:[])]);}
       catch{failures++;continue;}
+      if(authorityGates){
+        if(candidates.length===PAGE_OPERATIONS)operationCursor.set(localId,candidates[candidates.length-1].id);
+        else operationCursor.delete(localId);
+      }
       for(const candidate of candidates){
+        if(authorityGates){
+          const authority=resolveOrderAuthority(candidate);
+          if(!authority){authorityBlocked=true;continue;}
+          if(!authorityGates[authority])continue;
+        }
         try{
           if(await processOperation(localId,candidate.id)==='deferred')deferred++;
           else processed++;
         }catch{failures++;}
       }
     }
+    if(authorityBlocked)console.warn('PET financial operation authority unavailable',{class:'ORDER_AUTHORITY_UNCLASSIFIED'});
     return {locals:locals.length,processed,deferred,failures,nextLocalId};
   }
   return { runCycle, runOperation };

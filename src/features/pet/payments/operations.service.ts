@@ -5,6 +5,7 @@ import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { resolvePetFinancialPolicy, financialScopeFilter, bookingHistoryFilter, historicalScopeIncludesLocal, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
 import { preserveJournalRetryAfter, prioritizeReconcile, reconcileError } from './orders.schedule';
 import type { PetCommercialAvailability } from '../shared/commercialAvailability';
+import { ORDER_CONTRACT_COLUMNS, orderAuthorityGates, permitsOrderAuthority, type PersistedOrderContract } from './orders.authority';
 
 export class PaymentOperationError extends Error {
   constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
@@ -170,9 +171,9 @@ export async function getPaymentOperation(actor:PaymentActor,value:unknown,conti
     let canRequestReconciliation=false;
     if(scope){
       const execution=financialScopeFilter(scope,'');
-      const [eligible]=await connection.query<RowDataPacket[]>(`SELECT 1 FROM pet_booking_operations WHERE id=? AND local_id=?
+      const [eligible]=await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT 1${orderAuthorityGates(scope)?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations WHERE id=? AND local_id=?
         AND deposit_required=1 AND ${execution.sql}`,[operationId,actor.localId,...execution.values]);
-      canRequestReconciliation=eligible.length===1;
+      canRequestReconciliation=eligible.length===1&&permitsOrderAuthority(scope,eligible[0]);
     }
     return {...dto(rows[0],await receiptClock(connection),true),canRequestReconciliation};
   },history,access);
@@ -267,12 +268,15 @@ export async function requestPaymentReconciliation(actor:PaymentActor,value:unkn
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==0)throw invalid();
   return authorized(actor,true,async connection=>{
     const executionScope=reconciliationScope(actor,continuity);
+    const shared=Boolean(history?.authorityGates);
+    // With multilocal history, verify ownership before disclosing whether execution is paused.
+    const scopedRow=shared?await locked(connection,actor.localId,operationId,history):undefined;
     if(!executionScope)throw new PaymentOperationError(409,'PET_INTEGRATION_UNAVAILABLE');
-    const initial=await locked(connection,actor.localId,operationId,history);
+    const initial=scopedRow??await locked(connection,actor.localId,operationId,history);
     const filter=financialScopeFilter(executionScope,'');
-    const [eligible]=await connection.query<RowDataPacket[]>(`SELECT create_admitted_at FROM pet_booking_operations WHERE id=? AND local_id=?
+    const [eligible]=await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT create_admitted_at${orderAuthorityGates(executionScope)?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations WHERE id=? AND local_id=?
       AND deposit_required=1 AND ${filter.sql} FOR SHARE`,[operationId,actor.localId,...filter.values]);
-    if(eligible.length!==1)throw notFound();
+    if(eligible.length!==1||!permitsOrderAuthority(executionScope,eligible[0]))throw notFound();
     const journalWait=eligible[0].create_admitted_at!==null
       &&await preserveJournalRetryAfter(connection,actor.localId,operationId,initial.claim!==null);
     const row=journalWait?await locked(connection,actor.localId,operationId,history):initial,clock=await receiptClock(connection);

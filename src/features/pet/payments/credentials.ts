@@ -7,6 +7,8 @@ import { executeOAuthRefresh } from '../../mercadopago/oauth/oauth.refresh-flow'
 import { MpOAuthError, validId, validMpId, type FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
 import { isCommercialOAuthLocal, type CommercialOAuthScope, type OAuthRolloutEnvironment } from '../../mercadopago/oauth/oauth.rollout';
 import { FinancialCredential } from './financialCredential';
+import { financialScopeFilter, type HistoricalRecoveryScope } from './financial.policy';
+import { ORDER_CONTRACT_COLUMNS, resolveOrderAuthority, type PersistedOrderContract } from './orders.authority';
 
 export { FinancialCredential } from './financialCredential';
 export type CredentialResolution = { available: true; credential: FinancialCredential }
@@ -55,9 +57,11 @@ export function createFinancialCredentialResolver(db: Pick<Pool, 'getConnection'
 export type FinancialCredentialResolver = ReturnType<typeof createFinancialCredentialResolver>;
 
 /** Orders can reject a live access token before its local expiry. Only the observed revision is affected. */
-export function commercialAccessRejection(db:Pick<Pool,'getConnection'>,scope:CommercialOAuthScope) {
+export function commercialAccessRejection(db:Pick<Pool,'getConnection'>,scope:CommercialOAuthScope|HistoricalRecoveryScope) {
   return async (credential:FinancialCredential):Promise<void> => {
-    const {localId,applicationId,environment,sellerId}=scope;
+    const {applicationId,environment}=scope;
+    const shared='historicalRecovery' in scope;
+    const {localId,sellerId}=shared?credential:scope;
     if(credential.localId!==localId||credential.applicationId!==applicationId||credential.environment!==environment
       ||credential.sellerId!==sellerId) return;
     const connection=await db.getConnection();
@@ -65,7 +69,20 @@ export function commercialAccessRejection(db:Pick<Pool,'getConnection'>,scope:Co
       await connection.beginTransaction();
       const [locals]=await connection.query<(RowDataPacket & {id:number;slug:string;business_type:string})[]>(
         'SELECT id,slug,business_type FROM locales WHERE id=? FOR UPDATE',[localId]);
-      if(isCommercialOAuthLocal(locals[0],scope))await connection.query(`UPDATE mp_oauth_accounts a
+      if(shared){
+        if(!scope.authorityGates?.commercial||locals[0]?.business_type!=='PET_GROOMING'){await connection.commit();return;}
+        const filter=financialScopeFilter(scope);
+        const [origin]=await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT turno_id,${ORDER_CONTRACT_COLUMNS}
+          FROM pet_booking_operations o WHERE o.id=? AND o.local_id=? AND ${filter.sql}`,
+          [credential.operationId,localId,...filter.values]);
+        if(origin.length!==1||resolveOrderAuthority(origin[0])!=='commercial'){await connection.commit();return;}
+        await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR SHARE',[origin[0].turno_id,localId]);
+        const [locked]=await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT ${ORDER_CONTRACT_COLUMNS}
+          FROM pet_booking_operations o WHERE o.id=? AND o.local_id=? AND ${filter.sql} FOR SHARE`,
+          [credential.operationId,localId,...filter.values]);
+        if(locked.length!==1||resolveOrderAuthority(locked[0])!=='commercial'){await connection.commit();return;}
+      }
+      if(shared||isCommercialOAuthLocal(locals[0],scope))await connection.query(`UPDATE mp_oauth_accounts a
         JOIN mp_oauth_bindings b ON b.account_id=a.id AND b.application_id=a.application_id AND b.environment=a.environment
         JOIN pet_booking_operations o ON o.local_id=b.local_id AND o.binding_id=b.id AND o.account_id=a.id
           AND o.application_id=a.application_id AND o.environment=a.environment AND o.seller_id=a.seller_id

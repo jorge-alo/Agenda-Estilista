@@ -434,6 +434,10 @@ export function isProductionPilotOrderPayload(expected:OrderExpectation):boolean
 export function isCommercialOrderPayload(expected: OrderExpectation): boolean {
   try { return validatePayload(expected,false,false,true) === expected.payload; } catch { return false; }
 }
+export function isHistoricalOrderPayload(expected: OrderExpectation): boolean {
+  try { return validatePayload(expected,true) === expected.payload; }
+  catch { return isProductionPilotOrderPayload(expected); }
+}
 function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean,productionPilot=false,commercial=false): string {
   try {
     if (!expected.payload || !Buffer.isBuffer(expected.payloadHash)

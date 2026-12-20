@@ -9,13 +9,12 @@ import { oauthMetadataScope } from '../mercadopago/oauth/oauth.metadata';
 import type { CommercialOAuthScope } from '../mercadopago/oauth/oauth.rollout';
 import { createPetAdminRouter } from './pet.routes';
 import { createPetCommercialRuntime } from './payments/commercial.runtime';
-import { resolveSupervisedCommercial } from './payments/commercial.configuration';
-import { localHistoricalRecoveryScope, PetFinancialConfigurationError } from './payments/financial.policy';
-import { createPetFinancialRuntime, createPetHistoricalRecoveryRuntime } from './payments/financial.runtime';
+import { historicalRecoveryScope, localHistoricalRecoveryScope, PetFinancialConfigurationError, sharedOrderRecoveryScope } from './payments/financial.policy';
+import { createPetHistoricalRecoveryRuntime } from './payments/financial.runtime';
+import { createCommercialPolicy } from './payments/commercial.policy';
 import { startPetHoldExpirationScheduler } from './payments/holds.scheduler';
 import { runPetHoldExpirationCycle } from './payments/holds';
 import { isPetFinancialReconciliationEnabled, startPetFinancialReconciliationScheduler } from './payments/orders.reconcile.scheduler';
-import type { ReconcileCycleResult } from './payments/orders.reconcile';
 import { createPetOrderWebhookRouter, petOrderWebhookRuntimeFromEnvironment } from './payments/webhook.routes';
 import { createPetOrderWebhookQueue } from './payments/webhook.service';
 import publicBookingRouter from './publicBooking/publicBooking.routes';
@@ -24,6 +23,8 @@ import { resolvePetRolloutLocalId } from './shared/rolloutScope';
 import { solicitudesPublicRouter } from './solicitudes/solicitudes.routes';
 import { createPetCommercialAvailability } from './shared/commercialAvailability';
 import { readCommercialAccess } from './payments/commercialAccess';
+import { createCommercialPublicBookingRouter } from './publicBooking/publicBooking.routes';
+import { resolvePetWebhookSecret } from './payments/webhook.signature';
 
 type Environment = Readonly<Record<string,string|undefined>>;
 interface LocalCommercialComposition {
@@ -46,40 +47,60 @@ function localCommercialFromEnvironment(env:Environment):LocalCommercialComposit
     fetchImpl:async()=>{throw new PetFinancialConfigurationError();}};
 }
 
-function configuredCommercial(env:Environment):LocalCommercialComposition|undefined {
-  const supervised=resolveSupervisedCommercial(env);
-  return supervised ? {...supervised,fetchImpl:fetch} : localCommercialFromEnvironment(env);
-}
+type SimulatedFinancial = Pick<LocalCommercialComposition,'cipher'|'fetchImpl'>;
 
-/** A configured production namespace is separate from the historical pilot. */
+/** Default composition: one app, a shared signed ingress, and one recovery scheduler. */
 export function mountPetBackend(app:Express,env:Environment=process.env,
-  commercial:LocalCommercialComposition|undefined=configuredCommercial(env), simulatedOAuthFetch?:typeof fetch) {
-  if (commercial && ((env.NODE_ENV==='production' && !commercial.oauthScope) || commercial.localId===8
+  commercial:LocalCommercialComposition|undefined=localCommercialFromEnvironment(env), simulatedOAuthFetch?:typeof fetch,
+  simulatedFinancial?:SimulatedFinancial) {
+  const availability=createPetCommercialAvailability(env.PET_COMMERCIAL_EXCLUDED_LOCAL_IDS);
+  const metadata=oauthMetadataScope(env);
+  const sharedHistory=metadata && historicalRecoveryScope(metadata.applicationId,metadata.environment);
+  const financial=(()=>{
+    if(commercial || (simulatedFinancial ? !localOAuthDatabaseConfigured(env) : env.NODE_ENV!=='production'))return null;
+    try {
+      const config=resolveMpOAuthRuntimeConfig(env);
+      if(config.localSandbox||!config.frontendUrl.startsWith('https:')||(env.NODE_ENV==='production'&&config.environment!=='production'))return null;
+      return {config,cipher:simulatedFinancial?.cipher??credentialCipherFromEnvironment(env),fetchImpl:simulatedFinancial?.fetchImpl??fetch};
+    }catch{return null;}
+  })();
+  const sharedSecret=resolvePetWebhookSecret(env);
+  const sharedGates={historical:!!financial&&isPetFinancialReconciliationEnabled(env),
+    commercial:!!financial&&!!sharedSecret&&env.PET_COMMERCIAL_EXECUTION_ENABLED==='true'};
+  const sharedScope=sharedHistory && sharedOrderRecoveryScope(sharedHistory,sharedGates);
+  if (commercial && (env.NODE_ENV==='production' || commercial.localId===8
     || commercial.localId===resolvePetRolloutLocalId(env) || (!commercial.oauthScope && isPetFinancialReconciliationEnabled(env))
     || (commercial.oauthScope && (commercial.oauthScope.localId!==commercial.localId
        || commercial.oauthScope.applicationId!==commercial.config.clientId || commercial.oauthScope.environment!==commercial.config.environment))
     || (commercial.executionEnabled===true && !commercial.webhookSecret))) throw new PetFinancialConfigurationError();
-  const history=commercial && localHistoricalRecoveryScope(commercial.config.clientId,commercial.config.environment,commercial.localId);
-  const runtime=commercial && history && createPetCommercialRuntime({...commercial,history,rolloutLocalIds:[commercial.localId]});
-  const recovery=commercial && history && createPetHistoricalRecoveryRuntime({db:pool,scope:history,
+  const localHistory=commercial && localHistoricalRecoveryScope(commercial.config.clientId,commercial.config.environment,commercial.localId);
+  const history=localHistory??sharedScope??undefined;
+  const runtime=commercial && localHistory ? createPetCommercialRuntime({...commercial,history:localHistory,rolloutLocalIds:[commercial.localId]})
+    : financial && history ? createPetCommercialRuntime({...financial,history,availability,
+      admissionEnabled:env.PET_COMMERCIAL_ADMISSION_ENABLED==='true',executionEnabled:sharedGates.commercial}) : null;
+  const recovery=commercial && localHistory ? createPetHistoricalRecoveryRuntime({db:pool,scope:localHistory,
     config:commercial.config,cipher:commercial.cipher,fetchImpl:commercial.fetchImpl,executionEnabled:commercial.executionEnabled,
-    oauthScope:commercial.oauthScope});
+    oauthScope:commercial.oauthScope}) : financial && sharedScope ? createPetHistoricalRecoveryRuntime({db:pool,scope:sharedScope,
+      ...financial,executionEnabled:sharedGates.historical||sharedGates.commercial}) : null;
   const queue=createPetOrderWebhookQueue(pool,env);
   const webhook=recovery && commercial?.webhookSecret ? {
     applicationId:recovery.scope.applicationId,environment:recovery.scope.environment,scope:recovery.scope,
     secret:commercial.webhookSecret,queue,
   } : null;
 
-  const availability=createPetCommercialAvailability(env.PET_COMMERCIAL_EXCLUDED_LOCAL_IDS);
-  app.use('/api/pet/admin',createPetAdminRouter(runtime ? {policy:runtime.commercial.policy,executionScope:recovery?.scope} : undefined,
-    {availability,metadataScope:oauthMetadataScope(env)}));
+  const standaloneSandbox=env.PET_FINANCIAL_PROFILE==='local_test'&&env.MP_DEPOSITS_LOCAL_SANDBOX==='true'&&localOAuthDatabaseConfigured(env);
+  const closedBooking={policy:createCommercialPolicy({history,availability}),dispatchNew:async()=>({status:'disabled'})};
+  app.use('/api/pet/admin',createPetAdminRouter(history ? {policy:runtime?.commercial.policy??closedBooking.policy,
+    executionScope:recovery?.scope,presentationOnly:!runtime} : undefined,{availability,metadataScope:metadata}));
   app.use('/api/pet/public',solicitudesPublicRouter,createPetSessionPublicRouter(history?.recoveryLocalId),
-    runtime?.publicBookingRouter ?? publicBookingRouter);
+    runtime?.publicBookingRouter ?? (standaloneSandbox ? publicBookingRouter : createCommercialPublicBookingRouter(closedBooking)));
   if (commercial?.oauthScope) {
     app.use('/api/mercadopago/webhooks/pet-commercial',createPetOrderWebhookRouter(webhook));
   }
-  app.use('/api/mercadopago/webhooks',createPetOrderWebhookRouter(commercial && !commercial.oauthScope
-    ? webhook : petOrderWebhookRuntimeFromEnvironment(env,queue)));
+  const sharedWebhook=recovery && sharedSecret ? {applicationId:recovery.scope.applicationId,environment:recovery.scope.environment,
+    scope:recovery.scope,secret:sharedSecret,queue} : null;
+  app.use('/api/mercadopago/webhooks',createPetOrderWebhookRouter(commercial
+    ? (commercial.oauthScope ? petOrderWebhookRuntimeFromEnvironment(env,queue) : webhook) : sharedWebhook));
   const allows=(localId:number|undefined)=>readCommercialAccess(pool,localId,availability);
   const oauth=(()=>{
     if(env.PET_COMMERCIAL_OAUTH_ENABLED!=='true'||(env.NODE_ENV!=='production'&&!simulatedOAuthFetch))return null;
@@ -98,37 +119,16 @@ export function mountPetBackend(app:Express,env:Environment=process.env,
   return {
     startWorkers(schedule?:Parameters<typeof startPetHoldExpirationScheduler>[0]) {
       let holdCursor=0;
-      const holds=history && resolvePetRolloutLocalId(env)!==null
+      const holds=localHistory && resolvePetRolloutLocalId(env)!==null
         ? startPetHoldExpirationScheduler(schedule,async cursor=>{
           const [pilot,commercial]=await Promise.allSettled([runPetHoldExpirationCycle(cursor,undefined,env),
-            runPetHoldExpirationCycle(holdCursor,undefined,env,history)]);
+             runPetHoldExpirationCycle(holdCursor,undefined,env,localHistory)]);
           if(commercial.status==='fulfilled')holdCursor=commercial.value.nextLocalId;
           else console.error('PET commercial hold expiration cycle failed',{class:'EXPIRATION_FAILURE'});
           if(pilot.status==='rejected')throw new PetFinancialConfigurationError();
           return pilot.value;
         },env) : startPetHoldExpirationScheduler(schedule,undefined,env,history);
-      let financial:ReturnType<typeof startPetFinancialReconciliationScheduler>|undefined;
-      let runPilot:((cursor:number)=>Promise<ReconcileCycleResult>)|undefined;
-      if (isPetFinancialReconciliationEnabled(env)) {
-        try {
-          const pilot=createPetFinancialRuntime({db:pool,env});
-          runPilot=pilot?.reconciler.runCycle;
-        } catch {
-          console.error('PET financial reconciliation unavailable',{class:'RECONCILIATION_CONFIGURATION_UNAVAILABLE'});
-        }
-      }
-      if (recovery && runPilot) {
-        const pilotCycle=runPilot;
-        let commercialCursor=0;
-        financial=startPetFinancialReconciliationScheduler(schedule,async cursor=>{
-          const [pilot,commercial]=await Promise.allSettled([pilotCycle(cursor),recovery.reconciler.runCycle(commercialCursor)]);
-          if(commercial.status==='fulfilled')commercialCursor=commercial.value.nextLocalId;
-          else console.error('PET commercial reconciliation cycle failed',{class:'RECONCILIATION_FAILURE'});
-          if(pilot.status==='rejected')throw new PetFinancialConfigurationError();
-          return pilot.value;
-        });
-      } else if (recovery) financial=startPetFinancialReconciliationScheduler(schedule,recovery.reconciler.runCycle);
-      else if (runPilot) financial=startPetFinancialReconciliationScheduler(schedule,runPilot);
+      const financial=recovery && startPetFinancialReconciliationScheduler(schedule,recovery.reconciler.runCycle);
       return {stop(){holds?.stop();financial?.stop();}};
     },
   };

@@ -16,6 +16,7 @@ import { createOrderInspection,localFinancialQueryAuthorized,type InspectionResu
 import { productionPilotCreationAllowed } from './productionPilot.admission';
 import type { FinancialOAuthContext } from '../../mercadopago/oauth/oauth.types';
 import type { MpOAuthRuntimeConfig } from '../../mercadopago/oauth/oauth.service';
+import { ORDER_CONTRACT_COLUMNS, orderAuthorityGates, permitsOrderAuthority, type PersistedOrderContract } from './orders.authority';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 const OPERATION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -144,21 +145,22 @@ export function createPetHistoricalRecoveryRuntime(input: {
     throw new PetFinancialConfigurationError();
   }
   const filter=financialScopeFilter(scope);
+  const classified=Boolean(orderAuthorityGates(scope));
   async function authorized(reader: Pick<Database,'query'>, localId:number, operationId:string,
     remote:boolean, credential?:FinancialCredential) {
     if (!validId(localId) || !OPERATION_ID.test(operationId)) return false;
-    const [rows]=await reader.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+    const [rows]=await reader.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT o.id${classified?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations o
       WHERE o.id=? AND o.local_id=? AND ${filter.sql}
       ${oauthScope?`AND o.seller_id=? AND EXISTS(SELECT 1 FROM locales l WHERE l.id=o.local_id AND l.slug=?)`:''}
       ${remote?"AND o.claim_action IN ('get','search','cancel') AND o.claim_expires_at>UTC_TIMESTAMP(3)":''}
       ${credential?'AND o.account_id=? AND o.binding_id=? AND o.seller_id=?':''}
-      ${credential&&oauthScope?`AND EXISTS(SELECT 1 FROM mp_oauth_accounts a WHERE a.id=o.account_id
+       ${credential&&(oauthScope||classified)?`AND EXISTS(SELECT 1 FROM mp_oauth_accounts a WHERE a.id=o.account_id
         AND a.application_id=o.application_id AND a.environment=o.environment AND a.credential_revision=?
         AND a.credential_state='ready' AND a.expires_at>UTC_TIMESTAMP(3)
         AND NOT EXISTS(SELECT 1 FROM mp_oauth_operations o WHERE ${impactForAccount}))`:''}`,
       [operationId,localId,...filter.values,...(oauthScope?[oauthScope.sellerId,oauthScope.slug]:[]),
-        ...(credential?[credential.accountId,credential.bindingId,credential.sellerId]:[]),...(credential&&oauthScope?[credential.credentialRevision]:[])]);
-    return rows.length===1;
+         ...(credential?[credential.accountId,credential.bindingId,credential.sellerId]:[]),...(credential&&(oauthScope||classified)?[credential.credentialRevision]:[])]);
+    return rows.length===1&&permitsOrderAuthority(scope,rows[0]);
   }
   const authorize=(localId:number,operationId:string)=>authorized(db,localId,operationId,true);
   const provider=(localId:number,operationId:string)=>createMpOAuthProvider(async (url,init)=>{
@@ -174,7 +176,7 @@ export function createPetHistoricalRecoveryRuntime(input: {
     if(oauthScope)await assertExclusiveOAuthSeller(db,oauthScope,credential.sellerId,false).catch(()=>{
       throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
     });
-  },diagnostics,{onAccessRejected:oauthScope&&commercialAccessRejection(db,oauthScope)});
+   },diagnostics,{onAccessRejected:oauthScope||classified?commercialAccessRejection(db,oauthScope??scope):undefined});
   const reconciler=createPetOrderReconciler({db,scope,resolver,gateway,diagnostics,
     dispatcher:{dispatchCreation:async()=>({status:'disabled'})}});
   return {scope,reconciler};

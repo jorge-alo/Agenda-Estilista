@@ -7,7 +7,7 @@ import type { ResultSetHeader } from 'mysql2/promise';
 import { mountPetBackend } from './pet.bootstrap';
 import { hashOpaqueSecret } from './session/opaqueSecret';
 import { selectPrivateRolloutFixture } from './shared/rolloutScope.test-support';
-import { adminStore, bindFixtureScope, cipher, fixture, harness, nextGrant, operation, pool, q, response, state, type Fixture } from './payments/financial.test-support';
+import { adminStore, bindFixtureScope, cipher, fixture, harness, nextGrant, operation, pool, q, response, seedDetachedHistory, state, type Fixture } from './payments/financial.test-support';
 import { PET_HOLD_EXPIRATION_CRON } from './payments/holds.scheduler';
 import { PET_FINANCIAL_RECONCILIATION_CRON } from './payments/orders.reconcile.scheduler';
 import { resolveSupervisedCommercial } from './payments/commercial.configuration';
@@ -17,6 +17,9 @@ import { MP_OAUTH_REDIRECT_URI } from '../mercadopago/oauth/oauth.redirect';
 import { assertExclusiveOAuthSeller } from '../mercadopago/oauth/oauth.rollout';
 import { createRuntimeMpOAuthController } from '../mercadopago/oauth/oauth.controller';
 import { createMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
+import { buildProductionPilotOrderPayload, orderPayloadHash } from './payments/orders.gateway';
+import { resolveOrderAuthority } from './payments/orders.authority';
+import { bookingPayloadHash } from './payments/bookingOperation';
 
 const loopback=globalThis.fetch;
 const jwtKey='pet-bootstrap-fixture-jwt',webhookSecret='pet-bootstrap-fixture-webhook';
@@ -49,14 +52,16 @@ const config=(b:Buyer,fetchImpl:typeof fetch,flags:{admissionEnabled?:boolean;ex
   ({localId:b.localId,config:b.config,cipher,fetchImpl,webhookSecret,...flags});
 
 async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend>[2],env:Parameters<typeof mountPetBackend>[1]={NODE_ENV:'test'},
-  options:{simulatedOAuth?:boolean;skipWorkers?:boolean;oauthFetch?:typeof fetch}={}){
+  options:{simulatedOAuth?:boolean;skipWorkers?:boolean;oauthFetch?:typeof fetch;financialFetch?:typeof fetch}={}){
   const app=express();app.use(express.json());
   if(options.simulatedOAuth){
     const simulated=resolveSupervisedCommercial(env)!;
     app.use('/fixture/previous-oauth',createMpOAuthRouter(createRuntimeMpOAuthController(env,
       {...simulated,scope:simulated.oauthScope,fetchImpl:globalThis.fetch})));
+    composition={...simulated,fetchImpl:globalThis.fetch};
   }
-  const workers=mountPetBackend(app,env,composition,options.oauthFetch);
+  const workers=mountPetBackend(app,options.simulatedOAuth?{...env,NODE_ENV:'test'}:env,composition,options.oauthFetch,
+    options.financialFetch&&{fetchImpl:options.financialFetch,cipher});
   const ticks=new Map<string,()=>Promise<void>>();
   const tasks=options.skipWorkers?null:workers.startWorkers((name,callback)=>{ticks.set(name,callback);return {stop:()=>ticks.delete(name)};});
   const server=app.listen(0,'127.0.0.1');
@@ -90,6 +95,236 @@ function webhook(api:Awaited<ReturnType<typeof http>>,id:string,valid=true,comme
 
 const oauth='/api/mercadopago/oauth';
 const capability=`${adminPath}/payments/capabilities`;
+
+function sharedFinancialEnv(f:Fixture){
+  return {NODE_ENV:'test',DB_HOST:'127.0.0.1',DB_PORT:'3307',DB_NAME:'agenda_db',JWT_SECRET:jwtKey,
+    MP_DEPOSITS_CLIENT_ID:f.ctx.applicationId,MP_DEPOSITS_CLIENT_SECRET:'fixture-only',MP_DEPOSITS_ENVIRONMENT:f.ctx.environment,
+    MP_DEPOSITS_WEBHOOK_SECRET:webhookSecret,FRONTEND_URL:f.config.frontendUrl};
+}
+
+async function admitHistorical(f:Buyer,checkout:'ready'|'uncertain'='ready'){
+  const op=await operation(f),id=op.id,key=randomUUID(),order=response(f,{id});
+  const payload=buildProductionPilotOrderPayload({operationId:id,amount:'1.00',frontendOrigin:f.config.frontendUrl,slug:'pelu2'});
+  await q(`UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=?,request_key=?,request_payload_hash=?,
+    order_id=?,checkout_url=?,checkout_state=?,create_admitted_at=created_at,next_reconcile_at=NULL WHERE id=? AND local_id=?`,
+    [payload,orderPayloadHash(payload),key,bookingPayloadHash(f.selection),order.id,checkout==='ready'?order.checkout_url:null,checkout,id,f.localId]);
+  return {...op,key,orderId:order.id};
+}
+
+test('Etapa 3 REWORK: recibo y replay exigen autoridad aun sin metadatos de aplicación o ambiente',async t=>{
+  t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
+  const buyer=await bookable(await fixture());
+  selectPrivateRolloutFixture(t,buyer.localId);
+  const valid=await admitHistorical(buyer),invalid=await admitHistorical(buyer);
+  await q('UPDATE pet_booking_operations SET order_payload_hash=? WHERE id=? AND local_id=?',
+    [Buffer.alloc(32),invalid.id,buyer.localId]);
+  const before=await state(buyer,invalid),validBefore=await state(buyer,valid);
+  let remoteCalls=0;
+  const transport:typeof fetch=async()=>{remoteCalls++;throw new Error('REMOTE_IO_FORBIDDEN');};
+  const env=sharedFinancialEnv(buyer);
+  for(const [name,metadata] of [
+    ['compartidos válidos',{}],
+    ['sin aplicación',{MP_DEPOSITS_CLIENT_ID:undefined}],
+    ['aplicación inválida',{MP_DEPOSITS_CLIENT_ID:'invalid'}],
+    ['sin ambiente',{MP_DEPOSITS_ENVIRONMENT:undefined}],
+    ['ambiente inválido',{MP_DEPOSITS_ENVIRONMENT:'invalid'}],
+  ] as const){
+    const api=await http(t,undefined,{...env,...metadata},{financialFetch:transport,skipWorkers:true});
+    try{
+      const receipts=async(op:typeof valid)=>[
+        await api.call(`${publicPath(buyer)}/reservas/${op.id}`,buyer.token),
+        await api.post(buyer,buyer.selection,op.key),
+      ];
+      for(const result of await receipts(invalid)){
+        assert.equal(result.status,200,name);
+        assert.equal(result.body.operationId,invalid.id);
+        assert.equal(result.body.estado,'pendiente_pago');
+        assert.equal(result.body.cancellationReason,null);
+        assert.equal(result.body.deposit.paymentStatus,'none');
+        assert.deepEqual(result.body.checkout,{status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'},name);
+      }
+      for(const result of await receipts(valid)){
+        assert.equal(result.status,200,name);
+        assert.equal(result.body.operationId,valid.id);
+        assert.deepEqual(result.body.checkout,{status:'ready',url:validBefore.checkout_url,code:null});
+      }
+    }finally{await api.stop();}
+  }
+  assert.equal(remoteCalls,0);
+  assert.deepEqual(await state(buyer,invalid),before);
+  assert.deepEqual(await state(buyer,valid),validBefore);
+});
+
+test('Etapa 3: un webhook y worker separan el piloto y altas automáticas con el mismo receptor',async t=>{
+  t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
+  const a=await bookable(await fixture()),b=await bookable(await fixture(a.ctx.applicationId,'7712346'));
+  const historical=await admitHistorical(a);
+  const unknown=await operation(a);
+  const unknownOrder=`ORD_${unknown.id}`;
+  await q(`UPDATE pet_booking_operations SET order_id=?,checkout_state='ready',checkout_url=?,create_admitted_at=created_at,
+    order_payload_hash=? ,next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?`,
+    [unknownOrder,response(a,unknown).checkout_url,Buffer.alloc(32),unknown.id,a.localId]);
+  const evidenceBefore=await state(a,unknown);
+  const saved=new Map<string,ReturnType<typeof response>>([[historical.orderId,response(a,historical)]]);
+  const creates:string[]=[],gets:string[]=[],searches:string[]=[];
+  const transport:typeof fetch=async(url,init)=>{
+    const target=new URL(String(url)),auth=new Headers(init?.headers).get('authorization');
+    const f=[a,b].find(s=>auth===`Bearer ${s.grant.accessToken}`);assert.ok(f);
+    if(init?.method==='POST'){
+      assert.equal(target.pathname,'/v1/orders');
+      const {external_reference:id}=JSON.parse(String(init.body));
+      const row=await state(f,{id});assert.ok(row.create_admitted_at);
+      assert.equal(resolveOrderAuthority({external_reference:row.external_reference,amount:row.amount,
+        order_payload:row.order_payload,order_payload_hash:row.order_payload_hash}),'commercial');
+      const r=response(f,{id},{total_amount:amount});saved.set(r.id,r);creates.push(id);
+      if(f===a)throw new Error('SIMULATED_LOST_RESPONSE');
+      return Response.json(r);
+    }
+    assert.equal(init?.method,'GET');
+    if(target.pathname==='/v1/orders'&&target.searchParams.has('external_reference')){
+      const id=target.searchParams.get('external_reference');assert.ok(id);searches.push(id);
+      const r=saved.get(`ORD_${id}`);assert.equal(r?.user_id,f.grant.sellerId);
+      return Response.json({paging:{total:1},data:[r]});
+    }
+    const orderId=target.pathname.split('/').pop()!;gets.push(orderId);
+    const r=saved.get(orderId);assert.equal(r?.user_id,f.grant.sellerId);
+    return Response.json(r);
+  };
+  const env={...sharedFinancialEnv(a),PET_COMMERCIAL_ADMISSION_ENABLED:'true',PET_COMMERCIAL_EXECUTION_ENABLED:'true',
+    PET_FINANCIAL_RECONCILIATION_ENABLED:'true'};
+  const active=await http(t,undefined,env,{financialFetch:transport});
+  const book=async(f:Buyer,hora:string)=>{
+    const settings=await active.call(settingsPath,f.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount});
+    assert.equal(settings.body.commercial.serviceAvailable,true);
+    const offer=(await active.call(offerPath(f),f.token)).body;
+    assert.equal(offer.deposit.available,true);
+    const body={...f.selection,hora,expectedOfferVersion:offer.offerVersion},key=randomUUID();
+    const created=await active.post(f,body,key);assert.equal(created.status,201);
+    return {body,key,id:created.body.operationId as string,checkout:created.body.checkout.status};
+  };
+  const commercial=await book(a,'12:00'),other=await book(b,'10:00');
+  assert.equal(commercial.checkout,'generating');assert.equal(other.checkout,'ready');
+  const old=await state(a,historical),next=await state(a,commercial);
+  for(const k of ['local_id','application_id','environment','account_id','binding_id','seller_id'])assert.equal(old[k],next[k]);
+  assert.equal((await q(`SELECT TIMESTAMPDIFF(SECOND,created_at,expires_at) ttl FROM pet_booking_operations WHERE id=? AND local_id=?`,[commercial.id,a.localId]))[0].ttl,900);
+  assert.equal((await active.post(a,commercial.body,commercial.key)).status,200);
+  const occupied=await active.call(`${publicPath(a)}/disponibilidad`,a.token,'POST',
+    {mascotaId:a.mascotaId,servicioId:a.servicioId,extraIds:[],fecha:date});
+  assert.equal(occupied.status,200);
+  assert.ok(!occupied.body.slots.some((slot:{horaInicio:string})=>slot.horaInicio==='12:00'));
+  assert.equal((await active.call(`${publicPath(b)}/reservas/${commercial.id}`,b.token)).status,404);
+  const otherBuyer=await q<ResultSetHeader>("INSERT INTO clientes(local_id,nombre,telefono) VALUES (?,'Otro','1123452001')",[a.localId]);
+  assert.equal((await active.call(`${publicPath(a)}/reservas/${commercial.id}`,await session(a,otherBuyer.insertId))).status,404);
+  assert.equal((await active.call(`${publicPath(a)}/reservas/${unknown.id}`,a.token)).body.checkout.status,'unavailable');
+  assert.equal((await webhook(active,unknownOrder)).status,503);
+  assert.equal((await webhook(active,historical.orderId,false)).status,401);
+  assert.equal((await webhook(active,`ORD_${other.id}`,true,true)).status,404);
+  const due=async(f:Buyer,id:string)=>q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[id,f.localId]);
+  await due(a,commercial.id);await due(b,other.id);
+  await active.stop();
+
+  const excluded=await http(t,undefined,{...env,PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(a.localId)},
+    {financialFetch:transport,skipWorkers:true});
+  assert.equal((await excluded.post(a,commercial.body,commercial.key)).status,200);
+  assert.deepEqual(await excluded.post(a,{...commercial.body,hora:'14:00'},randomUUID()),
+    {status:409,body:{error:'PET_DEPOSIT_NOT_READY'}});
+  await excluded.stop();
+
+  const historicalOnly=await http(t,undefined,{...env,PET_COMMERCIAL_EXECUTION_ENABLED:'false',PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(a.localId)},
+    {financialFetch:transport});
+  assert.deepEqual([...historicalOnly.ticks.keys()],[PET_HOLD_EXPIRATION_CRON,PET_FINANCIAL_RECONCILIATION_CRON]);
+  assert.equal((await historicalOnly.post(a,a.selection,historical.key)).body.checkout.status,'ready');
+  assert.equal((await webhook(historicalOnly,historical.orderId)).status,200);
+  const otherPending=await state(b,other);
+  assert.equal((await webhook(historicalOnly,`ORD_${other.id}`)).status,200);
+  const tick=historicalOnly.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
+  await Promise.all([tick(),tick()]);
+  assert.deepEqual(gets,[historical.orderId]);assert.deepEqual(searches,[]);
+  assert.deepEqual(await state(b,other),otherPending);
+  assert.deepEqual(await state(a,unknown),evidenceBefore);
+  await historicalOnly.stop();
+
+  // Neither admission nor eligibility nor a current active binding supplies recovery authority.
+  await seedDetachedHistory(a);
+  await q('UPDATE locales SET pet_deposit_amount=22.00 WHERE id=?',[a.localId]);
+  const paused=await http(t,undefined,{...env,PET_COMMERCIAL_ADMISSION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false',
+    PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(a.localId)},{financialFetch:transport});
+  assert.equal((await paused.post(a,commercial.body,commercial.key)).status,200);
+  const noAdmission=(await paused.call(offerPath(b),b.token)).body;
+  assert.deepEqual(await paused.post(b,{...b.selection,hora:'12:00',expectedOfferVersion:noAdmission.offerVersion},randomUUID()),
+    {status:409,body:{error:'PET_DEPOSIT_NOT_READY'}});
+  const generation=(await state(b,other)).reconcile_generation;
+  assert.equal((await webhook(paused,`ORD_${other.id}`)).status,200);
+  assert.equal((await state(b,other)).reconcile_generation,generation+1);
+  await due(a,historical.id);
+  const recovery=paused.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
+  await recovery();
+  assert.deepEqual(searches,[commercial.id]);
+  assert.equal((await state(a,commercial)).checkout_url,null);
+  assert.equal((await webhook(paused,`ORD_${commercial.id}`)).status,200);
+  await recovery();
+  const recovered=await state(a,commercial);
+  assert.equal(recovered.order_id,`ORD_${commercial.id}`);assert.equal(recovered.checkout_state,'ready');
+  assert.equal(recovered.binding_id,a.bindingId);assert.deepEqual(recovered.expires_at,next.expires_at);
+  assert.deepEqual(creates,[commercial.id,other.id]);
+  assert.equal(gets.filter(id=>id===historical.orderId).length,1);
+  assert.equal(gets.filter(id=>id===`ORD_${commercial.id}`).length,1);
+  assert.equal(gets.filter(id=>id===`ORD_${other.id}`).length,1);
+  assert.deepEqual(await state(a,unknown),evidenceBefore);
+});
+
+test('Etapa 3: gates OFF preservan recibo, historial y expiración; 404 y pago tardío no reactivan',async t=>{
+  t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
+  const a=await bookable(await fixture()),excluded=await bookable(await fixture(a.ctx.applicationId,'7712346'));
+  const old=await admitHistorical(a),path=`${publicPath(a)}/reservas/${old.id}`;
+  const env=sharedFinancialEnv(a);
+  let calls=0;
+  const transport:typeof fetch=async(url,init)=>{
+    calls++;
+    assert.equal(init?.method,'GET');assert.equal(new URL(String(url)).pathname,`/v1/orders/${old.orderId}`);
+    if(calls===1)return Response.json({error:'not_found'},{status:404});
+    return Response.json(response(a,old,{status:'processed',status_detail:'accredited',total_paid_amount:'1.00',
+      transactions:{payments:[{id:'PAY_1',status:'processed',status_detail:'accredited',amount:'1.00',paid_amount:'1.00',currency:'ARS'}],refunds:[],chargebacks:[]}}));
+  };
+  const off=await http(t,undefined,env,{financialFetch:transport});
+  assert.deepEqual([...off.ticks.keys()],[PET_HOLD_EXPIRATION_CRON]);
+  assert.equal((await webhook(off,old.orderId)).status,503);
+  assert.equal((await off.call(path,a.token)).body.checkout.status,'ready');
+  assert.equal((await off.call(`${operationsPath}?view=history`,a.admin)).body.items[0].operationId,old.id);
+  assert.equal((await off.call(`${operationsPath}/${old.id}/reconcile`,a.admin,'POST',{})).status,409);
+  assert.equal((await off.call(settingsPath,a.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount})).status,200);
+  const unavailable=(await off.call(offerPath(a),a.token)).body;
+  assert.equal(unavailable.deposit.available,false);
+  assert.deepEqual(await off.post(a,{...a.selection,hora:'12:00',expectedOfferVersion:unavailable.offerVersion},randomUUID()),
+    {status:409,body:{error:'PET_DEPOSIT_NOT_READY'}});
+  const traditional=await off.call(`${publicPath(excluded)}/turnos`,excluded.token,'POST',excluded.selection);
+  assert.equal(traditional.status,201);assert.equal(traditional.body.estado,'activo');assert.equal(traditional.body.operationId,undefined);
+  assert.equal(calls,0);
+  await q(`UPDATE turnos t JOIN pet_booking_operations o ON o.turno_id=t.id AND o.local_id=t.local_id
+    SET t.pet_deposit_expires_at=TIMESTAMPADD(SECOND,-901,o.expires_at),o.created_at=TIMESTAMPADD(SECOND,-901,o.created_at),
+      o.expires_at=TIMESTAMPADD(SECOND,-901,o.expires_at) WHERE o.id=? AND o.local_id=?`,[old.id,a.localId]);
+  await off.ticks.get(PET_HOLD_EXPIRATION_CRON)!();
+  const expired=await state(a,old);
+  assert.equal(expired.estado,'cancelado');assert.equal(expired.cancellation_reason,'expired');assert.equal(expired.payment_state,'none');
+  assert.equal((await off.call(path,a.token)).body.checkout.status,'closed');
+  const slots=await off.call(`${publicPath(a)}/disponibilidad`,a.token,'POST',
+    {mascotaId:a.mascotaId,servicioId:a.servicioId,extraIds:[],fecha:date});
+  assert.ok(slots.body.slots.some((slot:{horaInicio:string})=>slot.horaInicio==='10:00'));
+  await off.stop();
+  const recovery=await http(t,undefined,{...env,PET_FINANCIAL_RECONCILIATION_ENABLED:'true',
+    PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(a.localId)},{financialFetch:transport});
+  const tick=recovery.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
+  await tick();
+  const missing=await state(a,old);
+  assert.equal(missing.last_error_code,'PET_ORDER_NOT_FOUND');assert.equal(missing.payment_state,'none');
+  assert.equal((await webhook(recovery,old.orderId)).status,200);
+  await tick();assert.equal(calls,1); // El webhook no elimina el backoff.
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[old.id,a.localId]);
+  await tick();
+  const late=await state(a,old);
+  assert.equal(late.estado,'cancelado');assert.equal(late.order_id,old.orderId);assert.equal(late.review_reason,'PAYMENT_LATE');
+  assert.equal(late.payment_state,'paid');assert.equal(late.accredited_amount,'1.00');assert.equal(calls,2);
+});
 
 test('Etapa 1: acceso comercial automático y aislado, OAuth pausado, historial piloto y reserva tradicional intactos',async t=>{
   const pilot=await bookable(await fixture()),fresh=await bookable(await fixture()),excluded=await bookable(await fixture());
@@ -647,7 +882,7 @@ test('composición de un PET no piloto: agenda, recibo/replay y continuidad de O
   });
   const active=await http(t,config(b,transport,{admissionEnabled:true,executionEnabled:true}));
   const {body:settings}=await active.call(settingsPath,b.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount});
-  assert.equal(settings.commercial.effectiveStatus,'temporarily_unavailable');
+  assert.equal(settings.commercial.effectiveStatus,'active');
   const {body:offer}=await active.call(offerPath(b),b.token);
   const book=async(hora:string)=>{
     const key=randomUUID(),selection={...b.selection,hora};

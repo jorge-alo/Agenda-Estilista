@@ -21,7 +21,7 @@ import { pool } from '../../config/db';
 import { authorizeRole } from '../../middlewares/authorizeRole';
 import { readCommercialAccess, type CommercialSettingsAccess } from './payments/commercialAccess';
 
-export function createPetAdminRouter(commercial?:{policy:CommercialPolicy;executionScope?:HistoricalRecoveryScope},access?:CommercialSettingsAccess) {
+export function createPetAdminRouter(commercial?:{policy:CommercialPolicy;executionScope?:HistoricalRecoveryScope;presentationOnly?:boolean},access?:CommercialSettingsAccess) {
   const router = Router();
   const history = commercial?.policy.history;
   router.use("/historial", (_req, res, next) => {
@@ -47,7 +47,7 @@ export function createPetAdminRouter(commercial?:{policy:CommercialPolicy;execut
   const legacy = access ? Router().use(createPetDepositSettingsRouter(undefined,access),
     createPaymentOperationsRouter(undefined,access.availability)) : Router().use(paymentSettingsRouter,paymentOperationsRouter);
   if (commercial && history) {
-    const scoped = Router().use(createPetDepositSettingsRouter(commercial.policy,access && {...access,metadataScope:history}),
+    const scoped = Router().use(createPetDepositSettingsRouter(commercial.presentationOnly?undefined:commercial.policy,access && {...access,metadataScope:history}),
       createPaymentOperationsRouter({history,executionScope:commercial.executionScope},access?.availability));
     router.use((req:AuthRequest,res,next)=>
       (historicalScopeIncludesLocal(history,req.user?.localId) ? scoped : legacy)(req,res,next));

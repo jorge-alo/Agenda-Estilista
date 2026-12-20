@@ -15,6 +15,8 @@ import { commercialAccessRejection, createFinancialCredentialResolver } from './
 import { createFinancialDiagnostics } from './financial.diagnostics';
 import { createPetOrderDispatcher, type CommercialDispatchAuthority } from './orders.dispatch';
 import { buildCommercialOrderPayload, createOrdersGateway, orderPayloadHash, OrdersGatewayError } from './orders.gateway';
+import { ORDER_CONTRACT_COLUMNS, resolveOrderAuthority, type PersistedOrderContract } from './orders.authority';
+import type { PetCommercialAvailability } from '../shared/commercialAvailability';
 
 /** Explicit composition only. Neither bootstrap nor an environment profile selects it. */
 export function createPetCommercialRuntime(input: {
@@ -22,6 +24,7 @@ export function createPetCommercialRuntime(input: {
   history?: HistoricalRecoveryScope;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
   oauthScope?:CommercialOAuthScope;
+  availability?:PetCommercialAvailability;
 }) {
   const {cipher,fetchImpl,oauthScope} = input;
   const config = Object.freeze({...input.config});
@@ -35,12 +38,12 @@ export function createPetCommercialRuntime(input: {
     const identity = credential ? ' AND o.account_id=? AND o.binding_id=? AND o.seller_id=?' : '';
     const values = credential ? [credential.accountId,credential.bindingId,credential.sellerId] : [];
     if (phase==='historical') {
-      const [rows] = await reader.query<RowDataPacket[]>(`SELECT o.id FROM pet_booking_operations o
+      const [rows] = await reader.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT o.id,${ORDER_CONTRACT_COLUMNS} FROM pet_booking_operations o
         WHERE o.id=? AND o.local_id=? AND ${historical.sql}${identity}`,[id,localId,...historical.values,...values]);
-      return rows.length===1;
+      return rows.length===1&&resolveOrderAuthority(rows[0])==='commercial';
     }
-    if (!policy.permits(localId)) return false;
-    const [rows] = await reader.query<RowDataPacket[]>(`SELECT l.slug,o.amount,o.order_payload,o.order_payload_hash
+    if (!await policy.permits(reader,localId)) return false;
+    const [rows] = await reader.query<RowDataPacket[]>(`SELECT l.slug,o.amount,o.seller_id,o.order_payload,o.order_payload_hash
       FROM pet_booking_operations o JOIN locales l ON l.id=o.local_id
       JOIN turnos t ON t.id=o.turno_id AND t.local_id=o.local_id
       JOIN mp_oauth_bindings b ON b.id=o.binding_id AND b.local_id=o.local_id AND b.account_id=o.account_id
@@ -67,8 +70,9 @@ export function createPetCommercialRuntime(input: {
     if (rows.length!==1) return false;
     const row=rows[0];
     try {
-      if(oauthScope)await assertExclusiveOAuthSeller(reader,oauthScope,oauthScope.sellerId,false);
-      const payload=buildCommercialOrderPayload({operationId:id,amount:row.amount,slug:row.slug,frontendOrigin:policy.frontendOrigin});
+      if(oauthScope||input.availability)await assertExclusiveOAuthSeller(reader,{localId,
+        applicationId:history.applicationId,environment:history.environment},row.seller_id,false);
+      const payload=buildCommercialOrderPayload({operationId:id,amount:row.amount,slug:row.slug,frontendOrigin:config.frontendUrl});
       return row.order_payload===payload&&Buffer.isBuffer(row.order_payload_hash)&&row.order_payload_hash.equals(orderPayloadHash(payload));
     } catch { return false; }
   };
@@ -80,10 +84,10 @@ export function createPetCommercialRuntime(input: {
     if (!await authorize(db,credential.localId,credential.operationId,'sending',credential)) {
       throw new OrdersGatewayError('PET_ORDER_UNAVAILABLE');
     }
-  },diagnostics,{payloadProfile:'commercial',onAccessRejected:oauthScope&&commercialAccessRejection(db,oauthScope)});
+  },diagnostics,{payloadProfile:'commercial',onAccessRejected:oauthScope||input.availability?commercialAccessRejection(db,oauthScope??history):undefined});
   const dispatcher = createPetOrderDispatcher(db,resolver,gateway,()=>true,diagnostics,undefined,authorize);
-  const commercial: CommercialBooking = Object.freeze({policy, dispatchNew:(localId:number,id:string)=>
-    policy.permits(localId) ? dispatcher.dispatchCreation(localId,id) : Promise.resolve({status:'disabled'})});
+  const commercial: CommercialBooking = Object.freeze({policy, dispatchNew:async(localId:number,id:string)=>
+    await policy.permits(db,localId) ? dispatcher.dispatchCreation(localId,id) : {status:'disabled'}});
   const settingsRouter=Router();
   settingsRouter.use('/payments/settings',authMiddleware,requirePetBusiness);
   settingsRouter.use(createPetDepositSettingsRouter(policy));

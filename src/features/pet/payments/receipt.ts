@@ -1,5 +1,6 @@
 import type { PoolConnection, RowDataPacket } from 'mysql2/promise';
 import { bookingHistoryFilter, type HistoricalRecoveryScope } from './financial.policy';
+import { resolveOrderAuthority, type PersistedOrderContract } from './orders.authority';
 
 export const OPERATION_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const REVIEW_CODES = ['PAYMENT_LATE','PAYMENT_WITHOUT_ACTIVE_RESERVATION','FINANCIAL_MISMATCH',
@@ -13,7 +14,7 @@ export interface BookingOperationReceipt {
   deposit:{required:boolean;amount:string|null;currency:'ARS';expiresAt:string|null;paymentStatus:PaymentStatus|null;requiresReview:boolean;reviewCode:ReviewCode|null};
   checkout:{status:'not_required'|'generating'|'ready'|'unavailable'|'closed';url:string|null;code:string|null};
 }
-export interface ReceiptRow extends RowDataPacket {
+export interface ReceiptRow extends RowDataPacket, PersistedOrderContract {
   id:string;turno_id:number;request_payload_hash:Buffer;deposit_required:number;amount:string;currency:string;
   checkout_state:string;payment_state:PaymentStatus;checkout_url:string|null;last_error_code:string|null;
   order_id:string|null;initial_navigation:string|null;
@@ -45,6 +46,7 @@ export async function readReceiptRow(connection:PoolConnection,localId:number,cl
   await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR SHARE',[refs[0].turno_id,localId]);
   const filter=bookingHistoryFilter(history,'o',true);
   const [rows]=await connection.query<ReceiptRow[]>(`SELECT o.id,o.turno_id,o.request_payload_hash,o.deposit_required,
+     o.external_reference,o.order_payload,o.order_payload_hash,
      o.amount,o.currency,o.checkout_state,o.payment_state,o.checkout_url,o.last_error_code,o.cancellation_reason,o.order_id,
      JSON_UNQUOTE(JSON_EXTRACT(o.financial_evidence,'$.initialNavigation')) AS initial_navigation,
     o.requires_review,o.review_reason,DATE_FORMAT(t.fecha,'%Y-%m-%d') AS fecha,TIME_FORMAT(t.hora,'%H:%i') AS hora,
@@ -79,6 +81,10 @@ export function projectReceipt(row:ReceiptRow,clock:string):BookingOperationRece
     requiresReview:row.requires_review===1,reviewCode};
   const closed=expired||receipt.estado!=='pendiente_pago'||['paid','closed_unpaid','refunded','disputed'].includes(row.payment_state);
   if(closed){receipt.checkout={status:'closed',url:null,code:reviewCode?'PET_PAYMENT_REQUIRES_REVIEW':null};return receipt;}
+  // Read scope governs visibility, not whether the persisted Order can authorize Checkout.
+  if(row.external_reference!==row.id||!resolveOrderAuthority(row)){
+    receipt.checkout={status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'};return receipt;
+  }
   if(row.requires_review){receipt.checkout={status:'unavailable',url:null,code:reviewCode==='CREDENTIAL_UNAVAILABLE'?'PET_MP_CREDENTIAL_UNAVAILABLE':'PET_PAYMENT_REQUIRES_REVIEW'};return receipt;}
   if(!['none','pending'].includes(row.payment_state)){
     receipt.checkout={status:'unavailable',url:null,code:'PET_PAYMENT_VERIFICATION_DELAYED'};return receipt;

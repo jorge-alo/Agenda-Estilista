@@ -3,6 +3,7 @@ import { credentialCipherFromEnvironment } from '../../mercadopago/oauth/credent
 import { validId, validMpId, type MpEnvironment } from '../../mercadopago/oauth/oauth.types';
 import { inspectLocalFinancialConfiguration } from './financial.configuration';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
+import type { OrderAuthorityGates } from './orders.authority';
 
 type Environment = Readonly<Record<string, string | undefined>>;
 export type PetBookingMode = 'pilot_compatible' | 'required';
@@ -21,6 +22,7 @@ export interface FinancialOperationScope {
 export interface HistoricalRecoveryScope extends FinancialOperationScope {
   readonly historicalRecovery: true;
   readonly recoveryLocalId?: number;
+  readonly authorityGates?: OrderAuthorityGates;
   readonly local?: never;
   readonly pilot?: never;
 }
@@ -37,6 +39,10 @@ export function isHistoricalRecoveryScope(scope: FinancialOperationScope | undef
 export function localHistoricalRecoveryScope(applicationId: string, environment: MpEnvironment, localId: number) {
   if (!validId(localId)) throw new PetFinancialConfigurationError();
   return Object.freeze({ ...historicalRecoveryScope(applicationId, environment), recoveryLocalId: localId });
+}
+export function sharedOrderRecoveryScope(history: HistoricalRecoveryScope, gates: OrderAuthorityGates): HistoricalRecoveryScope {
+  if (!isHistoricalRecoveryScope(history) || history.recoveryLocalId !== undefined) throw new PetFinancialConfigurationError();
+  return Object.freeze({...history,authorityGates:Object.freeze({...gates})});
 }
 export function historicalScopeIncludesLocal(scope: HistoricalRecoveryScope, localId: unknown): boolean {
   return validId(localId) && isHistoricalRecoveryScope(scope)

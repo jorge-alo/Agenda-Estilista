@@ -34,8 +34,8 @@ async function presentation(connection:PoolConnection,localId:number,access:Comm
 async function estado(connection:PoolConnection,localId:number,row:LocalRow,commercial?:CommercialPolicy,access?:CommercialSettingsAccess):Promise<PetDepositSettings> {
   const saved={pet_deposit_enabled:row.pet_deposit_enabled===1,pet_deposit_amount:row.pet_deposit_amount,currency:'ARS' as const};
   if(!access&&!commercial&&!isPetRolloutLocal(row))return {...saved,mpConfigured:row.legacy_configured===1};
-  const integration=access?await presentation(connection,localId,access)
-    :commercial?await commercial.integration(connection,localId):await readDepositIntegration(connection,localId);
+  const integration=commercial?await commercial.integration(connection,localId):access?await presentation(connection,localId,access)
+    :await readDepositIntegration(connection,localId);
   const serviceAvailable = saved.pet_deposit_enabled && saved.pet_deposit_amount !== null
     && /^(?:0|[1-9]\d{0,7})\.\d{2}$/.test(saved.pet_deposit_amount) && saved.pet_deposit_amount !== '0.00'
     && integration.serviceAvailable;

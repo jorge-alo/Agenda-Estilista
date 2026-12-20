@@ -8,22 +8,29 @@ import { historicalScopeIncludesLocal, isHistoricalRecoveryScope, PetFinancialCo
 import { BookingOperationError } from './bookingOperation';
 import type { DepositPolicyRow } from './booking.policy';
 import type { PetDepositSettings } from './settings.types';
+import type { PetCommercialAvailability } from '../shared/commercialAvailability';
+import { readCommercialAccess } from './commercialAccess';
 
 type Reader = Pick<PoolConnection, 'query'>;
 export function createCommercialPolicy(input: {
-  history: HistoricalRecoveryScope; frontendOrigin: string;
+  history?: HistoricalRecoveryScope; frontendOrigin?: string;
   admissionEnabled?: boolean; executionEnabled?: boolean; rolloutLocalIds?: readonly number[];
-  cipher: CredentialCipher; oauthScope?:CommercialOAuthScope;
+  cipher?: CredentialCipher; oauthScope?:CommercialOAuthScope; availability?:PetCommercialAvailability;
 }) {
-  if (!isHistoricalRecoveryScope(input.history)) throw new PetFinancialConfigurationError();
-  const history = Object.freeze({...input.history});
-  let origin: URL;
-  try { origin = new URL(input.frontendOrigin); } catch { throw new PetFinancialConfigurationError(); }
-  if (origin.protocol !== 'https:' || origin.origin !== input.frontendOrigin) throw new PetFinancialConfigurationError();
+  if (input.history && !isHistoricalRecoveryScope(input.history)) throw new PetFinancialConfigurationError();
+  const history = input.history && Object.freeze({...input.history});
+  const frontendOrigin=input.frontendOrigin;
+  if (frontendOrigin!==undefined) {
+    let origin: URL;
+    try { origin = new URL(frontendOrigin); } catch { throw new PetFinancialConfigurationError(); }
+    if (origin.protocol !== 'https:' || origin.origin !== frontendOrigin) throw new PetFinancialConfigurationError();
+  }
   const allowlist = new Set(input.rolloutLocalIds ?? []);
-  if (![...allowlist].every(id=>validId(id)&&historicalScopeIncludesLocal(history,id))) throw new PetFinancialConfigurationError();
-  const enabled = input.admissionEnabled === true && input.executionEnabled === true;
-  const permits = (localId: number) => enabled && allowlist.has(localId);
+  if (![...allowlist].every(id=>validId(id)&&history&&historicalScopeIncludesLocal(history,id))) throw new PetFinancialConfigurationError();
+  const enabled = Boolean(history&&frontendOrigin&&input.cipher) && input.admissionEnabled === true && input.executionEnabled === true;
+  const includesLocal = (id:number) => input.availability ? validId(id) : !!history && historicalScopeIncludesLocal(history,id);
+  const permits = (reader:Reader, localId: number) => enabled && includesLocal(localId)
+    && (input.availability ? readCommercialAccess(reader,localId,input.availability) : allowlist.has(localId));
 
   function deposit(row: DepositPolicyRow) {
     if (row.pet_deposit_enabled === 0) return { required: false, amount: null } as const;
@@ -35,10 +42,12 @@ export function createCommercialPolicy(input: {
 
   async function integration(reader: Reader, localId: number) {
     try {
+      if(!history)throw new PetFinancialConfigurationError();
       const metadata = await readLocalOAuthMetadata(reader, localId, history);
       const receiver = metadata.receiver;
+      const permitted=await permits(reader,localId);
       let usable=false;
-      if (receiver && metadata.metadataAvailable && permits(localId)) {
+      if (receiver && metadata.metadataAvailable && permitted && input.cipher) {
         try {
           const scope=input.oauthScope;
           const [rows]=await reader.query<RowDataPacket[]>(`SELECT a.credentials_ciphertext FROM mp_oauth_bindings b
@@ -51,18 +60,19 @@ export function createCommercialPolicy(input: {
           [receiver.bindingId,localId,receiver.accountId,history.applicationId,history.environment,scope?.sellerId??receiver.sellerId,
             ...(scope?[scope.slug]:[])]);
           if(rows.length===1) {
-            if(scope) await assertExclusiveOAuthSeller(reader,scope,receiver.sellerId,false);
+            if(scope||input.availability)await assertExclusiveOAuthSeller(reader,{localId,
+              applicationId:history.applicationId,environment:history.environment},receiver.sellerId,false);
             const pair=JSON.parse(input.cipher.decrypt(rows[0].credentials_ciphertext,accountAAD(history,receiver.sellerId))) as Record<string,unknown>;
             usable=typeof pair?.accessToken==='string'&&pair.accessToken.length>0&&pair.accessToken.length<=8192
               &&!/[\s\x00-\x1f\x7f]/.test(pair.accessToken);
           }
         } catch {/* Linked but unusable; don't expose decryption or exclusivity details. */}
       }
-      const serviceAvailable = permits(localId) && usable;
+      const serviceAvailable = permitted && usable;
       const readiness: NonNullable<PetDepositSettings['depositReadiness']> = serviceAvailable ? 'ready'
-        : !metadata.linked ? 'not_linked' : !metadata.metadataAvailable || (permits(localId) && !usable) ? 'credential_unavailable' : 'integration_unavailable';
-      const credentialStatus=metadata.accountInReview && input.oauthScope ? 'reconnect_required'
-        : metadata.metadataAvailable && permits(localId) && !usable ? 'unknown_or_review' : metadata.credentialStatus;
+        : !metadata.linked ? 'not_linked' : !metadata.metadataAvailable || (permitted && !usable) ? 'credential_unavailable' : 'integration_unavailable';
+      const credentialStatus=metadata.accountInReview && (input.oauthScope||input.availability) ? 'reconnect_required'
+        : metadata.metadataAvailable && permitted && !usable ? 'unknown_or_review' : metadata.credentialStatus;
       return { mpConfigured: metadata.linked, readiness, serviceAvailable, receiver: serviceAvailable ? receiver : null,
         connection: !metadata.linked ? 'not_linked' as const : credentialStatus === 'reconnect_required'
           ? 'reconnect_required' as const : 'linked' as const, credentialStatus };
@@ -72,7 +82,7 @@ export function createCommercialPolicy(input: {
     }
   }
 
-  return Object.freeze({history, frontendOrigin: origin.origin, permits, deposit, integration});
+  return Object.freeze({history, frontendOrigin, includesLocal, permits, deposit, integration});
 }
 
 export function validCommercialAmount(amount: string) {

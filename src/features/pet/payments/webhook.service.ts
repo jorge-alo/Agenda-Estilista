@@ -2,6 +2,7 @@ import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql
 import { financialScopeFilter, isHistoricalRecoveryScope, type FinancialOperationScope } from './financial.policy';
 import { isPetRolloutLocal, resolvePetRolloutLocalId } from '../shared/rolloutScope';
 import { preserveJournalRetryAfter, prioritizeReconcile } from './orders.schedule';
+import { ORDER_CONTRACT_COLUMNS, orderAuthorityGates, resolveOrderAuthority, type PersistedOrderContract } from './orders.authority';
 
 type Database = Pick<Pool, 'query' | 'getConnection'>;
 export class PetWebhookQueueError extends Error { constructor() { super('PET_WEBHOOK_QUEUE_UNAVAILABLE'); } }
@@ -34,11 +35,17 @@ export function createPetOrderWebhookQueue(db: Database, env: Readonly<Record<st
         await connection.commit(); return false;
       }
       await connection.query('SELECT id FROM turnos WHERE id=? AND local_id=? FOR UPDATE', [turnoId,localId]);
-      const [rows] = await connection.query<RowDataPacket[]>(`SELECT id FROM pet_booking_operations
+      const gates=orderAuthorityGates(scope);
+      const [rows] = await connection.query<(RowDataPacket & PersistedOrderContract)[]>(`SELECT id${gates?`,${ORDER_CONTRACT_COLUMNS}`:''} FROM pet_booking_operations
         WHERE id=? AND local_id=? AND turno_id=? AND deposit_required=1 AND application_id=? AND environment=? AND order_id=?
           AND ${filter.sql} FOR UPDATE`,
         [operationId,localId,turnoId,applicationId,environment,orderId,...filter.values]);
       if (rows.length !== 1) { await connection.commit(); return false; }
+      if(gates){
+        const authority=resolveOrderAuthority(rows[0]);
+        if(!authority)throw new PetWebhookQueueError();
+        if(!gates[authority]){await connection.commit();return false;}
+      }
       await preserveJournalRetryAfter(connection,localId,operationId);
       const [updated] = await connection.query<ResultSetHeader>(`UPDATE pet_booking_operations SET
         next_reconcile_at=${prioritizeReconcile},reconcile_generation=reconcile_generation+1,
