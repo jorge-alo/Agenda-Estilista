@@ -4,6 +4,7 @@ import { OPERATION_UUID, REVIEW_CODES, receiptClock, utcMillis } from './receipt
 import { isPetRolloutLocal } from '../shared/rolloutScope';
 import { resolvePetFinancialPolicy, financialScopeFilter, bookingHistoryFilter, historicalScopeIncludesLocal, isHistoricalRecoveryScope, type FinancialOperationScope, type HistoricalRecoveryScope } from './financial.policy';
 import { preserveJournalRetryAfter, prioritizeReconcile, reconcileError } from './orders.schedule';
+import type { PetCommercialAvailability } from '../shared/commercialAvailability';
 
 export class PaymentOperationError extends Error {
   constructor(readonly status:number,readonly code:string,readonly current?:PaymentOperationDetail){super(code);}
@@ -123,17 +124,21 @@ function dto(row:OperationRow,clock:string,detail=false):PaymentOperationDetail{
       overdue:status==='scheduled'&&next!==null&&Date.parse(clock)-Date.parse(next)>30000},
     seller:{id:row.seller_id,environment:row.environment},...(detail?{orderId:row.order_id,financialSummary:summary(row.financial_evidence)}:{})};
 }
-async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:PoolConnection)=>Promise<T>,history?:HistoricalRecoveryScope):Promise<T>{
+async function authorized<T>(actor:PaymentActor,write:boolean,fn:(connection:PoolConnection,hasHistory:boolean)=>Promise<T>,
+  history?:HistoricalRecoveryScope,access?:PetCommercialAvailability,allowEmpty=false):Promise<T>{
   if(!validId(actor.localId)||!validId(actor.userId))throw new PaymentOperationError(401,'UNAUTHORIZED');
   const connection=await pool.getConnection();
   try{
     await connection.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await connection.beginTransaction();
-    const [local]=await connection.query<RowDataPacket[]>(`SELECT id,slug,business_type FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
-    if(local.length!==1||(history?!historicalScopeIncludesLocal(history,actor.localId)
-      :!isPetRolloutLocal(local[0] as RowDataPacket & {id:number;slug:string;business_type:string})))throw notFound();
+    const [local]=await connection.query<(RowDataPacket & {id:number;slug:string;business_type:string;activo:number})[]>(
+      `SELECT id,slug,business_type,activo FROM locales WHERE id=? AND business_type='PET_GROOMING' ${write?'FOR UPDATE':'FOR SHARE'}`,[actor.localId]);
+    if(local.length!==1)throw notFound();
+    if(access&&!access.allows(local[0]))throw new PaymentOperationError(403,'PET_COMMERCIAL_UNAVAILABLE');
+    const hasHistory=history?historicalScopeIncludesLocal(history,actor.localId):isPetRolloutLocal(local[0]);
+    if(!hasHistory&&!(access&&allowEmpty))throw notFound();
     const [user]=await connection.query<RowDataPacket[]>("SELECT id FROM usuarios WHERE id=? AND local_id=? AND rol='admin' AND activo=1 FOR SHARE",[actor.userId,actor.localId]);
     if(local.length!==1||user.length!==1)throw new PaymentOperationError(403,'FORBIDDEN');
-    const value=await fn(connection);await connection.commit();return value;
+    const value=await fn(connection,hasHistory);await connection.commit();return value;
   }catch(error){try{await connection.rollback();}catch{/* HTTP errors sanitized */}throw error;}
   finally{connection.release();}
 }
@@ -155,7 +160,7 @@ function reconciliationScope(actor:PaymentActor,continuity?:PaymentContinuity):F
     if(policy.profile==='production_pilot'&&policy.executionEnabled&&policy.scope.local?.localId===actor.localId)return policy.scope;
   }catch{ /* Missing/invalid configuration never permits queue work. */ }
 }
-export async function getPaymentOperation(actor:PaymentActor,value:unknown,continuity?:PaymentContinuity){
+export async function getPaymentOperation(actor:PaymentActor,value:unknown,continuity?:PaymentContinuity,access?:PetCommercialAvailability){
   const history=continuity?.history;
   const operationId=id(value);return authorized(actor,false,async connection=>{
     const filter=bookingHistoryFilter(history);
@@ -170,7 +175,7 @@ export async function getPaymentOperation(actor:PaymentActor,value:unknown,conti
       canRequestReconciliation=eligible.length===1;
     }
     return {...dto(rows[0],await receiptClock(connection),true),canRequestReconciliation};
-  },history);
+  },history,access);
 }
 
 // A live hold is a reservation fact, independent of the financial result.
@@ -199,7 +204,7 @@ async function listView(connection:PoolConnection,localId:number,view:OperationV
   return rows;
 }
 
-export async function listPaymentOperations(actor:PaymentActor,query:Record<string,unknown>,history?:HistoricalRecoveryScope){
+export async function listPaymentOperations(actor:PaymentActor,query:Record<string,unknown>,history?:HistoricalRecoveryScope,access?:PetCommercialAvailability){
   if(Object.keys(query).some(key=>!['review','limit','cursor','view'].includes(key)))throw invalid();
   const view=query.view;
   if(view!==undefined&&((view!=='activity'&&view!=='history')||query.review!==undefined))throw invalid();
@@ -222,7 +227,8 @@ export async function listPaymentOperations(actor:PaymentActor,query:Record<stri
       }
     }catch{throw invalid();}
   }
-  return authorized(actor,false,async connection=>{
+  return authorized(actor,false,async (connection,hasHistory)=>{
+    if(!hasHistory)return {items:[],reviewCount:0,nextCursor:null};
     const scope=bookingHistoryFilter(history),countScope=bookingHistoryFilter(history,'');
     const clock=await receiptClock(connection);
     const values:unknown[]=[actor.localId,...scope.values];let filter=history?` AND ${scope.sql}`:'';
@@ -239,9 +245,9 @@ export async function listPaymentOperations(actor:PaymentActor,query:Record<stri
     return {items:items.map(row=>dto(row,clock)),reviewCount:Number(count[0].total),nextCursor:more&&last?
       Buffer.from(JSON.stringify(view?{v:2,localId:actor.localId,view,rank:last.view_rank,at:last.view_at,id:last.id}:
         {v:1,localId:actor.localId,review,required:last.requires_review,at:last.sort_at,id:last.id})).toString('base64url'):null};
-  },history);
+  },history,access,true);
 }
-export async function acknowledgePaymentOperation(actor:PaymentActor,value:unknown,body:unknown,history?:HistoricalRecoveryScope){
+export async function acknowledgePaymentOperation(actor:PaymentActor,value:unknown,body:unknown,history?:HistoricalRecoveryScope,access?:PetCommercialAvailability){
   const operationId=id(value);
   if(!body||typeof body!=='object'||Array.isArray(body)||Object.keys(body).length!==1||!('expectedVersion'in body)
     ||typeof body.expectedVersion!=='number'||!Number.isSafeInteger(body.expectedVersion)||body.expectedVersion<1)throw invalid();
@@ -253,7 +259,7 @@ export async function acknowledgePaymentOperation(actor:PaymentActor,value:unkno
         updated_at=UTC_TIMESTAMP(3),version=version+1 WHERE id=? AND local_id=? AND version=?`,[actor.userId,operationId,actor.localId,body.expectedVersion]);
     }
     return dto(await locked(connection,actor.localId,operationId,history),await receiptClock(connection),true);
-  },history);
+  },history,access);
 }
 export async function requestPaymentReconciliation(actor:PaymentActor,value:unknown,body:unknown,continuity?:PaymentContinuity){
   const operationId=id(value);

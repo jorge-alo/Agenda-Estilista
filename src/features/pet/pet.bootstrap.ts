@@ -2,8 +2,8 @@ import type { Express } from 'express';
 import { pool } from '../../config/db';
 import { credentialCipherFromEnvironment, type CredentialCipher } from '../mercadopago/oauth/credentialCipher';
 import { localOAuthDatabaseConfigured, resolveMpOAuthRuntimeConfig, type MpOAuthRuntimeConfig } from '../mercadopago/oauth/oauth.config';
-import { createRuntimeMpOAuthController } from '../mercadopago/oauth/oauth.controller';
-import { createMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
+import { createPausedMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
+import { oauthMetadataScope } from '../mercadopago/oauth/oauth.metadata';
 import type { CommercialOAuthScope } from '../mercadopago/oauth/oauth.rollout';
 import { createPetAdminRouter } from './pet.routes';
 import { createPetCommercialRuntime } from './payments/commercial.runtime';
@@ -20,6 +20,8 @@ import publicBookingRouter from './publicBooking/publicBooking.routes';
 import { createPetSessionPublicRouter } from './session/session.routes';
 import { resolvePetRolloutLocalId } from './shared/rolloutScope';
 import { solicitudesPublicRouter } from './solicitudes/solicitudes.routes';
+import { createPetCommercialAvailability } from './shared/commercialAvailability';
+import { readCommercialAccess } from './payments/commercialAccess';
 
 type Environment = Readonly<Record<string,string|undefined>>;
 interface LocalCommercialComposition {
@@ -66,7 +68,9 @@ export function mountPetBackend(app:Express,env:Environment=process.env,
     secret:commercial.webhookSecret,queue,
   } : null;
 
-  app.use('/api/pet/admin',createPetAdminRouter(runtime ? {policy:runtime.commercial.policy,executionScope:recovery?.scope} : undefined));
+  const availability=createPetCommercialAvailability(env.PET_COMMERCIAL_EXCLUDED_LOCAL_IDS);
+  app.use('/api/pet/admin',createPetAdminRouter(runtime ? {policy:runtime.commercial.policy,executionScope:recovery?.scope} : undefined,
+    {availability,metadataScope:oauthMetadataScope(env)}));
   app.use('/api/pet/public',solicitudesPublicRouter,createPetSessionPublicRouter(history?.recoveryLocalId),
     runtime?.publicBookingRouter ?? publicBookingRouter);
   if (commercial?.oauthScope) {
@@ -74,8 +78,7 @@ export function mountPetBackend(app:Express,env:Environment=process.env,
   }
   app.use('/api/mercadopago/webhooks',createPetOrderWebhookRouter(commercial && !commercial.oauthScope
     ? webhook : petOrderWebhookRuntimeFromEnvironment(env,queue)));
-  app.use('/api/mercadopago/oauth',createMpOAuthRouter(createRuntimeMpOAuthController(env,
-    commercial?.oauthScope ? {...commercial,scope:commercial.oauthScope} : undefined)));
+  app.use('/api/mercadopago/oauth',createPausedMpOAuthRouter(localId=>readCommercialAccess(pool,localId,availability)));
 
   return {
     startWorkers(schedule?:Parameters<typeof startPetHoldExpirationScheduler>[0]) {

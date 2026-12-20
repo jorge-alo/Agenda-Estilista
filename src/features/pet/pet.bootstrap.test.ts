@@ -14,6 +14,9 @@ import { resolveSupervisedCommercial } from './payments/commercial.configuration
 import { inspectCommercialPreflight } from './payments/commercial.preflight';
 import { accountAAD } from '../mercadopago/oauth/oauth.store';
 import { MP_OAUTH_REDIRECT_URI } from '../mercadopago/oauth/oauth.redirect';
+import { assertExclusiveOAuthSeller } from '../mercadopago/oauth/oauth.rollout';
+import { createRuntimeMpOAuthController } from '../mercadopago/oauth/oauth.controller';
+import { createMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
 
 const loopback=globalThis.fetch;
 const jwtKey='pet-bootstrap-fixture-jwt',webhookSecret='pet-bootstrap-fixture-webhook';
@@ -45,14 +48,20 @@ const amount='12.34';
 const config=(b:Buyer,fetchImpl:typeof fetch,flags:{admissionEnabled?:boolean;executionEnabled?:boolean}={})=>
   ({localId:b.localId,config:b.config,cipher,fetchImpl,webhookSecret,...flags});
 
-async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend>[2],env:Parameters<typeof mountPetBackend>[1]={NODE_ENV:'test'}){
+async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend>[2],env:Parameters<typeof mountPetBackend>[1]={NODE_ENV:'test'},
+  options:{simulatedOAuth?:boolean;skipWorkers?:boolean}={}){
   const app=express();app.use(express.json());
+  if(options.simulatedOAuth){
+    const simulated=resolveSupervisedCommercial(env)!;
+    app.use('/fixture/previous-oauth',createMpOAuthRouter(createRuntimeMpOAuthController(env,
+      {...simulated,scope:simulated.oauthScope,fetchImpl:globalThis.fetch})));
+  }
   const workers=mountPetBackend(app,env,composition);
   const ticks=new Map<string,()=>Promise<void>>();
-  const tasks=workers.startWorkers((name,callback)=>{ticks.set(name,callback);return {stop:()=>ticks.delete(name)};});
+  const tasks=options.skipWorkers?null:workers.startWorkers((name,callback)=>{ticks.set(name,callback);return {stop:()=>ticks.delete(name)};});
   const server=app.listen(0,'127.0.0.1');
   async function stop(){
-    tasks.stop();
+    tasks?.stop();
     if (server.listening){server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));}
   }
   t.after(stop);
@@ -63,6 +72,7 @@ async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend
     const res=await loopback(`http://127.0.0.1:${port}${path}`,{method,redirect:'manual',signal:AbortSignal.timeout(8000),
       headers:{...(token?{Authorization:`Bearer ${token}`} : {}),...(body?{'Content-Type':'application/json'}:{}),...headers},
       body:body?JSON.stringify(body):undefined});
+    if(path.startsWith(capability)||path.startsWith(oauth))assert.equal(res.headers.get('cache-control'),'no-store');
     return {status:res.status,body:res.headers.get('content-type')?.includes('json')?await res.json():await res.text(),
       ...(res.status===303?{location:res.headers.get('location')}: {})};
   }
@@ -79,6 +89,76 @@ function webhook(api:Awaited<ReturnType<typeof http>>,id:string,valid=true,comme
 }
 
 const oauth='/api/mercadopago/oauth';
+const capability=`${adminPath}/payments/capabilities`;
+
+test('Etapa 1: acceso comercial automático y aislado, OAuth pausado, historial piloto y reserva tradicional intactos',async t=>{
+  const pilot=await bookable(await fixture()),fresh=await bookable(await fixture()),excluded=await bookable(await fixture());
+  const beauty=await bookable(await fixture());
+  await q("UPDATE locales SET business_type='BEAUTY' WHERE id=?",[beauty.localId]);
+  await q('DELETE FROM mp_oauth_bindings WHERE local_id=? AND id=?',[fresh.localId,fresh.bindingId]);
+  await q('UPDATE locales SET pet_deposit_amount=12.34 WHERE id=?',[pilot.localId]);
+  const historical=await operation(pilot);
+  selectPrivateRolloutFixture(t,pilot.localId);
+  const pilotEnv={NODE_ENV:'test',JWT_SECRET:jwtKey,PET_FINANCIAL_PROFILE:'disabled',PET_BOOKING_MODE:'pilot_compatible',
+    PET_FINANCIAL_PILOT_LOCAL_ID:String(pilot.localId),MP_DEPOSITS_CLIENT_ID:pilot.ctx.applicationId,MP_DEPOSITS_ENVIRONMENT:'test'};
+  t.mock.property(process,'env',{...process.env,...pilotEnv});
+  const before=await state(pilot,historical);
+  const credentials=()=>q(`SELECT a.credential_revision,a.credentials_ciphertext,b.* FROM mp_oauth_accounts a
+    JOIN mp_oauth_bindings b ON b.account_id=a.id WHERE b.local_id=? AND b.id=?`,[pilot.localId,pilot.bindingId]);
+  const original=await credentials();
+  const env={...pilotEnv,PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(excluded.localId)};
+  const api=await http(t,undefined,env);
+  assert.equal((await api.call(capability)).status,401);
+  for(const [f,available] of [[pilot,true],[fresh,true],[excluded,false],[beauty,false]] as const){
+    assert.deepEqual(await api.call(`${capability}?localId=${pilot.localId}`,f.admin),
+      {status:200,body:{localId:f.localId,commercialAvailable:available}});
+  }
+  const initial=await api.call(settingsPath,fresh.admin);
+  assert.deepEqual(initial,{status:200,body:{pet_deposit_enabled:false,pet_deposit_amount:null,currency:'ARS',mpConfigured:false,
+    depositReadiness:'not_linked',commercial:{version:1,connection:'not_linked',credentialStatus:'unknown_or_review',
+      serviceAvailable:false,effectiveStatus:'not_linked'}}});
+  assert.equal((await api.call(settingsPath,fresh.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount})).status,409);
+  const linked=await api.call(settingsPath,pilot.admin);
+  assert.equal(linked.body.commercial.connection,'linked');
+  assert.equal(linked.body.commercial.serviceAvailable,false);
+  assert.equal(linked.body.pet_deposit_amount,amount);
+  const list=await api.call(`${operationsPath}?view=history`,pilot.admin);
+  assert.deepEqual(list.body.items.map((item:{operationId:string})=>item.operationId),[historical.id]);
+  const detail=`${operationsPath}/${historical.id}`;
+  assert.equal((await api.call(detail,pilot.admin)).body.canRequestReconciliation,false);
+  assert.deepEqual((await api.call(`${operationsPath}?view=activity`,fresh.admin)).body,{items:[],reviewCount:0,nextCursor:null});
+  assert.equal((await api.call(detail,fresh.admin)).status,404);
+  assert.equal((await api.call(`${detail}/reconcile`,fresh.admin,'POST',{})).status,404);
+  assert.equal((await api.call(`${detail}/reconcile`,pilot.admin,'POST',{})).status,409);
+  assert.equal((await api.call(settingsPath,excluded.admin)).status,403);
+  assert.equal((await api.call(settingsPath,excluded.admin,'PUT',{pet_deposit_enabled:false,pet_deposit_amount:amount})).status,403);
+  assert.equal((await api.call(`${operationsPath}?view=activity`,excluded.admin)).status,403);
+  assert.equal((await api.call(detail,excluded.admin)).status,403);
+  assert.equal((await api.call(`${detail}/acknowledge`,excluded.admin,'POST',{expectedVersion:1})).status,403);
+  assert.equal((await api.call(settingsPath,beauty.admin)).status,403);
+  const attempt=await adminStore.createAttempt(pilot.ctx,MP_OAUTH_REDIRECT_URI);
+  assert.equal((await api.call(`${oauth}/callback?state=${attempt.state}&code=fixture`)).status,503);
+  for(const [path,method] of [['status','GET'],['start','POST'],['confirm','POST'],['refresh','POST'],['binding','DELETE']]){
+    assert.equal((await api.call(`${oauth}/${path}`,pilot.admin,method)).status,503);
+    assert.equal((await api.call(`${oauth}/${path}`,excluded.admin,method)).status,403);
+  }
+  await assert.rejects(assertExclusiveOAuthSeller(pool,{...pilot.ctx,localId:fresh.localId},pilot.grant.sellerId,false),{code:'SELLER_CHANGE_UNAVAILABLE'});
+  const traditional=await api.call(`${publicPath(excluded)}/turnos`,excluded.token,'POST',excluded.selection);
+  assert.equal(traditional.status,201);assert.equal(traditional.body.estado,'activo');
+  assert.deepEqual(await q('SELECT id FROM pet_booking_operations WHERE local_id IN (?,?)',[fresh.localId,excluded.localId]),[]);
+  const invalid=await http(t,undefined,{...env,PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:`${excluded.localId},invalid`});
+  assert.equal((await invalid.call(capability,pilot.admin)).body.commercialAvailable,false);
+  assert.equal((await invalid.call(settingsPath,pilot.admin)).status,403);
+  assert.equal((await invalid.call(detail,pilot.admin)).status,403);
+  const reopened=await http(t,undefined,pilotEnv);
+  assert.equal((await reopened.call(capability,excluded.admin)).body.commercialAvailable,true);
+  assert.equal((await reopened.call(settingsPath,excluded.admin)).body.pet_deposit_amount,null);
+  await q('UPDATE locales SET activo=0 WHERE id=?',[fresh.localId]);
+  assert.equal((await reopened.call(capability,fresh.admin)).body.commercialAvailable,false);
+  assert.equal((await reopened.call(settingsPath,fresh.admin)).status,403);
+  assert.deepEqual(await credentials(),original);
+  assert.deepEqual(await state(pilot,historical),before);
+});
 function supervised(b:Buyer, extra:Record<string,string>={}) {
   return {NODE_ENV:'production',PET_COMMERCIAL_SUPERVISED_ENABLED:'true',PET_COMMERCIAL_SUPERVISED_LOCAL_ID:String(b.localId),
     PET_COMMERCIAL_SUPERVISED_SLUG:b.slug,PET_COMMERCIAL_SUPERVISED_SELLER_ID:b.grant.sellerId,
@@ -147,15 +227,15 @@ test('supervisado: el preflight es de lectura, acepta el alcance y veta identida
   assert.deepEqual(await inspectCommercialPreflight(unavailable,env),{status:'NO_GO',blockers:['DATABASE_UNAVAILABLE']});
 });
 
-test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar acceso y recuperación de la misma Order',async t=>{
+test('runtime supervisado previo con OAuth simulado aislado: CAS y recuperación de la misma Order',async t=>{
   t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
   const b=await bookable(await fixture()),pilot=await bookable(await fixture());
   selectPrivateRolloutFixture(t,pilot.localId);
   const initial=supervised(b,{PET_FINANCIAL_PILOT_LOCAL_ID:String(pilot.localId),MP_DEPOSITS_CLIENT_ID:pilot.ctx.applicationId,
     MP_DEPOSITS_CLIENT_SECRET:'fixture-pilot',MP_DEPOSITS_ENVIRONMENT:'test'});
   const closed=await http(t,undefined,{...initial,PET_COMMERCIAL_SUPERVISED_ENABLED:'false'});
-  assert.equal((await closed.call(settingsPath,b.admin)).body.commercial,undefined);
-  assert.equal((await closed.call(`${oauth}/status`,b.admin)).status,403);
+  assert.equal((await closed.call(settingsPath,b.admin)).body.commercial.connection,'not_linked');
+  assert.equal((await closed.call(`${oauth}/status`,b.admin)).status,503);
   await closed.stop();
 
   let grant=nextGrant(b.grant.sellerId),gets=0,creates=0,exchanges=0,refreshes=0,nextGet:()=>Promise<Response>;
@@ -186,20 +266,21 @@ test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar 
   });
   t.mock.method(globalThis,'fetch',provider);
   const activeEnv={...initial,PET_COMMERCIAL_ADMISSION_ENABLED:'true',PET_COMMERCIAL_EXECUTION_ENABLED:'true'};
-  const api=await http(t,undefined,activeEnv);
+  const api=await http(t,undefined,activeEnv,{simulatedOAuth:true});
+  const fixtureOAuth='/fixture/previous-oauth';
   assert.equal((await api.call(settingsPath,b.admin)).body.commercial.connection,'not_linked');
-  assert.equal((await api.call(`${oauth}/status`,pilot.admin)).status,200);
-  assert.equal((await api.call(`${oauth}/binding`,b.admin,'DELETE')).status,403);
+  assert.equal((await api.call(`${oauth}/status`,pilot.admin)).status,503);
+  assert.equal((await api.call(`${oauth}/binding`,b.admin,'DELETE')).status,503);
   assert.deepEqual([...api.ticks.keys()],[PET_HOLD_EXPIRATION_CRON,PET_FINANCIAL_RECONCILIATION_CRON]);
   const reauth=async(client:typeof api)=>{
-    const started=await client.call(`${oauth}/start`,b.admin,'POST');assert.equal(started.status,200);
+    const started=await client.call(`${fixtureOAuth}/start`,b.admin,'POST');assert.equal(started.status,200);
     const authorization=new URL(started.body.authorizationUrl);
     assert.equal(authorization.searchParams.get('code_challenge_method'),'S256');
-    const callback=await client.call(`${oauth}/callback?state=${authorization.searchParams.get('state')}&code=fixture-code`);
+    const callback=await client.call(`${fixtureOAuth}/callback?state=${authorization.searchParams.get('state')}&code=fixture-code`);
     assert.equal(callback.status,303);
     const redirected=new URL(callback.location!);assert.equal(redirected.searchParams.get('mp_oauth'),'confirmation');
     const attemptId=Number(redirected.searchParams.get('attempt_id'));
-    assert.equal((await client.call(`${oauth}/confirm`,b.admin,'POST',{attemptId})).status,200);
+    assert.equal((await client.call(`${fixtureOAuth}/confirm`,b.admin,'POST',{attemptId})).status,200);
   };
   const account=async()=>(await q(`SELECT a.id,b.id AS binding,a.credential_revision,a.credential_state,a.credentials_ciphertext
     FROM mp_oauth_accounts a JOIN mp_oauth_bindings b ON b.account_id=a.id WHERE b.local_id=? AND a.application_id=?
@@ -228,7 +309,7 @@ test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar 
   assert.equal(original.checkout_state,'ready');
   await api.stop();
 
-  const paused=await http(t,undefined,{...activeEnv,PET_COMMERCIAL_ADMISSION_ENABLED:'false'});
+  const paused=await http(t,undefined,{...activeEnv,PET_COMMERCIAL_ADMISSION_ENABLED:'false'},{simulatedOAuth:true});
   assert.equal((await webhook(paused,orderId,false,true)).status,401);
   assert.equal((await webhook(paused,orderId,true)).status,503);
   const tick=paused.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
@@ -257,7 +338,7 @@ test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar 
   const expireCredential=()=>q('UPDATE mp_oauth_accounts SET expires_at=UTC_TIMESTAMP(3) WHERE id=?',[first.id]);
   previousRefreshToken=grant.refreshToken;grant=nextGrant(b.grant.sellerId);
   await expireCredential();
-  assert.deepEqual(await paused.call(`${oauth}/refresh`,b.admin,'POST',{}),{status:200,body:{status:'renewed'}});
+  assert.deepEqual(await paused.call(`${fixtureOAuth}/refresh`,b.admin,'POST',{}),{status:200,body:{status:'renewed'}});
   assert.equal((await account()).credential_revision,4);
   previousRefreshToken=grant.refreshToken;grant=nextGrant(b.grant.sellerId);
   await expireCredential();
@@ -272,12 +353,12 @@ test('supervisado: montaje cerrado y separado, primer vínculo, CAS al rechazar 
   assert.equal(gets,4);assert.equal(creates,1);assert.equal(exchanges,3);assert.equal(refreshes,2);
 });
 
-test('arranque cerrado: sin opt-in conserva legacy; scope explícito conserva contrato con ambos gates OFF',async t=>{
+test('arranque con capacidad automática y sin admisión; scope explícito conserva reservas con ambos gates OFF',async t=>{
   t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey,PET_FINANCIAL_PILOT_LOCAL_ID:undefined});
   const b=await bookable(await fixture()),other=await bookable(await fixture(b.ctx.applicationId,'7712346'));
   const transport=t.mock.fn<typeof fetch>(async()=>assert.fail('Unexpected provider I/O'));
   const defaultApi=await http(t);
-  assert.equal((await defaultApi.call(settingsPath,b.admin)).body.commercial,undefined);
+  assert.equal((await defaultApi.call(settingsPath,b.admin)).body.commercial.connection,'unknown');
   assert.equal((await defaultApi.call(`${publicPath(b)}/session/me`,b.token)).body.cliente.id,undefined);
   assert.equal(defaultApi.ticks.size,0);
   assert.throws(()=>mountPetBackend(express(),{NODE_ENV:'production'},config(b,transport)),/PET_FINANCIAL_CONFIGURATION_UNAVAILABLE/);
@@ -299,7 +380,7 @@ test('arranque cerrado: sin opt-in conserva legacy; scope explícito conserva co
     {status:409,body:{error:'PET_DEPOSIT_NOT_READY'}});
   assert.deepEqual(await q('SELECT id FROM turnos WHERE local_id=?',[b.localId]),[]);
   assert.equal((await webhook(api,'ORD_fixture')).status,503);
-  assert.equal((await api.call(settingsPath,other.admin)).body.commercial,undefined);
+  assert.equal((await api.call(settingsPath,other.admin)).body.commercial.connection,'linked');
   assert.equal((await api.call(`${publicPath(other)}/reservas`,other.token)).status,404);
   const off=await set(false);assert.equal(off.body.pet_deposit_amount,amount);
   const free=await api.call(`${publicPath(b)}/turnos`,b.token,'POST',b.selection);
@@ -330,7 +411,7 @@ test('composición de un PET no piloto: agenda, recibo/replay y continuidad de O
   });
   const active=await http(t,config(b,transport,{admissionEnabled:true,executionEnabled:true}));
   const {body:settings}=await active.call(settingsPath,b.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount});
-  assert.equal(settings.commercial.effectiveStatus,'active');
+  assert.equal(settings.commercial.effectiveStatus,'temporarily_unavailable');
   const {body:offer}=await active.call(offerPath(b),b.token);
   const book=async(hora:string)=>{
     const key=randomUUID(),selection={...b.selection,hora};
@@ -375,7 +456,11 @@ test('composición de un PET no piloto: agenda, recibo/replay y continuidad de O
   assert.equal((await paused.call(`${publicPath(outside)}/reservas/${held.id}`,outside.token)).status,404);
   assert.equal((await paused.call(`${operationsPath}/${held.id}`,outside.admin)).status,404);
   assert.equal((await paused.call(`${operationsPath}?review=all`,b.admin)).body.items.length,3);
-  assert.equal((await paused.call(`${operationsPath}/${held.id}/reconcile`,b.admin,'POST',{})).status,202);
+  const excludedRecovery=await http(t,config(b,transport,{executionEnabled:true}),
+    {NODE_ENV:'test',PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(b.localId)},{skipWorkers:true});
+  assert.equal((await excludedRecovery.call(`${operationsPath}/${held.id}`,b.admin)).status,403);
+  assert.equal((await excludedRecovery.call(`${operationsPath}/${held.id}/reconcile`,b.admin,'POST',{})).status,202);
+  await excludedRecovery.stop();
   const replay=await paused.post({...b,token:secondDevice},held.selection,held.key);
   assert.equal(replay.status,200);assert.equal(replay.body.operationId,held.id);
   assert.equal(transport.mock.callCount(),3);

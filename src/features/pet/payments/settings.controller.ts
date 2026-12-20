@@ -3,6 +3,7 @@ import type { AuthRequest } from "../../../middlewares/auth.middleware";
 import * as service from "./settings.service";
 import { PetDepositSettingsError, validarPayload } from "./settings.types";
 import type { CommercialPolicy } from './commercial.policy';
+import type { CommercialSettingsAccess } from './commercialAccess';
 
 function localDelJwt(req: AuthRequest): number {
   const id: unknown = req.user?.localId;
@@ -26,14 +27,14 @@ function errorHttp(res: Response, error: unknown) {
   return res.status(500).json({ error: "Error interno" });
 }
 
-export async function obtener(req: AuthRequest, res: Response,commercial?:CommercialPolicy) {
+export async function obtener(req: AuthRequest, res: Response,commercial?:CommercialPolicy,access?:CommercialSettingsAccess) {
   res.set("Cache-Control", "no-store");
-  try { return res.json(await service.obtener(localDelJwt(req),commercial)); }
+  try { return res.json(await service.obtener(localDelJwt(req),commercial,access)); }
   catch (error: unknown) { return errorHttp(res, error); }
 }
 
-export async function guardar(req: AuthRequest, res: Response,commercial?:CommercialPolicy) {
+export async function guardar(req: AuthRequest, res: Response,commercial?:CommercialPolicy,access?:CommercialSettingsAccess) {
   res.set("Cache-Control", "no-store");
-  try { return res.json(await service.guardar(localDelJwt(req), validarPayload(req.body),commercial)); }
+  try { return res.json(await service.guardar(localDelJwt(req), validarPayload(req.body),commercial,access)); }
   catch (error: unknown) { return errorHttp(res, error); }
 }
