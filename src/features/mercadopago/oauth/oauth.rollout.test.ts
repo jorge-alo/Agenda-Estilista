@@ -402,7 +402,7 @@ test('review correction: financial fast read sees a newly known foreign seller a
     await watchdog(adminStore.receiveAuthorizationSubject(other.ctx,attempt.attemptId,f.grant.sellerId));
     resume.resolve();await denied;
   }finally{resume.resolve();await denied;}
-  const metadataReads=trace.filter(sql=>sql.includes('b.local_id<>?')||sql.includes('NOT (local_id <=> ?)'));
+  const metadataReads=trace.filter(sql=>sql.includes('b.local_id<>?')||sql.includes('NOT (o.local_id <=> ?)'));
   assert.equal(metadataReads.length,2);
   assert.ok(metadataReads.every(sql=>!sql.includes('FOR SHARE')&&!sql.includes('FOR UPDATE')));
   assert.ok(trace.some(sql=>sql.includes('SELECT turno_id FROM pet_booking_operations')));

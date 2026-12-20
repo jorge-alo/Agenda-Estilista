@@ -4,10 +4,10 @@ import { pool } from '../../../config/db';
 import { createMpOAuthRuntime, createMpOAuthService, MpOAuthConfigurationError, type MpOAuthRuntimeConfig } from './oauth.service';
 import { MpOAuthError, OAuthUnlinkObligationsError, validId, type OAuthContext } from './oauth.types';
 import { isPetRolloutLocal, readPetRolloutLocal } from '../../pet/shared/rolloutScope';
-import { createMpOAuthStore, stateHash } from './oauth.store';
+import { createMpOAuthStore, createSharedCommercialOAuthStore, stateHash } from './oauth.store';
 import { createMpOAuthProvider } from './oauth.provider';
 import type { CredentialCipher } from './credentialCipher';
-import type { CommercialOAuthScope } from './oauth.rollout';
+import type { CommercialOAuthScope, SharedCommercialOAuthScope } from './oauth.rollout';
 
 interface JwtContextRequest extends Request { user?: unknown; }
 type OAuthService = ReturnType<typeof createMpOAuthRuntime>['service'];
@@ -27,6 +27,7 @@ function safeError(error: MpOAuthError): { status: number; message: string } {
   switch (error.code) {
     case 'INVALID_INPUT': return { status: 400, message: 'La solicitud de vinculación no es válida.' };
     case 'NOT_AUTHORIZED': return { status: 403, message: 'No tenés permiso para administrar esta vinculación.' };
+    case 'PET_COMMERCIAL_UNAVAILABLE': return { status: 403, message: 'PET_COMMERCIAL_UNAVAILABLE' };
     case 'NOT_FOUND': return { status: 404, message: 'No se encontró la vinculación solicitada.' };
     case 'LEGACY_REQUIRES_REVIEW': return { status: 409, message: 'La configuración manual de Mercado Pago requiere revisión antes de vincular OAuth.' };
     case 'SELLER_CHANGE_UNAVAILABLE': return { status: 409, message: 'No se puede vincular otra cuenta hasta revisar las operaciones existentes.' };
@@ -88,6 +89,7 @@ export function createMpOAuthController(service: OAuthService) {
           authorizationInProgress: result.authorizationInProgress,
           credentialStatus: result.credentialStatus,
           legacyTokenConfigured: result.legacyTokenConfigured,
+          ...(result.commercialAction ? {commercialAction:result.commercialAction} : {}),
         });
       } catch (error: unknown) {
         return sendFailure(res, error);
@@ -170,6 +172,13 @@ export function createMpOAuthController(service: OAuthService) {
       }
     },
   };
+}
+
+export function createSharedCommercialOAuthController(config: MpOAuthRuntimeConfig, cipher: CredentialCipher,
+  availability: SharedCommercialOAuthScope['availability'], fetchImpl: typeof fetch) {
+  const store = createSharedCommercialOAuthStore(pool,cipher,{applicationId:config.clientId,environment:config.environment,availability});
+  return createMpOAuthController(createMpOAuthService(config,store,
+    createMpOAuthProvider(fetchImpl,5000,{redirectUri:config.redirectUri,sandboxOnly:config.localSandbox})));
 }
 
 function sendFailure(res: Response, error: unknown) {

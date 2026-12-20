@@ -2,7 +2,9 @@ import type { Express } from 'express';
 import { pool } from '../../config/db';
 import { credentialCipherFromEnvironment, type CredentialCipher } from '../mercadopago/oauth/credentialCipher';
 import { localOAuthDatabaseConfigured, resolveMpOAuthRuntimeConfig, type MpOAuthRuntimeConfig } from '../mercadopago/oauth/oauth.config';
-import { createPausedMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
+import { createMpOAuthRouter, createPausedMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
+import { createSharedCommercialOAuthController } from '../mercadopago/oauth/oauth.controller';
+import type { AuthRequest } from '../../middlewares/auth.middleware';
 import { oauthMetadataScope } from '../mercadopago/oauth/oauth.metadata';
 import type { CommercialOAuthScope } from '../mercadopago/oauth/oauth.rollout';
 import { createPetAdminRouter } from './pet.routes';
@@ -51,7 +53,7 @@ function configuredCommercial(env:Environment):LocalCommercialComposition|undefi
 
 /** A configured production namespace is separate from the historical pilot. */
 export function mountPetBackend(app:Express,env:Environment=process.env,
-  commercial:LocalCommercialComposition|undefined=configuredCommercial(env)) {
+  commercial:LocalCommercialComposition|undefined=configuredCommercial(env), simulatedOAuthFetch?:typeof fetch) {
   if (commercial && ((env.NODE_ENV==='production' && !commercial.oauthScope) || commercial.localId===8
     || commercial.localId===resolvePetRolloutLocalId(env) || (!commercial.oauthScope && isPetFinancialReconciliationEnabled(env))
     || (commercial.oauthScope && (commercial.oauthScope.localId!==commercial.localId
@@ -78,7 +80,20 @@ export function mountPetBackend(app:Express,env:Environment=process.env,
   }
   app.use('/api/mercadopago/webhooks',createPetOrderWebhookRouter(commercial && !commercial.oauthScope
     ? webhook : petOrderWebhookRuntimeFromEnvironment(env,queue)));
-  app.use('/api/mercadopago/oauth',createPausedMpOAuthRouter(localId=>readCommercialAccess(pool,localId,availability)));
+  const allows=(localId:number|undefined)=>readCommercialAccess(pool,localId,availability);
+  const oauth=(()=>{
+    if(env.PET_COMMERCIAL_OAUTH_ENABLED!=='true'||(env.NODE_ENV!=='production'&&!simulatedOAuthFetch))return null;
+    try {
+      const config=resolveMpOAuthRuntimeConfig(env);
+      return createSharedCommercialOAuthController(config,credentialCipherFromEnvironment(env),availability,simulatedOAuthFetch??fetch);
+    }catch { return null; }
+  })();
+  app.use('/api/mercadopago/oauth',oauth ? createMpOAuthRouter(oauth,async (req:AuthRequest,res,next)=>{
+    try {
+      if(await allows(req.user?.localId)){next();return;}
+      res.status(403).json({error:'PET_COMMERCIAL_UNAVAILABLE'});
+    }catch {res.status(503).json({error:'PET_OAUTH_UNAVAILABLE'});}
+  }):createPausedMpOAuthRouter(allows));
 
   return {
     startWorkers(schedule?:Parameters<typeof startPetHoldExpirationScheduler>[0]) {

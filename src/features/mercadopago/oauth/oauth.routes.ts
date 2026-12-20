@@ -1,10 +1,10 @@
-import { Router, type Response } from 'express';
+import { Router, type RequestHandler, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { authMiddleware, type AuthRequest } from '../../../middlewares/auth.middleware';
 import { authorizeRole } from '../../../middlewares/authorizeRole';
 import { createRuntimeMpOAuthController } from './oauth.controller';
 
-const callbackLimiter = rateLimit({
+const callbackLimiter = () => rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 30,
   standardHeaders: true,
@@ -12,7 +12,7 @@ const callbackLimiter = rateLimit({
   message: { error: 'No se pudo procesar la respuesta de Mercado Pago.' },
 });
 
-const startLimiter = rateLimit({
+const startLimiter = () => rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 10,
   standardHeaders: true,
@@ -20,17 +20,21 @@ const startLimiter = rateLimit({
   message: { error: 'Demasiados intentos. Volvé a probar más tarde.' },
 });
 
-export function createMpOAuthRouter(controller = createRuntimeMpOAuthController()) {
+export function createMpOAuthRouter(controller = createRuntimeMpOAuthController(), commercialGuard?: RequestHandler) {
   const router = Router();
+  const adminLimiter=startLimiter();
+  if(commercialGuard)router.use((_req,res,next)=>{res.set('Cache-Control','no-store');next();});
   // Mercado Pago redirects here without the browser's AgendaOK JWT.
-  router.get('/callback', callbackLimiter, controller.callback);
+  router.get('/callback', callbackLimiter(), controller.callback);
 
   router.use(authMiddleware, authorizeRole('admin'));
+  if(commercialGuard)router.use(commercialGuard);
   router.get('/status', controller.status);
-  router.post('/start', startLimiter, controller.start);
+  router.post('/start', adminLimiter, controller.start);
   router.post('/confirm', controller.confirm);
-  router.post('/refresh', startLimiter, controller.refresh);
-  router.delete('/binding', controller.disconnect);
+  const unavailable:RequestHandler=(_req,res)=>{res.status(503).json({error:'PET_OAUTH_UNAVAILABLE'});};
+  router.post('/refresh', adminLimiter, commercialGuard?unavailable:controller.refresh);
+  router.delete('/binding', commercialGuard?unavailable:controller.disconnect);
   return router;
 }
 
@@ -41,7 +45,7 @@ export function createPausedMpOAuthRouter(allows: (localId: number | undefined) 
   const router = Router();
   const unavailable = (res: Response) => res.status(503).json({error:'PET_OAUTH_UNAVAILABLE'});
   router.use((_req,res,next)=>{res.set('Cache-Control','no-store');next();});
-  router.get('/callback',callbackLimiter,(_req,res)=>unavailable(res.set('Referrer-Policy','no-referrer')));
+  router.get('/callback',callbackLimiter(),(_req,res)=>unavailable(res.set('Referrer-Policy','no-referrer')));
   router.use(authMiddleware, authorizeRole('admin'));
   const paused = async (req: AuthRequest, res: Response) => {
     try {

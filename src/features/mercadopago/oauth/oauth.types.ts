@@ -66,6 +66,7 @@ export interface OAuthStatus {
   authorizationInProgress: boolean;
   legacyTokenConfigured: boolean;
   credentialStatus: CredentialStatus;
+  commercialAction?: 'link' | 'reconnect' | 'confirm' | 'busy' | 'review';
 }
 
 export interface OAuthBinding {
@@ -81,7 +82,7 @@ export interface OAuthBinding {
 }
 
 export class MpOAuthError extends Error {
-  constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND'
+  constructor(readonly code: 'INVALID_INPUT' | 'NOT_AUTHORIZED' | 'NOT_FOUND' | 'PET_COMMERCIAL_UNAVAILABLE'
     | 'SELLER_CHANGE_UNAVAILABLE' | 'LEGACY_REQUIRES_REVIEW' | 'REVISION_CONFLICT'
     | 'ATTEMPT_UNAVAILABLE' | 'CREDENTIAL_UNAVAILABLE' | 'PERSISTENCE_UNAVAILABLE'
     | 'AUTHORIZATION_BUSY' | 'EXCHANGE_REVIEW_REQUIRED' | 'RECONNECT_REQUIRED'

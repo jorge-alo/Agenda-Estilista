@@ -49,14 +49,14 @@ const config=(b:Buyer,fetchImpl:typeof fetch,flags:{admissionEnabled?:boolean;ex
   ({localId:b.localId,config:b.config,cipher,fetchImpl,webhookSecret,...flags});
 
 async function http(t:TestContext,composition?:Parameters<typeof mountPetBackend>[2],env:Parameters<typeof mountPetBackend>[1]={NODE_ENV:'test'},
-  options:{simulatedOAuth?:boolean;skipWorkers?:boolean}={}){
+  options:{simulatedOAuth?:boolean;skipWorkers?:boolean;oauthFetch?:typeof fetch}={}){
   const app=express();app.use(express.json());
   if(options.simulatedOAuth){
     const simulated=resolveSupervisedCommercial(env)!;
     app.use('/fixture/previous-oauth',createMpOAuthRouter(createRuntimeMpOAuthController(env,
       {...simulated,scope:simulated.oauthScope,fetchImpl:globalThis.fetch})));
   }
-  const workers=mountPetBackend(app,env,composition);
+  const workers=mountPetBackend(app,env,composition,options.oauthFetch);
   const ticks=new Map<string,()=>Promise<void>>();
   const tasks=options.skipWorkers?null:workers.startWorkers((name,callback)=>{ticks.set(name,callback);return {stop:()=>ticks.delete(name)};});
   const server=app.listen(0,'127.0.0.1');
@@ -158,6 +158,242 @@ test('Etapa 1: acceso comercial automático y aislado, OAuth pausado, historial 
   assert.equal((await reopened.call(settingsPath,fresh.admin)).status,403);
   assert.deepEqual(await credentials(),original);
   assert.deepEqual(await state(pilot,historical),before);
+});
+
+function sharedOAuthEnv(f:Fixture){
+  return {NODE_ENV:'test',JWT_SECRET:jwtKey,PET_FINANCIAL_PROFILE:'disabled',PET_BOOKING_MODE:'pilot_compatible',
+    PET_FINANCIAL_PILOT_CREATION_ENABLED:'false',PET_FINANCIAL_RECONCILIATION_ENABLED:'false',
+    PET_FINANCIAL_LOCAL_EXECUTION_ENABLED:'false',PET_FINANCIAL_LOCAL_QUERY_ENABLED:'false',
+    PET_COMMERCIAL_ADMISSION_ENABLED:'false',PET_COMMERCIAL_EXECUTION_ENABLED:'false',
+    PET_COMMERCIAL_OAUTH_ENABLED:'true',MP_DEPOSITS_CLIENT_ID:f.ctx.applicationId,MP_DEPOSITS_ENVIRONMENT:'test',
+    MP_DEPOSITS_CLIENT_SECRET:'fixture-shared-only',FRONTEND_URL:f.config.frontendUrl,
+    MP_CREDENTIALS_ACTIVE_KEY_ID:'v1',MP_CREDENTIALS_ENCRYPTION_KEY_V1:randomBytes(32).toString('base64')};
+}
+
+function sharedOAuthProvider(applicationId:string){
+  const grants=new Map<string,{seller:string; before?:()=>Promise<void>; identity?:string}>();
+  const identities=new Map<string,string>();
+  const exchanges:string[]=[],identityChecks:string[]=[];
+  const fetchImpl:typeof fetch=async (input,init)=>{
+    const url=String(input);
+    if(url==='https://api.mercadopago.com/oauth/token'&&init?.method==='POST'){
+      const body=JSON.parse(String(init.body)) as Record<string,string>;
+      assert.equal(body.client_id,applicationId);
+      assert.equal(body.grant_type,'authorization_code');
+      assert.equal(body.redirect_uri,MP_OAUTH_REDIRECT_URI);
+      assert.match(body.code_verifier,/^[A-Za-z0-9_-]{43}$/);
+      assert.equal(body.test_token,'true');
+      const requested=grants.get(body.code);assert.ok(requested);
+      exchanges.push(body.code);
+      await requested.before?.();
+      const token=`fixture-access-${body.code}`;
+      identities.set(token,requested.identity??requested.seller);
+      return Response.json({user_id:requested.seller,access_token:token,refresh_token:`fixture-refresh-${body.code}`,
+        token_type:'bearer',expires_in:3600,scope:'read write offline_access',live_mode:false});
+    }
+    assert.equal(url,'https://api.mercadolibre.com/users/me');
+    assert.equal(init?.method,'GET');
+    const token=new Headers(init.headers).get('Authorization')?.slice(7)??'';
+    const identity=identities.get(token);assert.ok(identity);
+    identityChecks.push(token);
+    return Response.json({id:identity});
+  };
+  return {fetchImpl,exchanges,identityChecks,grants};
+}
+
+type SharedApi=Awaited<ReturnType<typeof http>>;
+async function sharedStart(api:SharedApi,b:Buyer,applicationId:string){
+  const response=await api.call(`${oauth}/start`,b.admin,'POST');
+  assert.equal(response.status,200);
+  const authorization=new URL(response.body.authorizationUrl);
+  assert.equal(authorization.searchParams.get('client_id'),applicationId);
+  assert.equal(authorization.searchParams.get('code_challenge_method'),'S256');
+  const value=authorization.searchParams.get('state');assert.ok(value);
+  return value;
+}
+
+async function sharedCallback(api:SharedApi,code:string,value:string,result:string){
+  const response=await api.call(`${oauth}/callback?state=${value}&code=${code}`);
+  assert.equal(response.status,303);
+  assert.ok('location' in response&&response.location);
+  const url=new URL(response.location);
+  assert.equal(url.searchParams.get('mp_oauth'),result);
+  return Number(url.searchParams.get('attempt_id'));
+}
+
+test('Etapa 2: primer vínculo, duplicado verificado y recuperación auditada del titular sin tocar historial ni habilitar cobros',async t=>{
+  const titular=await bookable(await fixture()),otro=await bookable(await fixture()),excluido=await bookable(await fixture());
+  const {applicationId,environment}=titular.ctx,seller=titular.grant.sellerId;
+  await q('DELETE FROM mp_oauth_bindings WHERE id=? AND local_id=?',[titular.bindingId,titular.localId]);
+  // Fixture sin vínculo NI cuenta preexistente en el namespace compartido.
+  await q('DELETE FROM mp_oauth_accounts WHERE id=? AND application_id=?',[titular.accountId,applicationId]);
+  const env={...sharedOAuthEnv(titular),PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(excluido.localId)};
+  t.mock.property(process,'env',{...process.env,...env});
+  const provider=sharedOAuthProvider(applicationId);
+  const api=await http(t,undefined,env,{skipWorkers:true,oauthFetch:provider.fetchImpl});
+  const oauthStatus=(b:Buyer)=>api.call(`${oauth}/status`,b.admin);
+  const confirm=(b:Buyer,attemptId:number)=>api.call(`${oauth}/confirm`,b.admin,'POST',{attemptId});
+  assert.equal((await oauthStatus(titular)).body.commercialAction,'link');
+  assert.equal((await api.call(capability,excluido.admin)).body.commercialAvailable,false);
+  assert.equal((await api.call(`${oauth}/start`,excluido.admin,'POST')).status,403);
+  const auth=await sharedStart(api,titular,applicationId);
+  provider.grants.set('alta',{seller});
+  const first=await sharedCallback(api,'alta',auth,'confirmation');
+  assert.equal((await oauthStatus(titular)).body.commercialAction,'confirm');
+  assert.equal((await confirm(otro,first)).status,410);
+  assert.equal((await confirm(titular,first)).status,200);
+  const credentials=()=>q(`SELECT b.id AS bindingId,b.account_id AS accountId,b.connected_at,b.disconnected_at,
+    a.credential_revision,a.credentials_ciphertext FROM mp_oauth_bindings b JOIN mp_oauth_accounts a ON a.id=b.account_id
+    WHERE b.local_id=? AND b.application_id=? AND b.environment=?`,[titular.localId,applicationId,environment]);
+  const original=(await credentials())[0];
+  assert.equal(original.credential_revision,1);
+  const receiver={...titular,bindingId:original.bindingId as number,accountId:original.accountId as number};
+  const history=await operation(receiver),before=await state(receiver,history);
+  assert.deepEqual(provider.exchanges,['alta']);
+
+  provider.grants.set('duplicado',{seller});
+  const rejectedAttempt=await sharedCallback(api,'duplicado',await sharedStart(api,otro,applicationId),'blocked');
+  assert.deepEqual(provider.exchanges,['alta','duplicado']);
+  assert.equal(provider.identityChecks.length,2);
+  assert.deepEqual(await credentials(),[original]);
+  assert.equal((await confirm(otro,rejectedAttempt)).status,410);
+  const duplicate=async()=> (await q(`SELECT id,state,verified_at,impact_scope,affected_seller_id,fence
+    FROM mp_oauth_operations WHERE application_id=? AND environment=? AND local_id=? AND oauth_attempt_id=?`,
+    [applicationId,environment,otro.localId,rejectedAttempt]))[0];
+  assert.equal((await duplicate()).state,'closed_unconfirmed');assert.ok((await duplicate()).verified_at);
+  assert.equal((await duplicate()).affected_seller_id,seller);
+  assert.equal((await oauthStatus(titular)).body.commercialAction,'reconnect');
+  assert.equal((await oauthStatus(otro)).body.commercialAction,'link');
+  assert.equal((await api.call(`${oauth}/binding`,titular.admin,'DELETE')).status,503);
+  assert.equal((await api.call(`${oauth}/refresh`,titular.admin,'POST')).status,503);
+
+  provider.grants.set('recuperacion',{seller});
+  const recovery=await sharedCallback(api,'recuperacion',await sharedStart(api,titular,applicationId),'confirmation');
+  assert.equal((await confirm(otro,recovery)).status,410);
+  assert.equal((await duplicate()).impact_scope,'seller');
+  assert.deepEqual(await credentials(),[original]);
+  assert.equal((await confirm(titular,recovery)).status,200);
+  assert.equal((await duplicate()).impact_scope,'none');
+  const [current]=await credentials();
+  assert.equal(current.credential_revision,2);assert.notEqual(current.credentials_ciphertext,original.credentials_ciphertext);
+  assert.equal(current.bindingId,original.bindingId);assert.equal(current.accountId,original.accountId);
+  assert.deepEqual(current.connected_at,original.connected_at);
+  const audit=await q('SELECT event_type,reason_code,actor_user_id FROM mp_oauth_operation_events WHERE operation_id=? ORDER BY id',[(await duplicate()).id]);
+  assert.ok(audit.some(row=>row.event_type==='closed_unconfirmed'&&row.reason_code==='duplicate_owner_verified'));
+  const lastAudit=audit[audit.length-1];
+  assert.equal(lastAudit?.event_type,'resolved_by_reauth');
+  assert.equal(lastAudit?.actor_user_id,titular.ctx.userId);
+  assert.equal(lastAudit?.reason_code,`reauth_fence_${Number((await duplicate()).fence)+1}`);
+  assert.equal(await assertExclusiveOAuthSeller(pool,titular.ctx,seller,false),seller);
+  await assert.rejects(assertExclusiveOAuthSeller(pool,{...titular.ctx,localId:otro.localId},seller,false),{code:'SELLER_CHANGE_UNAVAILABLE'});
+  provider.grants.set('vendedor-propio',{seller:'7712378'});
+  const otherSeller=await sharedCallback(api,'vendedor-propio',await sharedStart(api,otro,applicationId),'confirmation');
+  const ownBinding=await confirm(otro,otherSeller);
+  assert.equal(ownBinding.status,200);assert.equal(ownBinding.body.binding.sellerId,'7712378');
+  assert.deepEqual(await credentials(),[current]);
+  assert.deepEqual(await state(receiver,history),before);
+  assert.equal((await api.call(settingsPath,titular.admin)).body.commercial.serviceAvailable,false);
+  assert.equal((await api.call(`${operationsPath}/${history.id}/reconcile`,titular.admin,'POST',{})).status,404);
+  assert.equal((await api.post(otro,otro.selection,randomUUID())).body.estado,'activo');
+  assert.deepEqual(await q('SELECT id FROM pet_booking_operations WHERE local_id=?',[otro.localId]),[]);
+  assert.deepEqual(provider.exchanges,['alta','duplicado','recuperacion','vendedor-propio']);
+});
+
+test('Etapa 2: recuperación no despacha ante canje activo o ambiguo y conserva journal y receptor',async t=>{
+  const titular=await bookable(await fixture()),otro=await bookable(await fixture());
+  const env=sharedOAuthEnv(titular);
+  t.mock.property(process,'env',{...process.env,...env});
+  const provider=sharedOAuthProvider(titular.ctx.applicationId);
+  const api=await http(t,undefined,env,{skipWorkers:true,oauthFetch:provider.fetchImpl});
+  const seller=titular.grant.sellerId;
+  provider.grants.set('duplicado',{seller});
+  await sharedCallback(api,'duplicado',await sharedStart(api,otro,titular.ctx.applicationId),'blocked');
+  const titularState=await sharedStart(api,titular,titular.ctx.applicationId);
+  let entered!:()=>void,release!:()=>void;
+  const inFlight=new Promise<void>(resolve=>{entered=resolve;});
+  const proceed=new Promise<void>(resolve=>{release=resolve;});
+  provider.grants.set('ambiguo',{seller,before:async()=>{entered();await proceed;throw Error('respuesta simulada perdida');}});
+  const active=sharedCallback(api,'ambiguo',await sharedStart(api,otro,titular.ctx.applicationId),'error');
+  try {
+    await inFlight;
+    assert.equal((await api.call(`${oauth}/status`,titular.admin)).body.commercialAction,'busy');
+    await sharedCallback(api,'no-despachar',titularState,'error');
+    assert.deepEqual(provider.exchanges,['duplicado','ambiguo']);
+  }finally{release();await active;}
+  const evidence=()=>q(`SELECT id,fence,state,impact_scope FROM mp_oauth_operations WHERE application_id=? ORDER BY fence`,[titular.ctx.applicationId]);
+  const blocked=await evidence();
+  assert.deepEqual(blocked.map(row=>[row.state,row.impact_scope]),[['closed_unconfirmed','seller'],['uncertain','unknown']]);
+  assert.equal((await api.call(`${oauth}/status`,titular.admin)).body.commercialAction,'review');
+  assert.equal((await api.call(`${oauth}/start`,titular.admin,'POST')).status,503);
+  assert.deepEqual(await evidence(),blocked);
+  assert.deepEqual(provider.exchanges,['duplicado','ambiguo']);
+});
+
+test('Etapa 2: exclusión posterior al inicio, callback de único uso y autoridad revocada antes de promover',async t=>{
+  const local=await bookable(await fixture()),otro=await bookable(await fixture());
+  const env=sharedOAuthEnv(local),app=local.ctx.applicationId;
+  t.mock.property(process,'env',{...process.env,...env});
+  const provider=sharedOAuthProvider(app),options={skipWorkers:true,oauthFetch:provider.fetchImpl};
+  const api=await http(t,undefined,env,options);
+  const old=await sharedStart(api,otro,app);
+  const excluded=await http(t,undefined,{...env,PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(otro.localId)},options);
+  await sharedCallback(excluded,'no-enviar',old,'error');
+  assert.deepEqual(provider.exchanges,[]);
+  let entered!:()=>void,release!:()=>void;
+  const inFlight=new Promise<void>(resolve=>{entered=resolve;});
+  const proceed=new Promise<void>(resolve=>{release=resolve;});
+  provider.grants.set('tardio',{seller:local.grant.sellerId,before:async()=>{entered();await proceed;}});
+  const issued=await sharedStart(api,local,app);
+  const pending=sharedCallback(api,'tardio',issued,'confirmation');
+  try{
+    await inFlight;
+    await sharedCallback(api,'no-replay',issued,'error');
+  }finally{release();}
+  const attempt=await pending;
+  const confirm=(api:SharedApi)=>api.call(`${oauth}/confirm`,local.admin,'POST',{attemptId:attempt});
+  const late=await http(t,undefined,{...env,PET_COMMERCIAL_EXCLUDED_LOCAL_IDS:String(local.localId)},options);
+  assert.equal((await confirm(late)).status,403);
+  await q('UPDATE usuarios SET activo=0 WHERE id=? AND local_id=?',[local.ctx.userId,local.localId]);
+  assert.equal((await confirm(api)).status,403);
+  const [account]=await q('SELECT credential_revision FROM mp_oauth_accounts WHERE id=? AND application_id=?',[local.accountId,app]);
+  assert.equal(account.credential_revision,1);
+  const [journal]=await q('SELECT state,verified_at FROM mp_oauth_operations WHERE application_id=? AND local_id=? AND oauth_attempt_id=?',[app,local.localId,attempt]);
+  assert.equal(journal.state,'result_retained');assert.ok(journal.verified_at);
+
+  // Revocation while HTTP is already in flight preserves the owned journal, but never stages.
+  let enteredAgain!:()=>void,releaseAgain!:()=>void;
+  const remoteStarted=new Promise<void>(resolve=>{enteredAgain=resolve;});
+  const remoteFinish=new Promise<void>(resolve=>{releaseAgain=resolve;});
+  provider.grants.set('inactivo',{seller:'7712378',before:async()=>{enteredAgain();await remoteFinish;}});
+  const alreadyDispatched=sharedCallback(api,'inactivo',old,'error');
+  try{
+    await remoteStarted;
+    await q('UPDATE locales SET activo=0 WHERE id=?',[otro.localId]);
+  }finally{releaseAgain();await alreadyDispatched;}
+  const [ownedJournal]=await q('SELECT state,verified_at FROM mp_oauth_operations WHERE application_id=? AND local_id=?',[app,otro.localId]);
+  assert.equal(ownedJournal.state,'uncertain');assert.ok(ownedJournal.verified_at);
+  const [unoccupied]=await q('SELECT phase FROM mp_oauth_exchange_gates WHERE application_id=? AND environment=?',[app,local.ctx.environment]);
+  assert.equal(unoccupied.phase,'idle');
+  assert.deepEqual(provider.exchanges,['tardio','inactivo']);
+});
+
+test('Etapa 2: recuperación con otro vendedor verificado no promueve credenciales ni cierra el impacto',async t=>{
+  const titular=await bookable(await fixture()),otro=await bookable(await fixture());
+  const env=sharedOAuthEnv(titular),app=titular.ctx.applicationId,seller=titular.grant.sellerId;
+  t.mock.property(process,'env',{...process.env,...env});
+  const provider=sharedOAuthProvider(app);
+  const api=await http(t,undefined,env,{skipWorkers:true,oauthFetch:provider.fetchImpl});
+  provider.grants.set('duplicado',{seller});
+  await sharedCallback(api,'duplicado',await sharedStart(api,otro,app),'blocked');
+  provider.grants.set('otro-vendedor',{seller:'7712377'});
+  await sharedCallback(api,'otro-vendedor',await sharedStart(api,titular,app),'blocked');
+  const [account]=await q('SELECT credential_revision,seller_id FROM mp_oauth_accounts WHERE id=? AND application_id=?',[titular.accountId,app]);
+  assert.equal(account.credential_revision,1);assert.equal(account.seller_id,seller);
+  const [rejected]=await q('SELECT id,impact_scope FROM mp_oauth_operations WHERE application_id=? AND local_id=?',[app,otro.localId]);
+  assert.equal(rejected.impact_scope,'seller');
+  assert.deepEqual(await q("SELECT id FROM mp_oauth_operation_events WHERE operation_id=? AND event_type='resolved_by_reauth'",[rejected.id]),[]);
+  assert.deepEqual(provider.exchanges,['duplicado','otro-vendedor']);
+  assert.equal(provider.identityChecks.length,2);
 });
 function supervised(b:Buyer, extra:Record<string,string>={}) {
   return {NODE_ENV:'production',PET_COMMERCIAL_SUPERVISED_ENABLED:'true',PET_COMMERCIAL_SUPERVISED_LOCAL_ID:String(b.localId),
