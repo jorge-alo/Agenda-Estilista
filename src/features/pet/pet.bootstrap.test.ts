@@ -20,6 +20,7 @@ import { createMpOAuthRouter } from '../mercadopago/oauth/oauth.routes';
 import { buildProductionPilotOrderPayload, orderPayloadHash } from './payments/orders.gateway';
 import { resolveOrderAuthority } from './payments/orders.authority';
 import { bookingPayloadHash } from './payments/bookingOperation';
+import { legacyCommercialPayload } from './payments/commercialOrderPayload.test-support';
 
 const loopback=globalThis.fetch;
 const jwtKey='pet-bootstrap-fixture-jwt',webhookSecret='pet-bootstrap-fixture-webhook';
@@ -271,6 +272,87 @@ test('Etapa 3: un webhook y worker separan el piloto y altas automáticas con el
   assert.equal(gets.filter(id=>id===`ORD_${commercial.id}`).length,1);
   assert.equal(gets.filter(id=>id===`ORD_${other.id}`).length,1);
   assert.deepEqual(await state(a,unknown),evidenceBefore);
+});
+
+test('Orders comercial: 400 y búsqueda vacía no repiten CREATE ni bloquean una reserva nueva',async t=>{
+  t.mock.property(process,'env',{...process.env,JWT_SECRET:jwtKey});
+  const buyer=await bookable(await fixture());
+  // Post-400 state left by the previous release. Its rejected bytes are never sent by this release.
+  const legacy=await operation(buyer,780),legacyKey=randomUUID();
+  const legacyPayload=legacyCommercialPayload({operationId:legacy.id,amount:'1.00',slug:buyer.slug,frontendOrigin:buyer.config.frontendUrl});
+  const legacyHash=orderPayloadHash(legacyPayload);
+  await q(`UPDATE pet_booking_operations SET order_payload=?,order_payload_hash=?,request_key=?,request_payload_hash=?,
+    checkout_state='uncertain',create_admitted_at=created_at,next_reconcile_at=UTC_TIMESTAMP(3),last_error_code='PET_ORDER_UNAVAILABLE'
+    WHERE id=? AND local_id=?`,[legacyPayload,legacyHash,legacyKey,bookingPayloadHash(buyer.selection),legacy.id,buyer.localId]);
+
+  const creates:string[]=[],searches:string[]=[];
+  const transport:typeof fetch=async(url,init)=>{
+    const target=new URL(String(url)),headers=new Headers(init?.headers);
+    assert.equal(target.origin,'https://api.mercadopago.com');
+    assert.equal(target.pathname,'/v1/orders');
+    assert.equal(headers.get('authorization'),`Bearer ${buyer.grant.accessToken}`);
+    if(init?.method==='POST'){
+      const body=JSON.parse(String(init.body)),id=body.external_reference;
+      creates.push(id);
+      assert.notEqual(id,legacy.id);
+      const persisted=await state(buyer,{id});
+      assert.ok(persisted.create_admitted_at);
+      assert.equal(init.body,persisted.order_payload);
+      assert.deepEqual(persisted.order_payload_hash,orderPayloadHash(String(init.body)));
+      assert.equal(headers.get('x-idempotency-key'),persisted.mp_idempotency_key);
+      assert.notEqual(persisted.mp_idempotency_key,legacy.key);
+      assert.deepEqual(body.config.payment_method,{max_installments:1,not_allowed_types:['ticket','atm','bank_transfer','digital_currency']});
+      if(creates.length===1)return Response.json({errors:[{code:'property_value',message:'Invalid value for property'}]},{status:400});
+      return Response.json(response(buyer,{id},{total_amount:amount}),{status:201});
+    }
+    assert.equal(init?.method,'GET');
+    const reference=target.searchParams.get('external_reference');assert.ok(reference);
+    searches.push(reference);
+    return Response.json({paging:{total:0},data:[]});
+  };
+  const api=await http(t,undefined,{...sharedFinancialEnv(buyer),PET_COMMERCIAL_ADMISSION_ENABLED:'true',PET_COMMERCIAL_EXECUTION_ENABLED:'true'},
+    {financialFetch:transport});
+  const tick=api.ticks.get(PET_FINANCIAL_RECONCILIATION_CRON)!;
+  assert.equal((await api.call(settingsPath,buyer.admin,'PUT',{pet_deposit_enabled:true,pet_deposit_amount:amount})).status,200);
+  const offer=(await api.call(offerPath(buyer),buyer.token)).body;
+  assert.equal(offer.deposit.available,true);
+  const firstBody={...buyer.selection,hora:'12:00',expectedOfferVersion:offer.offerVersion},firstKey=randomUUID();
+  const first=await api.post(buyer,firstBody,firstKey);
+  assert.equal(first.status,201);
+  const rejected={id:first.body.operationId as string};
+  const after400=await state(buyer,rejected);
+  assert.equal(after400.checkout_state,'uncertain');
+  assert.equal(after400.last_error_code,'PET_ORDER_UNAVAILABLE');
+  assert.equal(after400.order_id,null);
+  await q('UPDATE pet_booking_operations SET next_reconcile_at=UTC_TIMESTAMP(3) WHERE id=? AND local_id=?',[rejected.id,buyer.localId]);
+  await tick();
+  assert.deepEqual([...searches].sort(),[legacy.id,rejected.id].sort());
+  for(const op of [legacy,rejected]){
+    const missing=await state(buyer,op);
+    assert.equal(missing.checkout_state,'uncertain');
+    assert.equal(missing.payment_state,'none');
+    assert.equal(missing.last_error_code,'PET_ORDER_NOT_FOUND');
+    assert.equal(missing.order_id,null);
+  }
+  const tracked=await state(buyer,legacy);
+  assert.equal(tracked.review_reason,'REMOTE_UNCERTAIN');
+  assert.equal(tracked.order_payload,legacyPayload);
+  assert.deepEqual(tracked.order_payload_hash,legacyHash);
+  assert.equal(tracked.mp_idempotency_key,legacy.key);
+  const legacyReplay=await api.post(buyer,buyer.selection,legacyKey);
+  assert.equal(legacyReplay.status,200);
+  assert.equal(legacyReplay.body.operationId,legacy.id);
+  assert.equal(legacyReplay.body.checkout.url,null);
+  assert.equal((await api.post(buyer,firstBody,firstKey)).body.operationId,rejected.id);
+  assert.deepEqual(creates,[rejected.id]);
+
+  const nextBody={...firstBody,hora:'14:00'},nextKey=randomUUID();
+  const next=await api.post(buyer,nextBody,nextKey);
+  assert.equal(next.status,201);
+  assert.equal(next.body.checkout.status,'ready');
+  assert.equal((await api.post(buyer,nextBody,nextKey)).body.operationId,next.body.operationId);
+  assert.deepEqual(creates,[rejected.id,next.body.operationId]);
+  assert.deepEqual(await state(buyer,legacy),tracked);
 });
 
 test('Etapa 3: gates OFF preservan recibo, historial y expiración; 404 y pago tardío no reactivan',async t=>{

@@ -42,6 +42,7 @@ export async function readBoundedGatewayJson(response:Response,strictUtf8:boolea
   }
 }
 const LEGACY_BLOCKED_TYPES = ['ticket','atm','bank_transfer','digital_currency','voucher','consumer_credits'] as const;
+const COMMERCIAL_BLOCKED_TYPES = ['ticket','atm','bank_transfer','digital_currency'] as const;
 const LOCAL_TEST_BLOCKED_TYPES = ['ticket'] as const;
 
 export class OrdersGatewayError extends Error {
@@ -89,6 +90,10 @@ export function buildOrderPayload(input: OrderPayloadInput): string {
 }
 /** Distinct durable profile without adding fields to the provider contract. */
 export function buildCommercialOrderPayload(input: OrderPayloadInput): string {
+  return JSON.stringify(JSON.parse(buildOrderPayloadForTypes(input, COMMERCIAL_BLOCKED_TYPES)), null, 2);
+}
+/** Recognition only: the original commercial bytes are not valid for new Orders API requests. */
+function buildLegacyCommercialOrderPayload(input: OrderPayloadInput): string {
   return JSON.stringify(JSON.parse(buildOrderPayload(input)), null, 2);
 }
 /** E2-validated payload shape; only the explicitly authorized local-test runtime may dispatch it. */
@@ -429,16 +434,17 @@ function parseOrder(value: unknown, credential: FinancialCredential, expected: O
     transactions: { payments: evidence(transactions.payments,'transactions.payments'), refunds: evidence(transactions.refunds,'transactions.refunds'), chargebacks: evidence(transactions.chargebacks,'transactions.chargebacks') } };
 }
 export function isProductionPilotOrderPayload(expected:OrderExpectation):boolean{
-  try{return validatePayload(expected,false,true)===expected.payload;}catch{return false;}
+  try{return validatePayload(expected,'production_pilot')===expected.payload;}catch{return false;}
 }
 export function isCommercialOrderPayload(expected: OrderExpectation): boolean {
-  try { return validatePayload(expected,false,false,true) === expected.payload; } catch { return false; }
+  try { return validatePayload(expected,'commercial_persisted') === expected.payload; } catch { return false; }
 }
 export function isHistoricalOrderPayload(expected: OrderExpectation): boolean {
-  try { return validatePayload(expected,true) === expected.payload; }
+  try { return validatePayload(expected,'historical_with_local_test') === expected.payload; }
   catch { return isProductionPilotOrderPayload(expected); }
 }
-function validatePayload(expected: OrderExpectation, allowLocalTestPayload: boolean,productionPilot=false,commercial=false): string {
+type CanonicalPayloadProfile = 'historical' | 'historical_with_local_test' | 'production_pilot' | 'commercial' | 'commercial_persisted';
+function validatePayload(expected: OrderExpectation, profile: CanonicalPayloadProfile): string {
   try {
     if (!expected.payload || !Buffer.isBuffer(expected.payloadHash)
       || !orderPayloadHash(expected.payload).equals(expected.payloadHash)) throw new Error();
@@ -446,14 +452,12 @@ function validatePayload(expected: OrderExpectation, allowLocalTestPayload: bool
     const url = new URL(String(online.success_url));
     const input = { operationId: expected.externalReference, amount: expected.amount,
       frontendOrigin: url.origin, slug: url.pathname.slice(1) };
-    if(productionPilot || commercial){
-      const build=productionPilot?buildProductionPilotOrderPayload:buildCommercialOrderPayload;
-      if(build(input)!==expected.payload)throw new Error();
-      return expected.payload;
-    }
-    const historicalCanonical = buildOrderPayload(input);
-    const localTestCanonical = allowLocalTestPayload ? buildLocalTestOrderPayload(input) : null;
-    if (historicalCanonical !== expected.payload && localTestCanonical !== expected.payload) throw new Error();
+    const matches = profile === 'production_pilot' ? buildProductionPilotOrderPayload(input) === expected.payload
+      : profile === 'commercial' || profile === 'commercial_persisted' ? buildCommercialOrderPayload(input) === expected.payload
+        || (profile === 'commercial_persisted' && buildLegacyCommercialOrderPayload(input) === expected.payload)
+      : buildOrderPayload(input) === expected.payload
+        || (profile === 'historical_with_local_test' && buildLocalTestOrderPayload(input) === expected.payload);
+    if (!matches) throw new Error();
     return expected.payload;
   } catch { throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD',null,'payload'); }
 }
@@ -588,7 +592,7 @@ export function createOrdersGateway(fetchImpl: typeof fetch, timeoutMs = ORDERS_
       if (credential.purpose !== 'creation' || !UUID.test(key)) throw new OrdersGatewayError('PET_ORDER_INVALID_PAYLOAD');
       return execute(credential,'create',async(attempt,facts)=>{
         const result=parseOrder(await request('',credential,facts,attempt,'POST',
-          validatePayload(expected, options.allowLocalTestPayload === true,options.payloadProfile==='production_pilot',options.payloadProfile==='commercial'),key),credential,expected);
+           validatePayload(expected, options.payloadProfile ?? (options.allowLocalTestPayload === true ? 'historical_with_local_test' : 'historical')),key),credential,expected);
         Object.assign(facts,{outcome:'parsed',verifiedOrderId:result.id},evidenceDiagnosticFacts(result));result.diagnosticAttemptId=attempt?.id;return result;
       });
     },

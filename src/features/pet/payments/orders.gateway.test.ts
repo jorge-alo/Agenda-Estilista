@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, test } from 'node:test';
 import { FinancialCredential } from './credentials';
-import { buildLocalTestOrderPayload, buildOrderPayload, buildProductionPilotOrderPayload,createOrdersGateway, orderPayloadHash, OrdersGatewayError,
+import { buildCommercialOrderPayload, buildLocalTestOrderPayload, buildOrderPayload, buildProductionPilotOrderPayload,createOrdersGateway, orderPayloadHash, OrdersGatewayError,
   isProductionPilotOrderPayload,isAwaitingPayerObservation,hasVerifiedUnpaidEvidence,checkoutAlreadyBlocked } from './orders.gateway';
 import { diagnosticFacts } from './financial.diagnostics';
 import { assessOrder } from './orders.reconcile';
+import { legacyCommercialPayload } from './commercialOrderPayload.test-support';
 
 beforeEach(t => {
   if (!('mock' in t)) throw new Error('FINANCIAL_MOCK_UNAVAILABLE');
@@ -20,6 +21,26 @@ function sample() {
   return {id,payload,credential,expected,row};
 }
 const code=(value:string)=>(e:unknown)=>e instanceof OrdersGatewayError&&e.code===value&&!('cause'in e);
+
+test('commercial CREATE accepts only the new canonical bytes and sends the persisted key',async()=>{
+  const f=sample(),key=randomUUID();
+  const input={operationId:f.id,amount:f.expected.amount,frontendOrigin:'https://fixture.test',slug:'local-pet'};
+  const payload=buildCommercialOrderPayload(input);
+  const calls:{method?:string;body?:BodyInit|null;key:string|null}[]=[];
+  const gateway=createOrdersGateway(async(url,init)=>{
+    assert.equal(String(url),'https://api.mercadopago.com/v1/orders');
+    calls.push({method:init?.method,body:init?.body,key:new Headers(init?.headers).get('x-idempotency-key')});
+    return Response.json(f.row,{status:201});
+  },5000,undefined,undefined,{payloadProfile:'commercial'});
+  const create=(body:string,hash=orderPayloadHash(body))=>gateway.create(f.credential,{...f.expected,payload:body,payloadHash:hash},key);
+  for (const body of [legacyCommercialPayload(input),f.payload,`${payload}\n`]) {
+    await assert.rejects(create(body),code('PET_ORDER_INVALID_PAYLOAD'));
+  }
+  await assert.rejects(create(payload,orderPayloadHash(legacyCommercialPayload(input))),code('PET_ORDER_INVALID_PAYLOAD'));
+  assert.deepEqual(calls,[]);
+  assert.equal((await create(payload)).id,f.row.id);
+  assert.deepEqual(calls,[{method:'POST',body:payload,key}]);
+});
 
 test('experimental balance: only strict HTTP 200 catalogue absence produces an auditable exception',async()=>{
   const f=sample(),balance={id:'account_money',type:'account_money'} as const;
